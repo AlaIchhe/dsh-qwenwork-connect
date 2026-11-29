@@ -66,6 +66,29 @@ test('classifyUpstreamFailure maps business codes to structured DSH LLM failure 
   });
   assert.equal(upstream502.llmCode, 'SERVER');
   assert.equal(upstream502.status, 502);
+
+  // Code 406 (content safety block) clarifies recovery without clearing context
+  const blockedInput = classifyUpstreamFailure({
+    code: '406',
+    message: 'Session blocked, Please clear context try again',
+  });
+  assert.equal(blockedInput.kind, 'CONTENT_BLOCKED');
+  assert.equal(blockedInput.llmCode, 'INVALID_REQUEST');
+  assert.equal(blockedInput.status, 400);
+  assert.match(blockedInput.message, /内容安全审核（406）/);
+  assert.match(blockedInput.message, /无需清空上下文/);
+
+  const blockedMidStream = classifyUpstreamFailure(
+    {
+      code: '406',
+      message: 'Session blocked, Please clear context try again',
+    },
+    { afterOutput: true },
+  );
+  assert.equal(blockedMidStream.kind, 'CONTENT_BLOCKED');
+  assert.equal(blockedMidStream.llmCode, 'INVALID_REQUEST');
+  assert.match(blockedMidStream.message, /输出中途触发千问办公内容安全审核（406）/);
+  assert.match(blockedMidStream.message, /直接发送「继续」恢复/);
 });
 
 test('redactSecrets strips JWTs, Bearer headers, and secret query parameters', () => {

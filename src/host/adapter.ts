@@ -358,7 +358,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (frame.kind === 'skip') continue;
 
         if (frame.kind === 'error') {
-          const failure = classifyUpstreamFailure(frame.error);
+          const afterOutput = outputChars > 0 || thinkingChars > 0 || toolBlocks.size > 0;
+          const failure = classifyUpstreamFailure(frame.error, { afterOutput });
           throw new LlmError(failure.message, failure.llmCode, {
             status: failure.status,
             ...(failure.retryAfterMs !== undefined ? { providerRetryAfterMs: failure.retryAfterMs } : {}),

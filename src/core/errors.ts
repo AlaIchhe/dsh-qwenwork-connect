@@ -103,8 +103,9 @@ export function isTlsCertError(error: unknown): boolean {
 // ── Upstream failure classification ─────────────────────────────────────────
 
 const QUEUED_CODE = '10605';
+const CONTENT_BLOCKED_CODE = '406';
 const QUOTA_CODES = new Set(['110', '112', '113', '114', '115', '116', '117', '118', '119', '122']);
-const REQUEST_CODES = new Set(['406', '416', '430', '80411', '80412', '100400', '100401', '100403']);
+const REQUEST_CODES = new Set(['416', '430', '80411', '80412', '100400', '100401', '100403']);
 const ALL_MODELS_FAILED_RE = /all models failed/i;
 const UPSTREAM_FAILED_RE = /error in upstream response/i;
 const QUOTA_TEXT_RE =
@@ -118,9 +119,15 @@ export interface ParsedUpstreamFailure {
   readonly queue?: Record<string, unknown>;
 }
 
+export interface ClassifyUpstreamFailureOptions {
+  /** True when the failure arrived mid-stream after reasoning/text/tool output had already started. */
+  readonly afterOutput?: boolean;
+}
+
 export type ClassifiedFailureKind =
   | 'QUEUED'
   | 'QUOTA_EXCEEDED'
+  | 'CONTENT_BLOCKED'
   | 'INVALID_REQUEST'
   | 'MODEL_POOL_BUSY'
   | 'AUTH'
@@ -180,7 +187,10 @@ function fromParsedRecord(json: Record<string, unknown>): ParsedUpstreamFailure 
   };
 }
 
-export function classifyUpstreamFailure(input: ParsedUpstreamFailure = {}): ClassifiedUpstreamFailure {
+export function classifyUpstreamFailure(
+  input: ParsedUpstreamFailure = {},
+  options: ClassifyUpstreamFailureOptions = {},
+): ClassifiedUpstreamFailure {
   const status = toPositiveInt(input.status);
   const code = input.code ?? '';
   const message =
@@ -209,6 +219,18 @@ export function classifyUpstreamFailure(input: ParsedUpstreamFailure = {}): Clas
       kind: 'QUOTA_EXCEEDED',
       llmCode: 'QUOTA',
       message: `用量已用完（insufficient quota）：${message}`,
+    };
+  }
+
+  if (code === CONTENT_BLOCKED_CODE || status === 406) {
+    const detail = options.afterOutput === true
+      ? `输出中途触发千问办公内容安全审核（406）：${message}。历史上下文通常未受影响，可直接发送「继续」恢复，无需清空上下文。`
+      : `触发千问办公内容安全审核（406）：${message}。若是误拦截，可直接发送「继续」或调整措辞后重试，通常无需清空上下文。`;
+    return {
+      status: 400,
+      kind: 'CONTENT_BLOCKED',
+      llmCode: 'INVALID_REQUEST',
+      message: detail,
     };
   }
 

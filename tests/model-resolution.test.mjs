@@ -148,3 +148,53 @@ test('prepared calls forward exact model key to gateway and honor disabledModels
     await fiber.dispose();
   }
 });
+
+test('mid-stream 406 error frame reports output safety filter recovery hint', async () => {
+  const fetchImpl = async () => {
+    const firstInner = JSON.stringify({
+      choices: [{ delta: { content: '部分已生成正文' } }],
+    });
+    const firstOuter = JSON.stringify({ statusCodeValue: 200, body: encodeBody(firstInner) });
+    const errOuter = JSON.stringify({
+      statusCodeValue: 200,
+      body: JSON.stringify({
+        code: '406',
+        message: 'Session blocked, Please clear context try again',
+      }),
+    });
+    const sse = `data: ${firstOuter}\n\ndata: ${errOuter}\n\n`;
+    return new Response(sse, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+
+  const ctx = new Context();
+  const fiber = ctx.plugin(LlmRuntime);
+  await fiber.ready;
+  const { runtime, adapter } = createFixture({ fetchImpl });
+  ctx.llm.registerAdapter(['qwenwork'], adapter);
+
+  try {
+    const prepared = await ctx.llm.prepareCall({ provider: 'qwenwork', model: 'flash' });
+    const chunks = [];
+    for await (const chunk of prepared.stream({
+      ...prepared.config,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'ping' }] })],
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === '部分已生成正文'));
+    const finish = chunks.find((c) => c.type === 'finish');
+    assert.equal(finish?.reason?.kind, 'error');
+    assert.equal(finish?.reason?.failure?.code, 'INVALID_REQUEST');
+    assert.match(
+      String(finish?.reason?.failure?.message),
+      /输出中途触发千问办公内容安全审核（406）.*无需清空上下文/,
+    );
+  } finally {
+    runtime.dispose();
+    await fiber.dispose();
+  }
+});
