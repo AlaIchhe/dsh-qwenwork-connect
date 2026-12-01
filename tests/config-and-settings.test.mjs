@@ -158,7 +158,9 @@ test('QwenWorkLlmAdapter dynamically honors hot-reloaded generation and image se
   });
   assert.equal(target.width, 4000);
   assert.equal(target.height, 4000);
+  assert.equal(target.maxBytes, 2 * 1024 * 1024);
   assert.equal(target.maxImageBytes, 2 * 1024 * 1024);
+  assert.equal(target.imageTargetBytes, 2 * 1024 * 1024);
 
   runtime.dispose();
   assert.equal(SETTINGS_PATH, '/plugins/dsh-qwenwork-connect/settings');

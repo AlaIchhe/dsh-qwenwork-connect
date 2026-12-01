@@ -152,6 +152,10 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     return {
       width,
       height,
+      // DSH <= 0.2.2-rc.5 validates `maxBytes`; DSH >= 0.2.3-alpha.1 validates
+      // `maxImageBytes` + `imageTargetBytes`. Both hosts ignore unknown keys, so
+      // emitting all three keeps a single build compatible with both lines.
+      maxBytes: perImageMax,
       maxImageBytes: perImageMax,
       imageTargetBytes: perImageMax,
     };

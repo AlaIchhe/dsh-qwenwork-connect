@@ -317,14 +317,16 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
       });
       assert.notEqual(redRef.attachmentId, blueRef.attachmentId);
 
-      // Verify imageRequestTarget returns exact DSH 0.2.3 shape and passes real LocalAttachmentStore validation
+      // Verify imageRequestTarget returns dual-host shape (DSH <= 0.2.2-rc.5 `maxBytes`
+      // + DSH >= 0.2.3-alpha.1 `maxImageBytes`/`imageTargetBytes`) and passes real LocalAttachmentStore validation
       const target = ctx.llm.imageRequestTarget(provider, vlModelId, redRef);
       assert.ok(Number.isSafeInteger(target.width) && target.width > 0);
       assert.ok(Number.isSafeInteger(target.height) && target.height > 0);
+      assert.ok(Number.isSafeInteger(target.maxBytes) && target.maxBytes > 0);
       assert.ok(Number.isSafeInteger(target.maxImageBytes) && target.maxImageBytes > 0);
       assert.ok(Number.isSafeInteger(target.imageTargetBytes) && target.imageTargetBytes > 0);
+      assert.equal(target.maxBytes, target.maxImageBytes);
       assert.ok(target.imageTargetBytes <= target.maxImageBytes);
-      assert.equal('maxBytes' in target, false);
 
       const loaded = await ctx.attachments.readImageRequest(redRef, target);
       assert.ok(loaded.data instanceof Uint8Array && loaded.data.byteLength > 0);
