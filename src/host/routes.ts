@@ -1,8 +1,10 @@
 /**
  * Unified local HTTP routes for the browser settings card & composer readout.
  * Uses a single WebServer prefix mount (`/plugins/dsh-qwenwork-connect`),
- * unified loopback + Config.trustedHosts check (zero per-request disk IO),
- * and consistent JSON / error responses.
+ * delegates trust & auth admission directly to the DSH host (`WebServer`
+ * `webserver/authorize` peer on DSH >= 0.2.3, or `ctx.connection.admit()` on
+ * DSH <= 0.2.2-rc.5), and keeps a minimal loopback + legacy `trustedHosts`
+ * fallback only when running on a bare WebServer without `client-connection`.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -27,7 +29,13 @@ import {
   validateSettingsPatch,
   wouldLeaveNone,
 } from './config.js';
-import type { HostContext, LoggerLike } from './dsh-services.js';
+import type {
+  HostContext,
+  LoggerLike,
+  OptionalConnectionService,
+  OptionalPeerScope,
+  OptionalWebServer,
+} from './dsh-services.js';
 import type { SiteRuntime } from './site-runtime.js';
 
 const MAX_BODY_BYTES = 4096;
@@ -60,18 +68,107 @@ function hostnameOfHost(host: string): string {
 
 function isHostAllowed(host: string | undefined, extra: ReadonlySet<string>): boolean {
   if (host === undefined || host.trim() === '') return false;
-  const hostname = hostnameOfHost(host);
-  return LOOPBACK_HOSTS.has(hostname) || extra.has(hostname);
+  const raw = host.trim().toLowerCase();
+  const hostname = hostnameOfHost(raw);
+  return LOOPBACK_HOSTS.has(hostname) || extra.has(raw) || extra.has(hostname);
 }
 
 function isOriginAllowed(origin: string | undefined, extra: ReadonlySet<string>): boolean {
   if (origin === undefined || origin.trim() === '') return true;
   try {
-    const { hostname } = new URL(origin);
-    return LOOPBACK_HOSTS.has(hostname) || hostname === '::1' || extra.has(hostname);
+    const parsed = new URL(origin);
+    const hostname = parsed.hostname.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    return (
+      LOOPBACK_HOSTS.has(hostname) ||
+      hostname === '::1' ||
+      extra.has(host) ||
+      extra.has(hostname)
+    );
   } catch {
     return false;
   }
+}
+
+function isOwnerPeer(peer: OptionalPeerScope): boolean {
+  return peer.principal?.kind === undefined || peer.principal.kind === 'owner';
+}
+
+type RouteAdmission =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403 | 503;
+      readonly body: Record<string, unknown>;
+    };
+
+function untrustedHostBody(host: string | undefined, hint: string): Record<string, unknown> {
+  return {
+    error: 'request-not-trusted',
+    ...(host ? { host } : {}),
+    hint,
+  };
+}
+
+function admitPluginRequest(
+  req: IncomingMessage,
+  peer: OptionalPeerScope | undefined,
+  deps: PluginRoutesDeps,
+): RouteAdmission {
+  // 1. DSH >= 0.2.3: WebServer already enforced `webserver/authorize` (host
+  //    --trusted-host + Origin/Sec-Fetch-Site + authentication) and passed us
+  //    the admitted Peer. Trust it directly; only guard against non-owner Peers.
+  if (peer !== undefined) {
+    if (!isOwnerPeer(peer)) {
+      return { ok: false, status: 403, body: { error: 'forbidden' } };
+    }
+    return { ok: true };
+  }
+
+  // 2. DSH <= 0.2.2-rc.5: WebServer dispatches routes without `webserver/authorize`,
+  //    so delegate directly to the host's `connection.admit()` (reusing the exact
+  //    same --trusted-host + Origin + browser-auth fence as `/api`).
+  const connection = deps.rootCtx.get?.<OptionalConnectionService>('connection');
+  if (connection !== undefined && typeof connection.admit === 'function') {
+    const admission = connection.admit(req);
+    if ('rejection' in admission) {
+      if (admission.rejection === 401) {
+        return { ok: false, status: 401, body: { error: 'unauthorized' } };
+      }
+      if (admission.rejection === 503) {
+        return { ok: false, status: 503, body: { error: 'authentication-unavailable' } };
+      }
+      return {
+        ok: false,
+        status: 403,
+        body: untrustedHostBody(
+          req.headers.host,
+          '当前访问主机不在 DSH 宿主可信列表中，请在启动 DSH 时添加 --trusted-host <主机名>（或在 client-connection.trustedHosts 中配置）',
+        ),
+      };
+    }
+    if (!isOwnerPeer(admission.peer)) {
+      return { ok: false, status: 403, body: { error: 'forbidden' } };
+    }
+    return { ok: true };
+  }
+
+  // 3. Standalone / bare WebServer fallback (neither `peer` nor `connection`):
+  //    keep loopback + bind-host + legacy `config.trustedHosts` protection.
+  const cfg = readPluginConfig(deps.rawConfig);
+  const webHost = deps.rootCtx.get?.<OptionalWebServer>('webServer')?.host;
+  const fallbackHosts = webHost ? [...cfg.trustedHosts, webHost] : cfg.trustedHosts;
+  if (!isTrustedRequest(req, fallbackHosts)) {
+    return {
+      ok: false,
+      status: 403,
+      body: untrustedHostBody(
+        req.headers.host,
+        '当前访问主机未被放行，请通过 DSH 启动参数 --trusted-host <主机名>（或在独立模式下于插件配置 trustedHosts 中）允许该地址',
+      ),
+    };
+  }
+  return { ok: true };
 }
 
 export interface PluginRoutesDeps {
@@ -84,11 +181,11 @@ export interface PluginRoutesDeps {
 
 export function createPluginRoutesHandler(
   deps: PluginRoutesDeps,
-): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  return async (req, res) => {
-    const cfg = readPluginConfig(deps.rawConfig);
-    if (!isTrustedRequest(req, cfg.trustedHosts)) {
-      sendJson(res, 403, { error: 'request-not-trusted' });
+): (req: IncomingMessage, res: ServerResponse, peer?: OptionalPeerScope) => Promise<void> {
+  return async (req, res, peer) => {
+    const admission = admitPluginRequest(req, peer, deps);
+    if (!admission.ok) {
+      sendJson(res, admission.status, admission.body);
       return;
     }
 

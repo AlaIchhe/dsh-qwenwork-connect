@@ -94,7 +94,7 @@ function makeSolidPng(width, height, r, g, b, a = 255) {
   ]);
 }
 
-function rawHttpGet({ host, port, reqPath, hostHeader }) {
+function rawHttpGet({ host, port, reqPath, hostHeader, extraHeaders = {} }) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -105,6 +105,7 @@ function rawHttpGet({ host, port, reqPath, hostHeader }) {
         headers: {
           Host: hostHeader,
           Accept: 'application/json',
+          ...extraHeaders,
         },
       },
       (res) => {
@@ -142,6 +143,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
     { default: LocalAttachmentStore },
     { default: LocalCredentials },
     { default: WebServer },
+    dshClientConnection,
     dshSession,
     { SessionProjectionRegistry },
   ] = await Promise.all([
@@ -150,6 +152,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
     importDsh('@deepseek-ai/dsh-attachment-local'),
     importDsh('@deepseek-ai/dsh-credentials-local'),
     importDsh('@deepseek-ai/dsh-host-webserver'),
+    importDsh('@deepseek-ai/dsh-client-connection'),
     importDsh('@deepseek-ai/dsh-session'),
     importDsh('@deepseek-ai/dsh-session-projection'),
   ]);
@@ -160,20 +163,18 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
   const tmpAttachHome = await fs.mkdtemp(path.join(os.tmpdir(), 'qwenwork-live-attach-'));
   const ctx = new Context();
 
-  // Mount real DSH services (same stack as real host)
+  // Mount real DSH services (same stack as real host, including real HostConnectionService)
   const fCreds = ctx.plugin(LocalCredentials, { watch: false });
   const fLlm = ctx.plugin(LlmRuntime);
   const fAttach = ctx.plugin(LocalAttachmentStore, { dshHome: tmpAttachHome });
   const fWeb = ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
-  const peerAc = new AbortController();
-  const disposeAuth = ctx.on('webserver/authorize', () => ({
-    kind: 'allow',
-    peer: { signal: peerAc.signal },
-  }));
+  const fConn = ctx.plugin(dshClientConnection, {
+    trustedHosts: ['proxy.local.test'],
+  });
   const fProj = ctx.plugin(SessionProjectionRegistry);
+  // Deliberately omit plugin `trustedHosts`: plugin routes must reuse DSH host's trustedHosts
   const fPlugin = ctx.plugin(plugin, {
     enabledSites: ['cn', 'intl'],
-    trustedHosts: ['trusted.local.test'],
     stallGuard: { enabled: true, maxContinues: 2 },
   });
 
@@ -182,9 +183,20 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
     fLlm.ready,
     fAttach.ready,
     fWeb.ready,
+    fConn.ready,
     fProj.ready,
     fPlugin.ready,
   ]);
+  const disposeAuth = ctx['connection.authentication'].register({
+    authenticate(req) {
+      const token =
+        req.headers instanceof Headers
+          ? req.headers.get('x-test-auth')
+          : req.headers['x-test-auth'];
+      return token === 'owner' ? ctx.connection.browserPeer : undefined;
+    },
+  });
+  const authHeaders = { 'x-test-auth': 'owner' };
   // Give async sessionProjections.register() inside installStallGuard one tick to settle
   await new Promise((r) => setImmediate(r));
 
@@ -213,19 +225,39 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
 
   try {
     await t.test('1. Real HTTP /status, live catalog sync, Host guard, and configurable provider metadata', async () => {
-      // Untrusted Host must be rejected with 403 over real HTTP
+      // Untrusted Host must be rejected with 403 by real DSH HostConnectionService
       const denied = await rawHttpGet({
         host: '127.0.0.1',
         port,
         reqPath: pathForSite(STATUS_PATH, activeSite),
         hostHeader: 'evil.example.com',
+        extraHeaders: authHeaders,
       });
       assert.equal(denied.status, 403);
-      assert.deepEqual(JSON.parse(denied.text), { error: 'request-not-trusted' });
+
+      // Unauthenticated request on loopback must be rejected with 401 by real DSH HostConnectionService
+      const unauth = await rawHttpGet({
+        host: '127.0.0.1',
+        port,
+        reqPath: SETTINGS_PATH,
+        hostHeader: `127.0.0.1:${port}`,
+      });
+      assert.equal(unauth.status, 401);
+
+      // Host configured ONLY in DSH client-connection.trustedHosts (not in plugin config) must pass (Issue #8)
+      const proxied = await rawHttpGet({
+        host: '127.0.0.1',
+        port,
+        reqPath: SETTINGS_PATH,
+        hostHeader: 'proxy.local.test',
+        extraHeaders: authHeaders,
+      });
+      assert.equal(proxied.status, 200);
+      assert.equal(JSON.parse(proxied.text).ok, true);
 
       // Real loopback status request triggers live token refresh (if needed), account overview & catalog sync
       const res = await fetch(`${origin}${pathForSite(STATUS_PATH, activeSite)}?force=1`, {
-        headers: { accept: 'application/json' },
+        headers: { accept: 'application/json', ...authHeaders },
       });
       assert.equal(res.status, 200);
       const body = await res.json();
@@ -236,7 +268,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
 
       // GET /settings returns live runtime settings snapshot; invalid POST /settings fails with 400
       const settingsRes = await fetch(`${origin}${SETTINGS_PATH}`, {
-        headers: { accept: 'application/json' },
+        headers: { accept: 'application/json', ...authHeaders },
       });
       assert.equal(settingsRes.status, 200);
       const settingsBody = await settingsRes.json();
@@ -245,7 +277,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
 
       const badSettingsRes = await fetch(`${origin}${SETTINGS_PATH}`, {
         method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        headers: { accept: 'application/json', 'content-type': 'application/json', ...authHeaders },
         body: JSON.stringify({ maxOutputTokens: 100 }),
       });
       assert.equal(badSettingsRes.status, 400);
@@ -539,9 +571,9 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
       disposeBare();
     });
   } finally {
-    disposeAuth();
-    peerAc.abort();
+    await disposeAuth();
     await fPlugin.dispose();
+    await fConn.dispose();
     await fWeb.dispose();
     await fAttach.dispose();
     await fLlm.dispose();

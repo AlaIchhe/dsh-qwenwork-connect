@@ -72,7 +72,7 @@ npx dsh-qwenwork-connect logout --site intl     # 退出国际版
       maxPerImageBytes: 1048576 # 单张图片字节上限（默认 1 MiB）
       maxImages: 32           # 单次请求最大图片张数
       pixelBudget: 4194304    # 单图像素预算（默认 2048x2048）
-    trustedHosts: []          # 反向代理访问 DSH 时额外放行的 Host 域名
+    trustedHosts: []          # 默认自动复用 DSH 宿主 --trusted-host 信任源；仅无 client-connection 的独立 WebServer 兜底使用
     timeouts:
       headerMs: 180000        # 响应头等待上限（毫秒）
       firstContentMs: 90000   # 200 后首帧等待上限（毫秒）

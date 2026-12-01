@@ -110,10 +110,10 @@ export function SettingsSection(props: {
         body: JSON.stringify(patch),
       });
       const body = (await res.json().catch(() => null)) as
-        | (Partial<SettingsResponse> & { error?: string })
+        | (Partial<SettingsResponse> & { error?: string; hint?: string })
         | null;
       if (!res.ok || body?.settings === undefined) {
-        throw new Error(body?.error ?? `${t('settingsSaveFailed')} (${res.status})`);
+        throw new Error(body?.hint ?? body?.error ?? `${t('settingsSaveFailed')} (${res.status})`);
       }
       setDraft(body.settings);
       onSaved(body.settings);

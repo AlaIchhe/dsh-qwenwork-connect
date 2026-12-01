@@ -123,8 +123,10 @@ export function PluginCard(props: {
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
       });
-      const body = (await res.json().catch(() => null)) as { url?: string; error?: string } | null;
-      if (!res.ok) throw new Error(body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
+      const body = (await res.json().catch(() => null)) as
+        | { url?: string; error?: string; hint?: string }
+        | null;
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
       if (typeof body?.url !== 'string' || body.url === '') throw new Error(t('loginFailed'));
       setLogin({ phase: 'pending', url: body.url });
       window.open(body.url, '_blank', 'noopener,noreferrer');
@@ -147,8 +149,10 @@ export function PluginCard(props: {
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
       });
-      const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      if (!res.ok) throw new Error(body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
+      const body = (await res.json().catch(() => null)) as
+        | { error?: string; hint?: string }
+        | null;
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
       setLogin(null);
       await fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') });
     } catch (error) {
@@ -170,8 +174,10 @@ export function PluginCard(props: {
         credentials: 'same-origin',
         body: JSON.stringify({ model: model.id, enabled: nextEnabled }),
       });
-      const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      if (!res.ok) throw new Error(body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
+      const body = (await res.json().catch(() => null)) as
+        | { error?: string; hint?: string }
+        | null;
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
 
       patchSiteStatus(activeSite, (prev) =>
         prev === null || !Array.isArray(prev.models)

@@ -57,7 +57,15 @@ export async function fetchSiteStatus(
         credentials: 'same-origin',
       });
       if (!response.ok) {
-        throw new Error(`${opts.errorPrefix ?? 'HTTP'} (${response.status})`);
+        const errBody = (await response.json().catch(() => null)) as
+          | { error?: string; hint?: string }
+          | null;
+        const detail = errBody?.hint ?? errBody?.error;
+        throw new Error(
+          detail
+            ? `${detail} (${response.status})`
+            : `${opts.errorPrefix ?? 'HTTP'} (${response.status})`,
+        );
       }
       const body = (await response.json()) as SiteStatusResponse;
       entry.state = body;

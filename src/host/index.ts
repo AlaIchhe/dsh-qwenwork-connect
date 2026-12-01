@@ -160,6 +160,7 @@ export {
   HybridCredentialStore,
   installStallGuard,
 };
+export { createPluginRoutesHandler, isTrustedRequest } from './routes.js';
 export {
   SETTINGS_BOUNDS,
   defaultSettingsSnapshot,

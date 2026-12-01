@@ -40,11 +40,35 @@ export interface RequestImageAttachment {
   readonly height: number;
 }
 
+export interface OptionalPeerScope {
+  readonly principal?: {
+    readonly kind?: string;
+  };
+}
+
+export type OptionalPeerAdmission =
+  | { readonly peer: OptionalPeerScope }
+  | { readonly rejection: 401 | 403 | 503 };
+
+export interface OptionalConnectionService {
+  admit(request: {
+    readonly headers: IncomingMessage['headers'];
+    readonly method?: string;
+    readonly url?: string;
+    readonly socket?: unknown;
+  }): OptionalPeerAdmission;
+}
+
 export interface OptionalWebServer {
+  readonly host?: string;
   register(route: {
     kind: 'exact' | 'prefix';
     path: string;
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+    handler: (
+      req: IncomingMessage,
+      res: ServerResponse,
+      peer?: OptionalPeerScope,
+    ) => void | Promise<void>;
   }): () => void;
 }
 
@@ -134,6 +158,7 @@ export interface LoggerLike {
 export type HostContext = Context & {
   logger?: LoggerLike;
   webServer?: OptionalWebServer;
+  connection?: OptionalConnectionService;
   credentials?: OptionalCredentialsService;
   configEditor?: OptionalConfigEditorService;
   attachments?: OptionalAttachmentsService;
