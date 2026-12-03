@@ -660,6 +660,11 @@ async function* iterateFrames(
     }, ms);
   };
 
+  // The first-content deadline must survive keepalive-only chunks: a queued 200
+  // response sends `: keepalive` comments until its turn, and those carry no frame.
+  // Re-arming on every chunk instead let a queued request ping forever without ever
+  // reaching content, which is exactly the hang this deadline exists to cut off.
+  let sawFrame = false;
   arm(opts.firstContentTimeoutMs, `first content timeout after ${opts.firstContentTimeoutMs}ms`);
 
   try {
@@ -670,10 +675,11 @@ async function* iterateFrames(
         throw new DOMException(timedOutReason, 'TimeoutError');
       }
       if (done) break;
-      arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
       for (const payload of parser.push(value)) {
+        sawFrame = true;
         yield parseQwenWorkFrame(payload);
       }
+      if (sawFrame) arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
     }
 
     if (!opts.callerSignal?.aborted && !parser.done) {
