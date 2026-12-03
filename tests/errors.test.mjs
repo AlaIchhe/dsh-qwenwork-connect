@@ -100,3 +100,33 @@ test('redactSecrets strips JWTs, Bearer headers, and secret query parameters', (
   assert.equal(redacted.includes('r999'), false);
   assert.equal(redacted.includes('[redacted]'), true);
 });
+
+test('redactSecrets covers JSON bodies echoed back by the gateway', () => {
+  // The refresh endpoint echoes the request body when it rejects, and that body carries the
+  // very token being refreshed; gateway-client turns it into a QwenError message verbatim.
+  const body = JSON.stringify({ error: 'invalid_grant', refresh_token: 'rt-live-1234567890' });
+  const redacted = redactSecrets(body);
+  assert.equal(redacted.includes('rt-live-1234567890'), false);
+  assert.equal(redacted, '{"error":"invalid_grant","refresh_token":"[redacted]"}');
+});
+
+test('redactSecrets covers camelCase pinning fields', () => {
+  const redacted = redactSecrets('{"accessToken":"at-987","clientSecret":"cs-654"}');
+  assert.equal(redacted.includes('at-987'), false);
+  assert.equal(redacted.includes('cs-654'), false);
+  assert.equal(redacted, '{"accessToken":"[redacted]","clientSecret":"[redacted]"}');
+});
+
+test('redactSecrets covers header forms', () => {
+  assert.equal(redactSecrets('x-api-key=sk-live-123456'), 'x-api-key=[redacted]');
+  assert.equal(redactSecrets('fetch failed for x-api-key: sk-live-123456 (401)'),
+    'fetch failed for x-api-key: [redacted] (401)');
+  assert.equal(redactSecrets('Authorization: Bearer abc.def'), 'Authorization: Bearer [redacted]');
+});
+
+test('redactSecrets leaves ordinary prose intact', () => {
+  const kept = 'HTTP 401 Unauthorized: token expired, please sign in again';
+  assert.equal(redactSecrets(kept), kept);
+  assert.equal(redactSecrets('model=gpt-4o&region=cn'), 'model=gpt-4o&region=cn');
+  assert.equal(redactSecrets('the authorization step failed'), 'the authorization step failed');
+});

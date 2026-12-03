@@ -69,13 +69,35 @@ export function isQwenError(error: unknown): error is QwenError {
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu;
 const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/giu;
-const SECRET_KV_RE = /(\b(?:code|token|refresh_token|access_token|id_token|secret|password)=)[^&\s]+/giu;
+/**
+ * Credential field names as upstream spells them: snake_case bodies, camelCase bodies, and
+ * hyphenated header names. Matching only \`refresh_token=\` misses the same secret when the
+ * gateway echoes the request body back as JSON.
+ */
+const SECRET_FIELD =
+  '(?:code|token|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|secret|client_secret|clientSecret|password|api_key|apiKey|x-api-key)';
+
+function secretRe(pattern: string, flags: string): RegExp {
+  return new RegExp(pattern.split('{F}').join(SECRET_FIELD), flags);
+}
+
+/** Query-string and form form: refresh_token=abc&x-api-key=xyz. */
+const SECRET_KV_RE = secretRe("(\\b{F}=)[^&\\s\"'<>]+", 'giu');
+/** JSON form: {"refresh_token":"abc"} - the shape the refresh endpoint echoes on rejection. */
+const SECRET_JSON_RE = secretRe("(\"{F}\"\\s*:\\s*\")[^\"]*(\")", 'giu');
+/** Header form: x-api-key: abc, Authorization: Bearer abc. */
+const SECRET_HEADER_RE = secretRe(
+  "(\\b(?:x-api-key|api-key|apikey|authorization)\\s*:\\s*(?:Bearer\\s+)?)[^\\s,;\"']+",
+  'giu',
+);
 
 export function redactSecrets(input: unknown, maxLength = 500): string {
   const raw = input instanceof Error ? input.message : String(input ?? '');
   return raw
     .replace(JWT_RE, '[redacted token]')
+    .replace(SECRET_JSON_RE, '$1[redacted]$2')
     .replace(BEARER_RE, '$1[redacted]')
+    .replace(SECRET_HEADER_RE, '$1[redacted]')
     .replace(SECRET_KV_RE, '$1[redacted]')
     .slice(0, maxLength);
 }
