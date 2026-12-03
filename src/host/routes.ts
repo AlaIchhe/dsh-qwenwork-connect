@@ -39,6 +39,7 @@ import type {
 import type { SiteRuntime } from './site-runtime.js';
 
 const MAX_BODY_BYTES = 4096;
+const READ_BODY_TIMEOUT_MS = 10_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 export function isTrustedRequest(
@@ -457,21 +458,66 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+function readBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs = READ_BODY_TIMEOUT_MS,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on('data', (chunk: Buffer | string) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+    };
+    const doneResolve = (value: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const doneReject = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      doneReject(Object.assign(new Error('request body read timed out'), { status: 408 }));
+      req.destroy();
+    }, timeoutMs);
+
+    const onData = (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buf.length;
       if (size > maxBytes) {
-        reject(Object.assign(new Error('request body too large'), { status: 413 }));
+        doneReject(Object.assign(new Error('request body too large'), { status: 413 }));
         req.destroy();
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    };
+    const onEnd = () => doneResolve(Buffer.concat(chunks).toString('utf8'));
+    const onError = (err: Error) => doneReject(err);
+    const onAborted = () =>
+      doneReject(Object.assign(new Error('request body aborted'), { status: 400 }));
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        doneReject(Object.assign(new Error('request stream closed prematurely'), { status: 400 }));
+      }
+    };
+
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
+    req.once('aborted', onAborted);
+    req.once('close', onClose);
   });
 }

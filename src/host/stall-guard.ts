@@ -19,8 +19,8 @@ import type {
 } from './dsh-services.js';
 import { detectStall } from './stall-detector.js';
 
-export const STALL_PROJECTION_KEY = 'qwenwork.stallGuard';
-export const STALL_STEER_SOURCE_KIND = 'qwenwork-stall-continue';
+const STALL_PROJECTION_KEY = 'qwenwork.stallGuard';
+const STALL_STEER_SOURCE_KIND = 'qwenwork-stall-continue';
 
 export interface StallProjectionState {
   readonly stopped: boolean;
@@ -36,7 +36,7 @@ export interface StallProjectionState {
   } | null;
 }
 
-export const StallProjectionStateSchema = z.object({
+const StallProjectionStateSchema = z.object({
   stopped: z.boolean(),
   currentTurn: z.number().nullable(),
   sessionContinues: z.number(),
@@ -52,7 +52,7 @@ export const StallProjectionStateSchema = z.object({
     .nullable(),
 });
 
-export function initStallProjection(): StallProjectionState {
+function initStallProjection(): StallProjectionState {
   return {
     stopped: false,
     currentTurn: null,
@@ -67,7 +67,7 @@ export function initStallProjection(): StallProjectionState {
  * Pure synchronous fold over committed session events.
  * Returns the exact same object reference for ignored events (DSH projection rule).
  */
-export function foldStallEvent(
+function foldStallEvent(
   state: StallProjectionState,
   event: SessionLikeEvent,
 ): StallProjectionState {

@@ -11,6 +11,8 @@ import {
   type CredentialStore,
   type StoredCredential,
 } from './credentials.js';
+import { redactSecrets } from './errors.js';
+import { readResponseText } from './transport.js';
 
 export interface PkcePair {
   readonly verifier: string;
@@ -57,6 +59,7 @@ export async function pollDeviceToken(options: {
   readonly verifier: string;
   readonly intervalMs?: number;
   readonly timeoutMs?: number;
+  readonly perRequestTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
   readonly base?: string;
   readonly signal?: AbortSignal;
@@ -67,6 +70,7 @@ export async function pollDeviceToken(options: {
     verifier,
     intervalMs = 2_000,
     timeoutMs = 5 * 60 * 1000,
+    perRequestTimeoutMs = 15_000,
     fetchImpl = globalThis.fetch,
     base = siteOf(siteId).gateway,
     signal,
@@ -76,33 +80,58 @@ export async function pollDeviceToken(options: {
   const url = `${base}/api/v1/deviceToken/poll?${qs.toString()}`;
   const deadline = Date.now() + timeoutMs;
 
-  while (Date.now() < deadline) {
+  while (true) {
     if (signal?.aborted) {
       throw new Error('login aborted');
     }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+
+    const attemptTimeoutMs = Math.min(perRequestTimeoutMs, remainingMs);
+    const reqAc = new AbortController();
+    const reqTimer = setTimeout(
+      () => reqAc.abort(new DOMException(`deviceToken/poll timeout after ${attemptTimeoutMs}ms`, 'TimeoutError')),
+      attemptTimeoutMs,
+    );
+    const reqSignal = signal ? AbortSignal.any([signal, reqAc.signal]) : reqAc.signal;
 
     let response: Response;
+    let bodyText = '';
     try {
-      response = await fetchImpl(url, { signal });
+      response = await fetchImpl(url, { signal: reqSignal });
+      if (response.status === 200 || response.status !== 404) {
+        bodyText = await readResponseText(response, { signal: reqSignal, maxBytes: 64 * 1024 });
+      }
     } catch (error) {
-      if (signal?.aborted) throw error;
-      await cancellableSleep(intervalMs, signal);
+      if (signal?.aborted) throw new Error('login aborted');
+      const leftAfterErr = deadline - Date.now();
+      if (leftAfterErr <= 0) break;
+      await cancellableSleep(Math.min(intervalMs, leftAfterErr), signal);
       continue;
+    } finally {
+      clearTimeout(reqTimer);
     }
 
     if (response.status === 200) {
-      const body = (await response.json().catch(() => ({}))) as Partial<DevicePollPayload>;
+      let body: Partial<DevicePollPayload> = {};
+      try {
+        body = JSON.parse(bodyText) as Partial<DevicePollPayload>;
+      } catch {
+        /* ignore non-JSON pending response */
+      }
       if (typeof body.token === 'string' && body.token.length > 0) {
         return body as DevicePollPayload;
       }
     } else if (response.status !== 404) {
-      const text = await response.text().catch(() => '');
+      const safe = redactSecrets(bodyText, 200);
       throw new Error(
-        `deviceToken/poll HTTP ${response.status}${text ? `: ${text.slice(0, 200)}` : ''}`,
+        `deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`,
       );
     }
 
-    await cancellableSleep(intervalMs, signal);
+    const leftAfterAttempt = deadline - Date.now();
+    if (leftAfterAttempt <= 0) break;
+    await cancellableSleep(Math.min(intervalMs, leftAfterAttempt), signal);
   }
 
   throw new Error(`login timed out after ${Math.round(timeoutMs / 1000)}s`);

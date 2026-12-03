@@ -49,8 +49,8 @@ import {
 } from './config.js';
 import type { LoggerLike } from './dsh-services.js';
 
-export const CATALOG_TTL_MS = 5 * 60 * 1000;
-export const ACCOUNT_CACHE_TTL_MS = 10_000;
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+const ACCOUNT_CACHE_TTL_MS = 10_000;
 const PERF_WINDOW = 20;
 const CREDIT_BASELINE_SEED = 2000;
 

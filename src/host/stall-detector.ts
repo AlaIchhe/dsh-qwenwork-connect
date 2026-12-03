@@ -116,7 +116,7 @@ export interface StallDetectionResult {
   readonly prompt: string | null;
 }
 
-export const CONTINUE_PROMPT = [
+const CONTINUE_PROMPT = [
   '你上一条回复宣布了下一步操作（例如「我先…」「接下来…」「Let me…」），但没有调用任何工具就结束了这一轮。',
   '请直接执行这个操作。',
   '如果它其实已经完成，或不需要执行，用一句话说明结论即可，不要重述计划。',
@@ -210,13 +210,6 @@ export function detectStall(
   }
 
   return { stall: true, verdict: 'stall', score, signals, prompt: CONTINUE_PROMPT };
-}
-
-export function looksLikeAbandonedStep(
-  rawText: unknown,
-  options: { readonly toolCallCount?: number } = {},
-): boolean {
-  return detectStall(rawText, options).stall;
 }
 
 function stripNoise(text: string): string {

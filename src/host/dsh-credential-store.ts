@@ -17,7 +17,7 @@ import type {
   OptionalGrantRecord,
 } from './dsh-services.js';
 
-export function recordKeyForSite(siteId: SiteId): string {
+function recordKeyForSite(siteId: SiteId): string {
   // Matches `@deepseek-ai/dsh-credentials` `credentialKey(scope, id)` grammar: `<scope>/<id>`
   return `${PLUGIN_CORDIS_NAME}/${siteId}`;
 }

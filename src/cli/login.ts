@@ -12,6 +12,7 @@ import {
   resolveSiteCredentialPath,
 } from '../core/credentials.js';
 import { startDeviceLogin } from '../core/device-flow.js';
+import { redactSecrets } from '../core/errors.js';
 import { GatewayClient } from '../core/gateway-client.js';
 import {
   SITE_CN,
@@ -92,7 +93,7 @@ if (command === 'status') {
     if (overview.plan?.name) console.log(`套餐: ${overview.plan.name}`);
     if (overview.quota.remaining !== null) console.log(`剩余积分: ${overview.quota.remaining}`);
   } catch (error) {
-    console.error(`读取账号状态失败: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`读取账号状态失败: ${redactSecrets(error)}`);
     process.exit(1);
   } finally {
     client.dispose();
@@ -103,11 +104,17 @@ if (command === 'status') {
 console.log(`站点: ${site.label}（${site.gateway}）\n`);
 console.log('打开下面的链接，用已登录该站点的浏览器继续：\n');
 
-const result = await startDeviceLogin({
-  siteId,
-  store,
-  onUrl: (url) => console.log(`${url}\n`),
-});
+let result: Awaited<ReturnType<typeof startDeviceLogin>>;
+try {
+  result = await startDeviceLogin({
+    siteId,
+    store,
+    onUrl: (url) => console.log(`${url}\n`),
+  });
+} catch (error) {
+  console.error(`登录失败: ${redactSecrets(error)}`);
+  process.exit(1);
+}
 
 console.log(`已写入 ${credentialPath}`);
 console.log(

@@ -46,11 +46,11 @@ export interface CredentialStore {
   clear(siteId: SiteId): Promise<boolean>;
 }
 
-export function defaultMachineIdPath(homeDir = os.homedir()): string {
+function defaultMachineIdPath(homeDir = os.homedir()): string {
   return path.join(homeDir, '.dsh', 'qwenwork-machine-id');
 }
 
-export function defaultCredentialPath(siteId: SiteId, homeDir = os.homedir()): string {
+function defaultCredentialPath(siteId: SiteId, homeDir = os.homedir()): string {
   return path.join(homeDir, '.dsh', siteOf(siteId).credentialFile);
 }
 
@@ -191,10 +191,6 @@ export class FileCredentialStore implements CredentialStore {
     this.pathResolver =
       opts.pathForSite ??
       ((siteId) => resolveSiteCredentialPath(siteId, undefined, opts.env, opts.homeDir));
-  }
-
-  filePathFor(siteId: SiteId): string {
-    return this.pathResolver(siteId);
   }
 
   async read(siteId: SiteId): Promise<StoredCredential | undefined> {

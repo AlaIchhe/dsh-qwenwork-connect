@@ -47,8 +47,6 @@ export interface SitePreset {
   readonly appBuild: string;
   readonly credentialFile: string;
   readonly envCredentialFile: string;
-  readonly machineIdFile: string;
-  readonly wallets: boolean;
   readonly fallbackModels: readonly ModelCatalogEntry[];
 }
 
@@ -160,8 +158,6 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     appBuild: '26090806',
     credentialFile: 'qwenwork-desktop.json',
     envCredentialFile: 'QWENWORK_CREDENTIAL_FILE',
-    machineIdFile: 'qwenwork-machine-id',
-    wallets: true,
     fallbackModels: CN_FALLBACK_MODELS,
   }),
   [SITE_INTL]: Object.freeze({
@@ -177,8 +173,6 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     appBuild: '26111002',
     credentialFile: 'qwenwork-global.json',
     envCredentialFile: 'QWENWORK_INTL_CREDENTIAL_FILE',
-    machineIdFile: 'qwenwork-machine-id',
-    wallets: false,
     fallbackModels: INTL_FALLBACK_MODELS,
   }),
 });
@@ -219,11 +213,7 @@ export function siteIdOfProvider(provider: unknown): SiteId | undefined {
   return SITE_IDS.find((id) => SITES[id].provider === provider);
 }
 
-export function allProviderIds(sites: readonly SiteId[] = SITE_IDS): string[] {
-  return sites.map((id) => SITES[id].provider);
-}
-
-export function formatBillingRate(rate: number | null | undefined): string {
+function formatBillingRate(rate: number | null | undefined): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return '';
   if (rate === 0) return '免费';
   return `x${rate.toFixed(2)}`;

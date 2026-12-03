@@ -6,7 +6,6 @@ import { SITE_CN, normalizeSiteId, type SiteId } from './sites.js';
 
 export const PLUGIN_PACKAGE_NAME = 'dsh-qwenwork-connect';
 export const PLUGIN_CORDIS_NAME = 'llm-qwenwork';
-export const PLUGIN_SETTINGS_NS = 'qwenwork';
 
 export const ROUTE_PREFIX = '/plugins/dsh-qwenwork-connect';
 export const STATUS_PATH = `${ROUTE_PREFIX}/status`;
@@ -141,24 +140,4 @@ export interface LoginStartResponse {
   readonly phase: LoginPhase;
   readonly url: string;
   readonly siteId: SiteId;
-}
-
-export interface LogoutResponse {
-  readonly ok: true;
-  readonly removed: boolean;
-  readonly siteId: SiteId;
-  readonly siteLabel: string;
-}
-
-export interface ToggleModelRequest {
-  readonly model: string;
-  readonly enabled: boolean;
-}
-
-export interface ToggleModelResponse {
-  readonly ok: true;
-  readonly unchanged?: boolean;
-  readonly siteId: SiteId;
-  readonly model: string;
-  readonly enabled: boolean;
 }

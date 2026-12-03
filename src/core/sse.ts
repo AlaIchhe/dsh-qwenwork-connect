@@ -4,15 +4,32 @@
  */
 
 import { decodeBody, looksEncoded } from './cosy.js';
-import { parseUpstreamFailureText, type ParsedUpstreamFailure } from './errors.js';
+import {
+  QwenError,
+  QwenErrorCode,
+  parseUpstreamFailureText,
+  type ParsedUpstreamFailure,
+} from './errors.js';
 
 export const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
+
+function exceedsMaxSseBytes(text: string): boolean {
+  // Fast path: each UTF-16 code unit encodes to at most 3 UTF-8 bytes
+  // (surrogate pairs are 2 UTF-16 units -> 4 UTF-8 bytes, i.e. 2 bytes/unit).
+  return text.length * 3 > MAX_SSE_BUFFER_BYTES && Buffer.byteLength(text, 'utf8') > MAX_SSE_BUFFER_BYTES;
+}
+
+function createOverflowError(): QwenError {
+  return new QwenError(
+    QwenErrorCode.SSE_OVERFLOW,
+    `上游单个流事件超过 ${MAX_SSE_BUFFER_BYTES} 字节上限，无法解析（可能是一次性附带过多图片或超长工具参数）。`,
+  );
+}
 
 export class SseParser {
   private buffer = '';
   private readonly decoder = new TextDecoder('utf-8');
   done = false;
-  droppedFrames = 0;
 
   push(chunk: string | Uint8Array | null | undefined): string[] {
     if (this.done) return [];
@@ -25,30 +42,20 @@ export class SseParser {
   }
 
   flush(): string[] {
-    const out = this.drain(true);
+    if (this.done) return [];
     try {
       const tail = this.decoder.decode();
       if (tail !== '') this.buffer += tail;
     } catch {
       /* already flushed */
     }
-    if (this.buffer !== '') {
-      const payload = extractData(this.buffer);
-      this.buffer = '';
-      if (payload !== null && payload !== '' && payload !== '[DONE]') out.push(payload);
-    }
-    return out;
+    return this.drain(true);
   }
 
   private drain(atEnd: boolean): string[] {
     const out: string[] = [];
-    if (this.buffer.length > MAX_SSE_BUFFER_BYTES) {
-      this.droppedFrames += 1;
-      this.buffer = '';
-      return out;
-    }
 
-    while (true) {
+    while (!this.done) {
       const nl = this.buffer.indexOf('\n');
       if (nl === -1) break;
 
@@ -56,21 +63,34 @@ export class SseParser {
       this.buffer = this.buffer.slice(nl + 1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
 
-      const payload = extractData(line);
-      if (payload !== null) {
-        if (payload === '[DONE]') {
-          this.done = true;
-          return out;
-        }
-        if (payload === '') {
-          this.droppedFrames += 1;
-          continue;
-        }
-        out.push(payload);
+      // Guard individual terminated events too, so a > 8 MiB single line ending
+      // with `\n` cannot bypass the ceiling while bursts of valid frames pass.
+      if (exceedsMaxSseBytes(line)) {
+        this.buffer = '';
+        this.done = true;
+        throw createOverflowError();
       }
+
+      const payload = extractData(line);
+      if (payload === null) continue;
+      if (payload === '[DONE]') {
+        this.done = true;
+        this.buffer = '';
+        break;
+      }
+      if (payload === '') continue;
+      out.push(payload);
     }
 
-    if (atEnd && this.buffer !== '') {
+    // Only the unterminated tail can grow across chunks without bound. Measure
+    // in UTF-8 bytes so multi-byte CJK payloads cannot understate wire size.
+    if (!this.done && exceedsMaxSseBytes(this.buffer)) {
+      this.buffer = '';
+      this.done = true;
+      throw createOverflowError();
+    }
+
+    if (atEnd && !this.done && this.buffer !== '') {
       const payload = extractData(this.buffer);
       this.buffer = '';
       if (payload !== null && payload !== '' && payload !== '[DONE]') out.push(payload);
@@ -80,7 +100,7 @@ export class SseParser {
   }
 }
 
-export function extractData(line: string): string | null {
+function extractData(line: string): string | null {
   if (line === '' || line.startsWith(':') || !line.startsWith('data:')) return null;
   let payload = line.slice(5);
   if (payload.startsWith(' ')) payload = payload.slice(1);

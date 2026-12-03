@@ -11,6 +11,8 @@ export const QwenErrorCode = {
   API_UNAUTHORIZED: 'API_UNAUTHORIZED',
   API_ERROR: 'API_ERROR',
   TLS_CERTIFICATE: 'TLS_CERTIFICATE',
+  /** The upstream stream produced a single event larger than the parser's buffer ceiling. */
+  SSE_OVERFLOW: 'SSE_OVERFLOW',
 } as const;
 
 export type QwenErrorCodeValue = (typeof QwenErrorCode)[keyof typeof QwenErrorCode];
@@ -32,6 +34,8 @@ const RECOVERY_HINTS: Readonly<Record<QwenErrorCodeValue, string>> = Object.free
     '上游网关请求失败，请稍后重试。',
   [QwenErrorCode.TLS_CERTIFICATE]:
     '企业 VPC 网关证书校验失败。请在插件配置中设置 `vpc.caCertPath`（自签根证书路径）或显式开启 `vpc.insecureTls: true`。',
+  [QwenErrorCode.SSE_OVERFLOW]:
+    '上游返回了超过 8 MiB 的单个流事件，无法解析。请缩短输入（例如减少一次性附带的图片数量）后重试。',
 });
 
 export class QwenError extends Error {
@@ -45,7 +49,8 @@ export class QwenError extends Error {
     message: string,
     opts: { cause?: unknown; recovery?: string; retryable?: boolean; status?: number } = {},
   ) {
-    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
+    const safeMessage = redactSecrets(message, 2000);
+    super(safeMessage, opts.cause !== undefined ? { cause: opts.cause } : undefined);
     this.name = 'QwenError';
     this.code = code;
     this.recovery = opts.recovery ?? RECOVERY_HINTS[code];
@@ -69,14 +74,34 @@ export function isQwenError(error: unknown): error is QwenError {
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu;
 const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/giu;
-const SECRET_KV_RE = /(\b(?:code|token|refresh_token|access_token|id_token|secret|password)=)[^&\s]+/giu;
+
+/**
+ * Credential field names as upstream and auth endpoints spell them (snake_case,
+ * camelCase, and hyphenated headers). Bare `code` is intentionally excluded from
+ * JSON redaction so upstream error codes like `{"code":"10605"}` remain visible
+ * in diagnostics, while OAuth query-string `code=...` is still redacted.
+ */
+const SECRET_COMMON_FIELDS =
+  'authorization_code|authorizationCode|device_code|deviceCode|user_code|userCode|code_verifier|codeVerifier|verifier|token|device_token|deviceToken|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|secret|client_secret|clientSecret|password|api_key|apiKey|x-api-key';
+const SECRET_KV_RE = new RegExp(`(\\b(?:code|${SECRET_COMMON_FIELDS})=)[^&\\s"'<>]+`, 'giu');
+const SECRET_JSON_RE = new RegExp(
+  `("(?:${SECRET_COMMON_FIELDS})"\\s*:\\s*")((?:\\\\.|[^"\\\\])*)(")`,
+  'giu',
+);
+const SECRET_HEADER_RE =
+  /(\b(?:x-api-key|api-key|apikey|authorization)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)[^\s,;"']+/giu;
+const COOKIE_HEADER_RE =
+  /(\b(?:set-cookie|cookie)\s*:\s*)(?:[^=\s;]+=[^;\r\n]+(?:;\s*)?)+/giu;
 
 export function redactSecrets(input: unknown, maxLength = 500): string {
   const raw = input instanceof Error ? input.message : String(input ?? '');
   return raw
-    .replace(JWT_RE, '[redacted token]')
+    .replace(SECRET_JSON_RE, '$1[redacted]$3')
     .replace(BEARER_RE, '$1[redacted]')
+    .replace(COOKIE_HEADER_RE, '$1[redacted]')
+    .replace(SECRET_HEADER_RE, '$1[redacted]')
     .replace(SECRET_KV_RE, '$1[redacted]')
+    .replace(JWT_RE, '[redacted token]')
     .slice(0, maxLength);
 }
 

@@ -47,6 +47,7 @@ import {
   type OpenAiToolSpec,
   type QwenWireMessage,
 } from '../core/gateway-client.js';
+import { readResponseText } from '../core/transport.js';
 import { ToolCallIndexNormalizer, type NormalizedUsage } from '../core/sse.js';
 import {
   MAX_INPUT_TOKENS,
@@ -57,16 +58,12 @@ import {
   type SiteId,
 } from '../shared/sites.js';
 import {
-  DEFAULT_IMAGE_MAX_COUNT,
   DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES,
-  DEFAULT_IMAGE_MAX_TOTAL_BYTES,
   DEFAULT_IMAGE_PIXEL_BUDGET,
 } from './config.js';
 import type { SiteRuntime } from './site-runtime.js';
 import type { DebugTracer } from './trace.js';
 
-export const MAX_REQUEST_IMAGE_BYTES = DEFAULT_IMAGE_MAX_TOTAL_BYTES;
-export const MAX_REQUEST_IMAGES = DEFAULT_IMAGE_MAX_COUNT;
 const REQUEST_IMAGE_PIXEL_BUDGET = DEFAULT_IMAGE_PIXEL_BUDGET;
 const REQUEST_IMAGE_MAX_BYTES = DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES;
 
@@ -313,7 +310,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       upstreamRequestId = requestId;
 
       if (!response.ok) {
-        const text = await response.text().catch(() => '');
+        const text = await readResponseText(response, {
+          timeoutMs: timeouts.headerMs,
+          signal: options.signal,
+          maxBytes: 64 * 1024,
+        }).catch(() => '');
         const parsed = parseUpstreamFailureText(text);
         const failure = classifyUpstreamFailure({ status: response.status, ...parsed });
         throw new LlmError(failure.message, failure.llmCode, {
@@ -569,6 +570,14 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         }
         if (error.code === 'TLS_CERTIFICATE') {
           throw new LlmError(`${error.message} ${error.recovery}`, 'TRANSPORT', { cause: error });
+        }
+        // Deterministic oversized event: map to built-in non-retryable INVALID_RESPONSE
+        // (valid across both DSH 0.2.2 and 0.2.3 BuiltinLlmFailureCode) with recovery hint.
+        if (error.code === 'SSE_OVERFLOW') {
+          throw new LlmError(`${error.message} ${error.recovery}`, 'INVALID_RESPONSE', {
+            cause: error,
+            ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+          });
         }
       }
       throw new LlmError(`QwenWork transport failed: ${redactSecrets(error)}`, 'TRANSPORT', {

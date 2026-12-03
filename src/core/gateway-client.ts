@@ -34,17 +34,18 @@ import {
 import {
   createGatewayTransport,
   isVpcEndpoint,
+  readResponseText,
   resolveGatewayEndpoint,
   type GatewayTransport,
   type VpcTlsOptions,
 } from './transport.js';
 
-export const REFRESH_PATH = '/api/v1/deviceToken/refresh';
-export const CATALOG_PATH = '/algo/api/v2/model/list?Encode=1';
-export const INFER_PATH =
+const REFRESH_PATH = '/api/v1/deviceToken/refresh';
+const CATALOG_PATH = '/algo/api/v2/model/list?Encode=1';
+const INFER_PATH =
   '/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1';
 
-export const REST_ENDPOINTS = Object.freeze({
+const REST_ENDPOINTS = Object.freeze({
   accountContext:
     '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing',
   quotaUsage: '/api/v2/quota/usage',
@@ -222,6 +223,7 @@ export interface GatewayClientOptions {
   readonly getTlsOptions?: () => VpcTlsOptions;
   readonly fetchImpl?: typeof fetch;
   readonly cosyVersionOverride?: () => string | undefined;
+  readonly requestTimeoutMs?: number;
 }
 
 export class GatewayClient {
@@ -230,6 +232,7 @@ export class GatewayClient {
   private readonly getTlsOptions: () => VpcTlsOptions;
   private readonly baseFetch: typeof fetch;
   private readonly cosyVersionOverride?: () => string | undefined;
+  private readonly requestTimeoutMs?: number;
 
   private refreshInflight: Promise<StoredCredential> | null = null;
   private transportCache: { key: string; transport: GatewayTransport } | null = null;
@@ -240,6 +243,7 @@ export class GatewayClient {
     this.getTlsOptions = options.getTlsOptions ?? (() => ({}));
     this.baseFetch = options.fetchImpl ?? globalThis.fetch;
     this.cosyVersionOverride = options.cosyVersionOverride;
+    this.requestTimeoutMs = options.requestTimeoutMs;
   }
 
   dispose(): void {
@@ -349,22 +353,50 @@ export class GatewayClient {
       mode: 'json',
     });
 
-    const response = await this.doFetch(endpoint, url, {
-      method: 'GET',
-      headers,
-      signal,
-    });
+    const ac = new AbortController();
+    const timeoutMs = this.requestTimeoutMs ?? 20_000;
+    const timer = setTimeout(
+      () => ac.abort(new DOMException(`model list timeout after ${timeoutMs}ms`, 'TimeoutError')),
+      timeoutMs,
+    );
+    const signals = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+
+    let response: Response;
+    let text: string;
+    try {
+      response = await this.doFetch(endpoint, url, {
+        method: 'GET',
+        headers,
+        signal: signals,
+      });
+      text = await readResponseText(response, { signal: signals });
+    } catch (error) {
+      if (error instanceof QwenError) throw error;
+      throw new QwenError(
+        QwenErrorCode.API_ERROR,
+        `拉取模型目录失败（网络错误）：${redactSecrets(error)}`,
+        { cause: error, retryable: true },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
     if (!response.ok) {
       throw new QwenError(
         response.status === 401 || response.status === 403
           ? QwenErrorCode.API_UNAUTHORIZED
           : QwenErrorCode.API_ERROR,
-        `model list HTTP ${response.status}`,
+        `model list HTTP ${response.status}${text ? `: ${redactSecrets(text, 200)}` : ''}`,
         { status: response.status, retryable: response.status >= 500 || response.status === 429 },
       );
     }
 
-    const payload = await response.json();
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch (error) {
+      throw new QwenError(QwenErrorCode.API_ERROR, 'model list response is not valid JSON', { cause: error });
+    }
     const parsed = parseCatalogPayload(payload);
     if (parsed.length === 0) {
       throw new QwenError(QwenErrorCode.API_ERROR, 'model list returned no usable models');
@@ -487,8 +519,13 @@ export class GatewayClient {
     refreshToken: string,
   ): Promise<{ token: string; refreshToken: string | null; expiresAt: string | null }> {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 15_000);
+    const timeoutMs = this.requestTimeoutMs ?? 15_000;
+    const timer = setTimeout(
+      () => ac.abort(new DOMException(`refresh timeout after ${timeoutMs}ms`, 'TimeoutError')),
+      timeoutMs,
+    );
     let response: Response;
+    let text: string;
     try {
       response = await this.doFetch(endpoint, `${endpoint}${REFRESH_PATH}`, {
         method: 'POST',
@@ -499,6 +536,7 @@ export class GatewayClient {
         body: JSON.stringify({ refresh_token: refreshToken }),
         signal: ac.signal,
       });
+      text = await readResponseText(response, { signal: ac.signal, maxBytes: 256 * 1024 });
     } catch (error) {
       if (error instanceof QwenError) throw error;
       throw new QwenError(
@@ -510,7 +548,6 @@ export class GatewayClient {
       clearTimeout(timer);
     }
 
-    const text = await response.text().catch(() => '');
     if (!response.ok) {
       const rejected = response.status === 400 || response.status === 401 || response.status === 403;
       throw new QwenError(
@@ -545,10 +582,15 @@ export class GatewayClient {
   ): Promise<unknown> {
     const site = siteOf(this.siteId);
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 20_000);
+    const timeoutMs = this.requestTimeoutMs ?? 20_000;
+    const timer = setTimeout(
+      () => ac.abort(new DOMException(`REST ${pathname} timeout after ${timeoutMs}ms`, 'TimeoutError')),
+      timeoutMs,
+    );
     const signals = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
 
     let response: Response;
+    let text: string;
     try {
       response = await this.doFetch(endpoint, `${endpoint}${pathname}`, {
         method: 'GET',
@@ -565,6 +607,7 @@ export class GatewayClient {
         },
         signal: signals,
       });
+      text = await readResponseText(response, { signal: signals });
     } catch (error) {
       if (error instanceof QwenError) throw error;
       throw new QwenError(
@@ -576,7 +619,6 @@ export class GatewayClient {
       clearTimeout(timer);
     }
 
-    const text = await response.text().catch(() => '');
     if (response.status === 401 || response.status === 403) {
       throw new QwenError(
         QwenErrorCode.API_UNAUTHORIZED,
@@ -660,6 +702,9 @@ async function* iterateFrames(
     }, ms);
   };
 
+  // Keep the first-content deadline armed across keepalive-only comments and
+  // empty/heartbeat `skip` frames until an effective content or error frame arrives.
+  let sawEffectiveFrame = false;
   arm(opts.firstContentTimeoutMs, `first content timeout after ${opts.firstContentTimeoutMs}ms`);
 
   try {
@@ -670,9 +715,16 @@ async function* iterateFrames(
         throw new DOMException(timedOutReason, 'TimeoutError');
       }
       if (done) break;
-      arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
+      if (sawEffectiveFrame) {
+        arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
+      }
       for (const payload of parser.push(value)) {
-        yield parseQwenWorkFrame(payload);
+        const frame = parseQwenWorkFrame(payload);
+        if (!sawEffectiveFrame && isProgressFrame(frame)) {
+          sawEffectiveFrame = true;
+          arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
+        }
+        yield frame;
       }
     }
 
@@ -685,6 +737,18 @@ async function* iterateFrames(
     if (timer !== undefined) clearTimeout(timer);
     reader.releaseLock();
   }
+}
+
+function isProgressFrame(frame: QwenWorkFrame): boolean {
+  if (frame.kind === 'error') return true;
+  if (frame.kind !== 'chunk') return false;
+  return (
+    frame.delta.content !== undefined ||
+    frame.delta.reasoning !== undefined ||
+    (frame.delta.toolCalls !== undefined && frame.delta.toolCalls.length > 0) ||
+    frame.finishReason !== null ||
+    frame.usage !== undefined
+  );
 }
 
 // ── Parsers ──────────────────────────────────────────────────────────────────
@@ -756,7 +820,7 @@ function defaultContextConfigWindow(config: unknown): number | undefined {
   return defaultTokens ?? max;
 }
 
-export function extractAccountContext(payload: unknown): AccountOverview | null {
+function extractAccountContext(payload: unknown): AccountOverview | null {
   if (!isRecord(payload)) return null;
   const root = isRecord(payload.data) ? payload.data : payload;
   const user = isRecord(root.user) ? root.user : {};

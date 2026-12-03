@@ -11,7 +11,7 @@ import zlib from 'node:zlib';
 import { siteOf, type SiteId } from '../shared/sites.js';
 import { decodeJwtPayload, type StoredCredential } from './credentials.js';
 
-export const VPC_MARKER = '.vpc.';
+const VPC_MARKER = '.vpc.';
 
 export interface VpcTlsOptions {
   readonly caCertPath?: string;
@@ -193,4 +193,88 @@ function toFetchHeaders(raw: http.IncomingHttpHeaders): Headers {
     }
   }
   return headers;
+}
+
+const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Read a Fetch `Response` body as UTF-8 text while enforcing both an AbortSignal/timeout
+ * (cancelling the underlying stream even on custom `ReadableStream` responses that ignore
+ * fetch-level signals) and a hard UTF-8 byte cap.
+ */
+export async function readResponseText(
+  response: Response,
+  opts: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly maxBytes?: number;
+  } = {},
+): Promise<string> {
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timeoutAc: AbortController | undefined;
+  let effectiveSignal = opts.signal;
+
+  if (opts.timeoutMs !== undefined) {
+    timeoutAc = new AbortController();
+    const ms = opts.timeoutMs;
+    timer = setTimeout(() => {
+      timeoutAc!.abort(new DOMException(`Response body timeout after ${ms}ms`, 'TimeoutError'));
+    }, ms);
+    effectiveSignal = opts.signal
+      ? AbortSignal.any([opts.signal, timeoutAc.signal])
+      : timeoutAc.signal;
+  }
+
+  try {
+    if (effectiveSignal?.aborted) {
+      throw abortReasonToError(effectiveSignal.reason);
+    }
+    if (!response.body) {
+      return await response.text();
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let out = '';
+    let totalBytes = 0;
+
+    const onAbort = () => {
+      void reader.cancel(effectiveSignal?.reason).catch(() => undefined);
+    };
+    effectiveSignal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (effectiveSignal?.aborted) {
+          throw abortReasonToError(effectiveSignal.reason);
+        }
+        if (done) break;
+        if (value === undefined) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          const allowed = value.byteLength - (totalBytes - maxBytes);
+          if (allowed > 0) {
+            out += decoder.decode(value.subarray(0, allowed), { stream: false });
+          }
+          void reader.cancel('response body exceeded maxBytes').catch(() => undefined);
+          return out;
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      effectiveSignal?.removeEventListener('abort', onAbort);
+      reader.releaseLock();
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function abortReasonToError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  return new DOMException(typeof reason === 'string' ? reason : 'Response body read aborted', 'AbortError');
 }

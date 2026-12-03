@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_SSE_BUFFER_BYTES,
   SseParser,
   ToolCallIndexNormalizer,
   encodeBody,
@@ -102,4 +103,62 @@ test('ToolCallIndexNormalizer separates parallel claude-pool index=0 calls', () 
   assert.equal(c1b[0].index, 0);
   assert.equal(c2[0].index, 1);
   assert.equal(c2b[0].index, 1);
+});
+
+test('SseParser preserves all frames when a >8 MiB burst of valid frames arrives in one chunk', () => {
+  const parser = new SseParser();
+  const unit = `data: {"text":"${'x'.repeat(200)}"}\n\n`;
+  const count = Math.ceil((MAX_SSE_BUFFER_BYTES + 256 * 1024) / unit.length);
+  const burst = `${unit.repeat(count)}data: [DONE]\n\n`;
+  // Ensure the burst genuinely exceeds the 8 MiB ceiling so this test catches pre-parse drops.
+  assert.ok(Buffer.byteLength(burst, 'utf8') > MAX_SSE_BUFFER_BYTES);
+
+  const payloads = parser.push(burst);
+  assert.equal(payloads.length, count);
+  assert.equal(parser.done, true);
+});
+
+test('SseParser throws SSE_OVERFLOW on an oversized unterminated event', () => {
+  const parser = new SseParser();
+  const huge = 'data: ' + 'x'.repeat(MAX_SSE_BUFFER_BYTES + 64);
+  assert.throws(
+    () => parser.push(huge),
+    (error) => {
+      assert.equal(error.code, 'SSE_OVERFLOW');
+      assert.equal(error.retryable, false);
+      assert.match(error.recovery, /8 MiB/);
+      return true;
+    },
+  );
+  assert.equal(parser.done, true);
+});
+
+test('SseParser also throws SSE_OVERFLOW on a single terminated line exceeding 8 MiB', () => {
+  const parser = new SseParser();
+  const hugeLine = `data: ${'x'.repeat(MAX_SSE_BUFFER_BYTES + 64)}\n\n`;
+  assert.throws(
+    () => parser.push(hugeLine),
+    (error) => {
+      assert.equal(error.code, 'SSE_OVERFLOW');
+      assert.equal(error.retryable, false);
+      return true;
+    },
+  );
+  assert.equal(parser.done, true);
+});
+
+test('SseParser measures the overflow ceiling in UTF-8 bytes rather than UTF-16 code units', () => {
+  const parser = new SseParser();
+  // 3 UTF-8 bytes per CJK char: 3 MiB of UTF-16 code units is 9 MiB on the wire.
+  const payload = '中'.repeat(3 * 1024 * 1024);
+  assert.ok(payload.length < MAX_SSE_BUFFER_BYTES);
+  assert.ok(Buffer.byteLength(payload, 'utf8') > MAX_SSE_BUFFER_BYTES);
+  assert.throws(
+    () => parser.push(`data: ${payload}`),
+    (error) => {
+      assert.equal(error.code, 'SSE_OVERFLOW');
+      assert.equal(error.retryable, false);
+      return true;
+    },
+  );
 });

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  QwenError,
+  QwenErrorCode,
   classifyUpstreamFailure,
   parseUpstreamFailureText,
   redactSecrets,
@@ -99,4 +101,73 @@ test('redactSecrets strips JWTs, Bearer headers, and secret query parameters', (
   assert.equal(redacted.includes('secretToken123'), false);
   assert.equal(redacted.includes('r999'), false);
   assert.equal(redacted.includes('[redacted]'), true);
+});
+
+test('redactSecrets covers echoed JSON credentials including device_token while keeping upstream error codes', () => {
+  const refreshEcho = JSON.stringify({
+    code: '10605',
+    error: 'invalid_grant',
+    refresh_token: 'rt-live-1234567890',
+    device_token: 'dt-live-111',
+    deviceToken: 'dt-live-222',
+    accessToken: 'at-987',
+    clientSecret: 'cs-654',
+  });
+  const redacted = redactSecrets(refreshEcho);
+  assert.equal(redacted.includes('rt-live-1234567890'), false);
+  assert.equal(redacted.includes('dt-live-111'), false);
+  assert.equal(redacted.includes('dt-live-222'), false);
+  assert.equal(redacted.includes('at-987'), false);
+  assert.equal(redacted.includes('cs-654'), false);
+  assert.equal(
+    redacted,
+    '{"code":"10605","error":"invalid_grant","refresh_token":"[redacted]","device_token":"[redacted]","deviceToken":"[redacted]","accessToken":"[redacted]","clientSecret":"[redacted]"}',
+  );
+});
+
+test('redactSecrets covers header forms including Basic, Token, and raw JWT values', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123';
+  assert.equal(redactSecrets('x-api-key=sk-live-123456'), 'x-api-key=[redacted]');
+  assert.equal(
+    redactSecrets('fetch failed for x-api-key: sk-live-123456 (401)'),
+    'fetch failed for x-api-key: [redacted] (401)',
+  );
+  assert.equal(redactSecrets('Authorization: Bearer abc.def'), 'Authorization: Bearer [redacted]');
+  assert.equal(redactSecrets('Authorization: Basic dXNlcjpwYXNz'), 'Authorization: Basic [redacted]');
+  assert.equal(redactSecrets('Authorization: Token tok-xyz'), 'Authorization: Token [redacted]');
+  assert.equal(redactSecrets(`Authorization: ${jwt}`), 'Authorization: [redacted]');
+  assert.equal(redactSecrets(`bare jwt ${jwt}`), 'bare jwt [redacted token]');
+});
+
+test('redactSecrets leaves ordinary prose and non-secret query params intact', () => {
+  const kept = 'HTTP 401 Unauthorized: token expired, please sign in again';
+  assert.equal(redactSecrets(kept), kept);
+  assert.equal(redactSecrets('model=gpt-4o&region=cn'), 'model=gpt-4o&region=cn');
+  assert.equal(redactSecrets('the authorization step failed'), 'the authorization step failed');
+  assert.equal(
+    redactSecrets('https://example.com/cb?code=oauth-secret-1&state=ok'),
+    'https://example.com/cb?code=[redacted]&state=ok',
+  );
+  assert.equal(
+    redactSecrets('https://gateway.example/poll?nonce=n1&verifier=pkce-secret-99'),
+    'https://gateway.example/poll?nonce=n1&verifier=[redacted]',
+  );
+  assert.equal(
+    redactSecrets('{"code_verifier":"cv-1","codeVerifier":"cv-2"}'),
+    '{"code_verifier":"[redacted]","codeVerifier":"[redacted]"}',
+  );
+  assert.equal(
+    redactSecrets('Cookie: sid=secret123; csrf=tok456'),
+    'Cookie: [redacted]',
+  );
+  assert.equal(redactSecrets('cookie: missing'), 'cookie: missing');
+});
+
+test('QwenError redacts secrets in its message by default', () => {
+  const err = new QwenError(
+    QwenErrorCode.API_ERROR,
+    'failed: {"refresh_token":"rt-raw-leak","code":"10605"}',
+  );
+  assert.equal(err.message.includes('rt-raw-leak'), false);
+  assert.equal(err.message, 'failed: {"refresh_token":"[redacted]","code":"10605"}');
 });

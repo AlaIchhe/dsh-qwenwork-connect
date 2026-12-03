@@ -25,8 +25,8 @@ import {
   type SiteId,
 } from '../shared/sites.js';
 
-export const PREFS_CONFIG_FIELD = 'disabledModels';
-export const DEFAULT_MAX_AUTO_CONTINUES = 2;
+const PREFS_CONFIG_FIELD = 'disabledModels';
+const DEFAULT_MAX_AUTO_CONTINUES = 2;
 
 export const DEFAULT_IMAGE_MAX_TOTAL_BYTES = 6 * 1024 * 1024;
 export const DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES = 1 * 1024 * 1024;
@@ -488,7 +488,7 @@ export function nextSettingsRawConfig(
   return base;
 }
 
-export function disabledDict(config: unknown): Record<string, string[]> {
+function disabledDict(config: unknown): Record<string, string[]> {
   if (config === null || config === undefined || typeof config !== 'object') return {};
   const field = (config as Record<string, unknown>)[PREFS_CONFIG_FIELD];
   const value = unwrap<unknown>(field);
