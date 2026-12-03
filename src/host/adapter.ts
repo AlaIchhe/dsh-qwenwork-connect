@@ -570,6 +570,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (error.code === 'TLS_CERTIFICATE') {
           throw new LlmError(`${error.message} ${error.recovery}`, 'TRANSPORT', { cause: error });
         }
+        // Deterministic: the same oversized event arrives again on a retry, so this
+        // stays outside the retryable set and reports the recovery hint instead.
+        if (error.code === 'SSE_OVERFLOW') {
+          throw new LlmError(`${error.message} ${error.recovery}`, 'STREAM_OVERFLOW', { cause: error });
+        }
       }
       throw new LlmError(`QwenWork transport failed: ${redactSecrets(error)}`, 'TRANSPORT', {
         cause: error,

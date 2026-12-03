@@ -103,3 +103,35 @@ test('ToolCallIndexNormalizer separates parallel claude-pool index=0 calls', () 
   assert.equal(c2[0].index, 1);
   assert.equal(c2b[0].index, 1);
 });
+
+test('SseParser keeps every frame when a burst arrives in one chunk', () => {
+  const parser = new SseParser();
+  const frames = [];
+  for (let i = 0; i < 45000; i += 1) frames.push(`data: {"i":${i}}`);
+  const payloads = parser.push(`${frames.join('\n\n')}\n\ndata: [DONE]\n\n`);
+  // A multi-megabyte burst of valid frames used to trip the buffer ceiling check,
+  // which ran before parsing and discarded the whole buffer with no error raised.
+  assert.equal(parser.droppedFrames, 0);
+  assert.equal(payloads.length, 45000);
+  assert.equal(payloads[0], '{"i":0}');
+  assert.equal(payloads.at(-1), '{"i":44999}');
+  assert.equal(parser.done, true);
+});
+
+test('SseParser throws SSE_OVERFLOW on an oversized unterminated event', () => {
+  const parser = new SseParser();
+  const huge = 'data: ' + 'x'.repeat(9 * 1024 * 1024);
+  assert.throws(() => parser.push(huge), (error) => {
+    assert.equal(error.code, 'SSE_OVERFLOW');
+    assert.equal(error.retryable, false);
+    assert.match(error.recovery, /8 MiB/);
+    return true;
+  });
+});
+
+test('SseParser measures the overflow ceiling in bytes, not UTF-16 units', () => {
+  const parser = new SseParser();
+  // 3 UTF-8 bytes each: 3 MiB of code points is 9 MiB on the wire.
+  const payload = '中'.repeat(3 * 1024 * 1024);
+  assert.throws(() => parser.push(`data: ${payload}`), /8 MiB|上限/);
+});

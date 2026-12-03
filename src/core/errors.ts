@@ -11,6 +11,8 @@ export const QwenErrorCode = {
   API_UNAUTHORIZED: 'API_UNAUTHORIZED',
   API_ERROR: 'API_ERROR',
   TLS_CERTIFICATE: 'TLS_CERTIFICATE',
+  /** The upstream stream produced a single event larger than the parser's buffer ceiling. */
+  SSE_OVERFLOW: 'SSE_OVERFLOW',
 } as const;
 
 export type QwenErrorCodeValue = (typeof QwenErrorCode)[keyof typeof QwenErrorCode];
@@ -32,6 +34,8 @@ const RECOVERY_HINTS: Readonly<Record<QwenErrorCodeValue, string>> = Object.free
     '上游网关请求失败，请稍后重试。',
   [QwenErrorCode.TLS_CERTIFICATE]:
     '企业 VPC 网关证书校验失败。请在插件配置中设置 `vpc.caCertPath`（自签根证书路径）或显式开启 `vpc.insecureTls: true`。',
+  [QwenErrorCode.SSE_OVERFLOW]:
+    '上游返回了超过 8 MiB 的单个流事件，无法解析。请缩短输入（例如减少一次性附带的图片数量）后重试。',
 });
 
 export class QwenError extends Error {

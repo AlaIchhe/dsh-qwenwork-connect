@@ -4,7 +4,12 @@
  */
 
 import { decodeBody, looksEncoded } from './cosy.js';
-import { parseUpstreamFailureText, type ParsedUpstreamFailure } from './errors.js';
+import {
+  QwenError,
+  QwenErrorCode,
+  parseUpstreamFailureText,
+  type ParsedUpstreamFailure,
+} from './errors.js';
 
 export const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
 
@@ -42,13 +47,8 @@ export class SseParser {
 
   private drain(atEnd: boolean): string[] {
     const out: string[] = [];
-    if (this.buffer.length > MAX_SSE_BUFFER_BYTES) {
-      this.droppedFrames += 1;
-      this.buffer = '';
-      return out;
-    }
 
-    while (true) {
+    while (!this.done) {
       const nl = this.buffer.indexOf('\n');
       if (nl === -1) break;
 
@@ -57,20 +57,32 @@ export class SseParser {
       if (line.endsWith('\r')) line = line.slice(0, -1);
 
       const payload = extractData(line);
-      if (payload !== null) {
-        if (payload === '[DONE]') {
-          this.done = true;
-          return out;
-        }
-        if (payload === '') {
-          this.droppedFrames += 1;
-          continue;
-        }
-        out.push(payload);
+      if (payload === null) continue;
+      if (payload === '[DONE]') {
+        this.done = true;
+        break;
       }
+      if (payload === '') {
+        this.droppedFrames += 1;
+        continue;
+      }
+      out.push(payload);
     }
 
-    if (atEnd && this.buffer !== '') {
+    // Every terminated event line is consumed as soon as its newline arrives, so
+    // only the unterminated tail can grow without bound. Measuring that tail keeps
+    // the memory ceiling while leaving bursts of legitimate frames — which merely
+    // arrive in one chunk — intact. Measured in bytes because a UTF-16 length
+    // understates multi-byte payloads by up to 3x.
+    if (!this.done && Buffer.byteLength(this.buffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
+      this.buffer = '';
+      throw new QwenError(
+        QwenErrorCode.SSE_OVERFLOW,
+        `上游单个流事件超过 ${MAX_SSE_BUFFER_BYTES} 字节上限，无法解析（可能是一次性附带过多图片或超长工具参数）。`,
+      );
+    }
+
+    if (atEnd && !this.done && this.buffer !== '') {
       const payload = extractData(this.buffer);
       this.buffer = '';
       if (payload !== null && payload !== '' && payload !== '[DONE]') out.push(payload);
