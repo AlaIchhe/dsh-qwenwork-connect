@@ -307,6 +307,9 @@ async function handleModelsToggle(
   }
   const enabled = payload.enabled;
 
+  if (!runtime.hasCatalogLoaded()) {
+    await runtime.refreshCatalog(false);
+  }
   const catalog = runtime.allModels();
   if (!catalog.some((m) => m.id === modelKey)) {
     sendJson(res, 400, {

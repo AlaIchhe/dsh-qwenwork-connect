@@ -54,6 +54,8 @@ export function apply(ctx: HostContext, config?: unknown): void {
   };
 
   const settingsNs = ctx.fiber?.entry?.options?.id ?? name;
+  let skipInitialCredentialsReady =
+    ctx.get?.<OptionalCredentialsService>('credentials') !== undefined;
   const runtimes = new Map<SiteId, SiteRuntime>();
   for (const siteId of initialConfig.enabledSites) {
     try {
@@ -127,6 +129,19 @@ export function apply(ctx: HostContext, config?: unknown): void {
       ctx.logger?.error?.('dsh-qwenwork-connect: LLM adapter registration failed', error);
     }
   }
+
+  // ---- Re-sync catalogs when optional DSH credentials service mounts ----
+  // At startup `credentials` may mount after `llm`, so the initial background
+  // sync could have fallen back to a missing/stale FileCredentialStore.
+  ctx.inject(['credentials'], () => {
+    if (skipInitialCredentialsReady) {
+      skipInitialCredentialsReady = false;
+      return;
+    }
+    for (const runtime of runtimes.values()) {
+      runtime.onCredentialsReady();
+    }
+  });
 
   // ---- Unified WebServer routes for settings card & composer readout ----
   ctx.inject(['webServer'], (webCtx) => {

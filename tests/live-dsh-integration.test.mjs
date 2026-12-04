@@ -164,6 +164,9 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
   const ctx = new Context();
 
   // Mount real DSH services (same stack as real host, including real HostConnectionService)
+  const credentialsReady = new Promise((resolve) => {
+    ctx.inject(['credentials'], () => resolve());
+  });
   const fCreds = ctx.plugin(LocalCredentials, { watch: false });
   const fLlm = ctx.plugin(LlmRuntime);
   const fAttach = ctx.plugin(LocalAttachmentStore, { dshHome: tmpAttachHome });
@@ -178,52 +181,55 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
     stallGuard: { enabled: true, maxContinues: 2 },
   });
 
-  await Promise.all([
-    fCreds.ready,
-    fLlm.ready,
-    fAttach.ready,
-    fWeb.ready,
-    fConn.ready,
-    fProj.ready,
-    fPlugin.ready,
-  ]);
-  const disposeAuth = ctx['connection.authentication'].register({
-    authenticate(req) {
-      const token =
-        req.headers instanceof Headers
-          ? req.headers.get('x-test-auth')
-          : req.headers['x-test-auth'];
-      return token === 'owner' ? ctx.connection.browserPeer : undefined;
-    },
-  });
-  const authHeaders = { 'x-test-auth': 'owner' };
-  // Give async sessionProjections.register() inside installStallGuard one tick to settle
-  await new Promise((r) => setImmediate(r));
-
-  // Detect which site has real credentials on this machine (without exposing secrets)
-  const fileStore = new FileCredentialStore();
-  let activeSite = null;
-  for (const siteId of ['cn', 'intl']) {
-    const dshRec = await ctx.credentials.readRecord(`llm-qwenwork/${siteId}`);
-    const fileRec = await fileStore.read(siteId);
-    if ((dshRec?.kind === 'grant' && dshRec?.payload?.token) || fileRec?.token) {
-      activeSite = siteId;
-      break;
-    }
-  }
-  assert.ok(
-    activeSite !== null,
-    'No real local QwenWork credential found (~/.dsh/.credentials.yaml or ~/.dsh/qwenwork-desktop.json). Please sign in first.',
-  );
-
-  const provider = activeSite === 'intl' ? 'qwenwork-intl' : 'qwenwork';
-  const origin = ctx.webServer.getOrigin();
-  const port = ctx.webServer.port;
-  assert.ok(typeof port === 'number' && port > 0);
-
-  let vlModelId = null;
+  let disposeAuth = () => {};
 
   try {
+    await Promise.all([
+      fCreds.ready,
+      credentialsReady,
+      fLlm.ready,
+      fAttach.ready,
+      fWeb.ready,
+      fConn.ready,
+      fProj.ready,
+      fPlugin.ready,
+    ]);
+    disposeAuth = ctx['connection.authentication'].register({
+      authenticate(req) {
+        const token =
+          req.headers instanceof Headers
+            ? req.headers.get('x-test-auth')
+            : req.headers['x-test-auth'];
+        return token === 'owner' ? ctx.connection.browserPeer : undefined;
+      },
+    });
+    const authHeaders = { 'x-test-auth': 'owner' };
+    // Give async sessionProjections.register() inside installStallGuard one tick to settle
+    await new Promise((r) => setImmediate(r));
+
+    // Detect which site has real credentials on this machine (without exposing secrets)
+    const fileStore = new FileCredentialStore();
+    let activeSite = null;
+    for (const siteId of ['cn', 'intl']) {
+      const dshRec = await ctx.credentials.readRecord(`llm-qwenwork/${siteId}`);
+      const fileRec = await fileStore.read(siteId);
+      if ((dshRec?.kind === 'grant' && dshRec?.payload?.token) || fileRec?.token) {
+        activeSite = siteId;
+        break;
+      }
+    }
+    assert.ok(
+      activeSite !== null,
+      'No real local QwenWork credential found (~/.dsh/.credentials.yaml or ~/.dsh/qwenwork-desktop.json). Please sign in first.',
+    );
+
+    const provider = activeSite === 'intl' ? 'qwenwork-intl' : 'qwenwork';
+    const origin = ctx.webServer.getOrigin();
+    const port = ctx.webServer.port;
+    assert.ok(typeof port === 'number' && port > 0);
+
+    let vlModelId = null;
+
     await t.test('1. Real HTTP /status, live catalog sync, Host guard, and configurable provider metadata', async () => {
       // Untrusted Host must be rejected with 403 by real DSH HostConnectionService
       const denied = await rawHttpGet({

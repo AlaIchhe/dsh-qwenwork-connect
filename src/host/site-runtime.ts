@@ -100,6 +100,7 @@ export class SiteRuntime {
   private catalogAuthNoticed = false;
   private catalogTimer: ReturnType<typeof setInterval> | null = null;
   private lastAuthenticated: boolean | null = null;
+  private disposed = false;
 
   // Account overview short-TTL cache + per-site baseline
   private accountCache: { overview: AccountOverview; fetchedAt: number } | null = null;
@@ -160,6 +161,10 @@ export class SiteRuntime {
     return this.catalog.find((m) => m.id === modelId);
   }
 
+  hasCatalogLoaded(): boolean {
+    return this.catalogFetchedAt > 0;
+  }
+
   startBackgroundCatalogSync(): void {
     void this.refreshCatalog(false);
     if (this.catalogTimer !== null) return;
@@ -169,7 +174,29 @@ export class SiteRuntime {
     this.catalogTimer.unref?.();
   }
 
+  /**
+   * Called when the optional DSH `credentials` service becomes available after
+   * initial startup. Invalidates cached account overview and forces a catalog
+   * refresh once any in-flight pre-credentials fetch settles.
+   */
+  onCredentialsReady(): void {
+    if (this.disposed) return;
+    this.invalidateAccountCache();
+    this.catalogAuthNoticed = false;
+    const inflight = this.catalogInflight;
+    if (inflight !== null) {
+      void inflight.finally(() => {
+        if (!this.disposed) {
+          void this.refreshCatalog(true);
+        }
+      });
+      return;
+    }
+    void this.refreshCatalog(true);
+  }
+
   private syncAuthState(authenticated: boolean, forceNotify = false): boolean {
+    if (this.disposed) return false;
     const changed = this.lastAuthenticated !== null && this.lastAuthenticated !== authenticated;
     this.lastAuthenticated = authenticated;
     if (forceNotify || changed) {
@@ -180,6 +207,7 @@ export class SiteRuntime {
   }
 
   async refreshCatalog(force = false): Promise<ModelCatalogEntry[]> {
+    if (this.disposed) return this.catalog;
     if (!force && Date.now() - this.catalogFetchedAt < CATALOG_TTL_MS && this.catalogFetchedAt > 0) {
       return this.catalog;
     }
@@ -188,6 +216,7 @@ export class SiteRuntime {
     const run = (async () => {
       try {
         if (!(await this.gateway.hasCredential())) {
+          if (this.disposed) return this.catalog;
           this.syncAuthState(false);
           if (!this.catalogAuthNoticed) {
             this.catalogAuthNoticed = true;
@@ -197,8 +226,8 @@ export class SiteRuntime {
           }
           return this.catalog;
         }
-        const notifiedAuth = this.syncAuthState(true);
         const next = await this.gateway.fetchModelCatalog();
+        if (this.disposed) return this.catalog;
         const prevIds = this.catalog.map((m) => `${m.id}:${m.billingRate}`).join(',');
         const nextIds = next.map((m) => `${m.id}:${m.billingRate}`).join(',');
         this.catalog = next;
@@ -207,11 +236,13 @@ export class SiteRuntime {
         this.logger?.info?.(
           `dsh-qwenwork-connect: 模型目录已刷新（${this.siteId}，${next.length} 个）`,
         );
+        const notifiedAuth = this.syncAuthState(true);
         if (!notifiedAuth && prevIds !== nextIds) {
           this.onCatalogChanged?.(this.siteId);
         }
         return this.catalog;
       } catch (error) {
+        if (this.disposed) return this.catalog;
         const expected =
           isQwenError(error) &&
           (error.code === 'CREDENTIALS_MISSING' ||
@@ -325,12 +356,18 @@ export class SiteRuntime {
       gateway: this.site.gateway,
     };
 
-    const models = catalogForCard(this.catalog, this.disabledModels());
     const perf = this.perfSummary();
     const settings = settingsSnapshotOf(this.config());
 
+    const catalogRefresh =
+      force || !this.hasCatalogLoaded() ? this.refreshCatalog(force) : null;
+
     try {
       const context = await this.getAccountOverview(force);
+      if (catalogRefresh !== null) {
+        await catalogRefresh;
+      }
+      const models = catalogForCard(this.catalog, this.disabledModels());
       const remaining = context.quota.remaining ?? undefined;
       const total = context.quota.total ?? undefined;
       const used = context.quota.used ?? undefined;
@@ -377,6 +414,10 @@ export class SiteRuntime {
         settings,
       };
     } catch (error) {
+      if (catalogRefresh !== null) {
+        await catalogRefresh;
+      }
+      const models = catalogForCard(this.catalog, this.disabledModels());
       const retryable = isQwenError(error) && error.retryable;
       if (!retryable) {
         this.syncAuthState(false);
@@ -506,6 +547,9 @@ export class SiteRuntime {
     this.resetLogin();
     const removed = await this.store.clear(this.siteId);
     this.invalidateAccountCache();
+    this.catalog = [...this.site.fallbackModels];
+    this.catalogFetchedAt = 0;
+    this.catalogAuthNoticed = false;
     this.maxObservedCredits = 0;
     this.syncAuthState(false, true);
     this.logger?.info?.(
@@ -515,6 +559,7 @@ export class SiteRuntime {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.catalogTimer !== null) {
       clearInterval(this.catalogTimer);
       this.catalogTimer = null;

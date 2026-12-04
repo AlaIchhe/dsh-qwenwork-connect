@@ -118,6 +118,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     if (!(await runtime.gateway.hasCredential())) {
       return [];
     }
+    if (!runtime.hasCatalogLoaded()) {
+      await runtime.refreshCatalog(false);
+    }
     return runtime.visibleModels().map((entry) => ({
       provider,
       id: entry.id,
