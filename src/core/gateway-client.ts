@@ -16,6 +16,8 @@ import {
 } from '../shared/sites.js';
 import { buildCosyHeaders, encodeBody } from './cosy.js';
 import {
+  computeRefreshSkewMs,
+  decodeJwtPayload,
   isTokenExpired,
   type CredentialStore,
   type StoredCredential,
@@ -274,7 +276,8 @@ export class GatewayClient {
     }
 
     const now = opts.now ?? Date.now();
-    if (!opts.forceRefresh && !isTokenExpired(current, 60_000, now)) {
+    const refreshSkewMs = computeRefreshSkewMs(current);
+    if (!opts.forceRefresh && !isTokenExpired(current, refreshSkewMs, now)) {
       return current;
     }
 
@@ -282,7 +285,20 @@ export class GatewayClient {
       return this.refreshInflight;
     }
 
-    const run = this.refreshSerialized(now, opts.forceRefresh === true);
+    const run = this.refreshSerialized(now, opts.forceRefresh === true).catch((error) => {
+      // If this was only a proactive early refresh (access token still has >60s left)
+      // and the refresh failed due to a transient network/5xx error, fall back to the
+      // still-valid access token instead of interrupting active requests.
+      if (
+        !opts.forceRefresh &&
+        !isTokenExpired(current, 60_000, now) &&
+        error instanceof QwenError &&
+        error.code === QwenErrorCode.REFRESH_NETWORK
+      ) {
+        return current;
+      }
+      throw error;
+    });
     this.refreshInflight = run;
     const clear = () => {
       if (this.refreshInflight === run) this.refreshInflight = null;
@@ -485,7 +501,7 @@ export class GatewayClient {
         );
       }
       // Another process or caller may have refreshed while we waited for the lock.
-      if (!force && !isTokenExpired(current, 60_000, now)) {
+      if (!force && !isTokenExpired(current, computeRefreshSkewMs(current), now)) {
         return undefined;
       }
       if (!current.refreshToken) {
@@ -496,12 +512,25 @@ export class GatewayClient {
       }
 
       const endpoint = resolveGatewayEndpoint(current, this.siteId);
-      const refreshed = await this.requestRefresh(endpoint, current.refreshToken);
+      const refreshed = await this.requestRefresh(endpoint, current.refreshToken, now);
+      const rotatedRefresh =
+        refreshed.refreshToken !== null && refreshed.refreshToken !== current.refreshToken;
+      const nextRefreshExpiresAt =
+        refreshed.refreshTokenExpiresAt !== null
+          ? refreshed.refreshTokenExpiresAt
+          : rotatedRefresh
+            ? null
+            : current.refreshTokenExpiresAt;
       return {
         ...current,
         token: refreshed.token,
         refreshToken: refreshed.refreshToken ?? current.refreshToken,
-        expiresAt: refreshed.expiresAt ?? current.expiresAt,
+        // Never keep a stale/expired `current.expiresAt` when the refresh response
+        // omitted an explicit expiry and the new token carries no JWT `exp`:
+        // retaining an expired timestamp would re-rotate a single-use refresh token
+        // on every subsequent request.
+        expiresAt: refreshed.expiresAt,
+        refreshTokenExpiresAt: nextRefreshExpiresAt,
       };
     });
 
@@ -517,7 +546,8 @@ export class GatewayClient {
   private async requestRefresh(
     endpoint: string,
     refreshToken: string,
-  ): Promise<{ token: string; refreshToken: string | null; expiresAt: string | null }> {
+    now = Date.now(),
+  ): Promise<ParsedRefreshResponse> {
     const ac = new AbortController();
     const timeoutMs = this.requestTimeoutMs ?? 15_000;
     const timer = setTimeout(
@@ -563,15 +593,7 @@ export class GatewayClient {
     } catch (error) {
       throw new QwenError(QwenErrorCode.REFRESH_REJECTED, 'Token 续期响应不是合法 JSON。', { cause: error });
     }
-    const rec = isRecord(json) ? json : {};
-    const token = asString(rec.device_token) ?? asString(rec.deviceToken) ?? asString(rec.token);
-    if (token === null) {
-      throw new QwenError(QwenErrorCode.REFRESH_REJECTED, 'Token 续期响应未包含 device_token。');
-    }
-    const nextRefresh = asString(rec.refresh_token) ?? asString(rec.refreshToken);
-    const expiresRaw = rec.expires_at ?? rec.expiresAt;
-    const expiresAt = normalizeDateIso(expiresRaw);
-    return { token, refreshToken: nextRefresh, expiresAt };
+    return parseRefreshResponse(json, now);
   }
 
   private async restGet(
@@ -906,14 +928,116 @@ function asString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+export interface ParsedRefreshResponse {
+  readonly token: string;
+  readonly refreshToken: string | null;
+  readonly expiresAt: string | null;
+  readonly refreshTokenExpiresAt: string | null;
+}
+
+/**
+ * Parse a `/api/v1/deviceToken/refresh` JSON payload across all observed shapes:
+ * - Optional `{ data: { ... } }` envelope
+ * - Access token field aliases: `device_token`, `deviceToken`, `token`, `access_token`, `accessToken`
+ * - Refresh token field aliases: `refresh_token`, `refreshToken`
+ * - Access token expiry via `expires_at`/`expiresAt`, relative `expires_in`/`expiresIn` seconds,
+ *   or fallback to the returned JWT's `exp` claim (ignoring past/zero timestamps)
+ * - Optional refresh token expiry via `refresh_token_expires_at`/`in` (snake or camelCase)
+ */
+export function parseRefreshResponse(json: unknown, now = Date.now()): ParsedRefreshResponse {
+  const root = isRecord(json) ? json : {};
+  const inner = isRecord(root.data) ? root.data : null;
+
+  const pickString = (...keys: string[]): string | null => {
+    for (const src of inner ? [inner, root] : [root]) {
+      for (const k of keys) {
+        const v = asString(src[k]);
+        if (v !== null) return v;
+      }
+    }
+    return null;
+  };
+
+  const pickRaw = (...keys: string[]): unknown => {
+    for (const src of inner ? [inner, root] : [root]) {
+      for (const k of keys) {
+        if (src[k] !== undefined && src[k] !== null) return src[k];
+      }
+    }
+    return undefined;
+  };
+
+  const token = pickString('device_token', 'deviceToken', 'token', 'access_token', 'accessToken');
+  if (token === null) {
+    throw new QwenError(QwenErrorCode.REFRESH_REJECTED, 'Token 续期响应未包含有效访问令牌。');
+  }
+
+  const refreshToken = pickString('refresh_token', 'refreshToken');
+
+  const explicitExpiresAt = normalizeDateIso(pickRaw('expires_at', 'expiresAt'));
+  const expiresInSec = parsePositiveSeconds(pickRaw('expires_in', 'expiresIn'));
+  const relativeExpiresAt =
+    expiresInSec !== null ? new Date(now + expiresInSec * 1000).toISOString() : null;
+  const jwtClaims = decodeJwtPayload(token);
+  const jwtExpiresAt = normalizeDateIso(jwtClaims?.exp);
+
+  const expiresAt =
+    futureIsoOrNull(explicitExpiresAt, now) ??
+    futureIsoOrNull(relativeExpiresAt, now) ??
+    futureIsoOrNull(jwtExpiresAt, now);
+
+  const explicitRefreshExpiresAt = normalizeDateIso(
+    pickRaw('refresh_token_expires_at', 'refreshTokenExpiresAt'),
+  );
+  const refreshExpiresInSec = parsePositiveSeconds(
+    pickRaw('refresh_token_expires_in', 'refreshTokenExpiresIn'),
+  );
+  const relativeRefreshExpiresAt =
+    refreshExpiresInSec !== null ? new Date(now + refreshExpiresInSec * 1000).toISOString() : null;
+  const refreshTokenExpiresAt =
+    futureIsoOrNull(explicitRefreshExpiresAt, now) ??
+    futureIsoOrNull(relativeRefreshExpiresAt, now);
+
+  return { token, refreshToken, expiresAt, refreshTokenExpiresAt };
+}
+
+function futureIsoOrNull(iso: string | null, now: number): string | null {
+  if (iso === null) return null;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) && ts > now ? iso : null;
+}
+
+function parsePositiveSeconds(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) return num;
+    }
+  }
+  return null;
+}
+
 function normalizeDateIso(value: unknown): string | null {
-  if (typeof value === 'string' && value.startsWith('0001-01-01')) return null;
-  if (typeof value === 'number' && Number.isFinite(value)) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const d = new Date(value > 1e12 ? value : value * 1000);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
-  if (typeof value === 'string' && value.trim() !== '') {
-    const d = new Date(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '' || trimmed.startsWith('0001-01-01')) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        const d = new Date(num > 1e12 ? num : num * 1000);
+        return Number.isNaN(d.getTime()) ? null : d.toISOString();
+      }
+      return null;
+    }
+    const d = new Date(trimmed);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   return null;

@@ -49,6 +49,13 @@ export interface DevicePollPayload {
   readonly refresh_token?: string;
   readonly refreshToken?: string;
   readonly expires_at?: string | number;
+  readonly expiresAt?: string | number;
+  readonly expires_in?: string | number;
+  readonly expiresIn?: string | number;
+  readonly refresh_token_expires_at?: string | number;
+  readonly refreshTokenExpiresAt?: string | number;
+  readonly refresh_token_expires_in?: string | number;
+  readonly refreshTokenExpiresIn?: string | number;
   readonly user_id?: string;
   readonly user_name?: string;
 }
@@ -139,15 +146,33 @@ export async function pollDeviceToken(options: {
 
 export function credentialFromPollPayload(
   payload: DevicePollPayload,
-  params: { readonly siteId: SiteId; readonly machineId: string },
+  params: { readonly siteId: SiteId; readonly machineId: string; readonly now?: number },
 ): StoredCredential {
+  const now = params.now ?? Date.now();
   const claims = decodeJwtPayload(payload.token) ?? {};
+  const expiresInSec = parsePositiveSeconds(payload.expires_in ?? payload.expiresIn);
+  const refreshExpiresInSec = parsePositiveSeconds(
+    payload.refresh_token_expires_in ?? payload.refreshTokenExpiresIn,
+  );
+  const expiresAt =
+    payload.expires_at ??
+    payload.expiresAt ??
+    (expiresInSec !== null ? new Date(now + expiresInSec * 1000).toISOString() : undefined) ??
+    claims.exp;
+  const refreshTokenExpiresAt =
+    payload.refresh_token_expires_at ??
+    payload.refreshTokenExpiresAt ??
+    (refreshExpiresInSec !== null
+      ? new Date(now + refreshExpiresInSec * 1000).toISOString()
+      : undefined);
+
   return normalizeCredential(
     {
       schemaVersion: 2,
       token: payload.token,
       refreshToken: payload.refresh_token ?? payload.refreshToken ?? '',
-      expiresAt: payload.expires_at ?? claims.exp,
+      expiresAt,
+      refreshTokenExpiresAt,
       loginDeviceId: params.machineId,
       loginMethod: 'device-flow',
       user: {
@@ -161,6 +186,20 @@ export function credentialFromPollPayload(
     },
     params.siteId,
   );
+}
+
+function parsePositiveSeconds(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return null;
 }
 
 export async function startDeviceLogin(options: {

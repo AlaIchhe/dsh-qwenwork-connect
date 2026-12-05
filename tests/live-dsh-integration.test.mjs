@@ -611,7 +611,17 @@ test('Client bundle loads via window.__ModuleLoader__ and registers canonical DS
 
   const mod = loadedDef.factory((id) => {
     if (id === 'react') {
-      return { useState: () => [null, () => {}], useEffect: () => {}, useCallback: (fn) => fn, useRef: () => ({ current: null }) };
+      return {
+        useState: () => [null, () => {}],
+        useEffect: () => {},
+        useCallback: (fn) => fn,
+        useMemo: (fn) => fn(),
+        useRef: () => ({ current: null }),
+        useId: () => 'mock-id',
+        forwardRef: (fn) => fn,
+        memo: (c) => c,
+        Fragment: Symbol('Fragment'),
+      };
     }
     if (id === 'react/jsx-runtime') {
       return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') };

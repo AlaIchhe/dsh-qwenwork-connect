@@ -99,15 +99,61 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | null 
   }
 }
 
+const DEFAULT_MIN_REFRESH_SKEW_MS = 60_000;
+const MAX_PROACTIVE_REFRESH_SKEW_MS = 48 * 60 * 60 * 1000;
+const PROACTIVE_REFRESH_FRACTION = 0.3;
+
 export function isTokenExpired(
   credential: Pick<StoredCredential, 'expiresAt'>,
-  skewMs = 60_000,
+  skewMs = DEFAULT_MIN_REFRESH_SKEW_MS,
   now = Date.now(),
 ): boolean {
   if (!credential.expiresAt) return false;
   const ts = Date.parse(credential.expiresAt);
   if (Number.isNaN(ts)) return false;
   return ts - skewMs <= now;
+}
+
+/**
+ * Compute proactive refresh lead time for a credential.
+ *
+ * QwenWork device tokens are 7-day JWTs paired with single-use rotating refresh
+ * tokens that can expire around the same 7-day boundary. Waiting until the final
+ * 60 seconds risks letting the refresh token expire too. When JWT `iat` and `exp`
+ * (or `expiresAt`) define a known lifetime, refresh proactively during the final
+ * 30% of that lifetime (capped at 48 hours, floored at `minSkewMs`).
+ */
+export function computeRefreshSkewMs(
+  credential: Pick<StoredCredential, 'expiresAt'> & { readonly token?: string },
+  minSkewMs = DEFAULT_MIN_REFRESH_SKEW_MS,
+): number {
+  const claims = typeof credential.token === 'string' ? decodeJwtPayload(credential.token) : null;
+  const iatMs = numericTimestampMs(claims?.iat);
+  const expMs =
+    numericTimestampMs(claims?.exp) ??
+    (credential.expiresAt ? Date.parse(credential.expiresAt) : Number.NaN);
+  if (iatMs === null || !Number.isFinite(expMs) || expMs <= iatMs) {
+    return minSkewMs;
+  }
+  const lifetimeMs = expMs - iatMs;
+  const proactiveMs = Math.floor(lifetimeMs * PROACTIVE_REFRESH_FRACTION);
+  return Math.max(minSkewMs, Math.min(MAX_PROACTIVE_REFRESH_SKEW_MS, proactiveMs));
+}
+
+function numericTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        return num > 1e12 ? num : num * 1000;
+      }
+    }
+  }
+  return null;
 }
 
 export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredential {
@@ -277,13 +323,24 @@ function asNonEmptyString(value: unknown): string | null {
 }
 
 function toIsoString(value: unknown): string | null {
-  if (typeof value === 'number' && Number.isFinite(value)) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value > 1e12 ? value : value * 1000;
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
-  if (typeof value === 'string' && value.trim() !== '') {
-    const d = new Date(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '' || trimmed.startsWith('0001-01-01')) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        const ms = num > 1e12 ? num : num * 1000;
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? null : d.toISOString();
+      }
+      return null;
+    }
+    const d = new Date(trimmed);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   return null;
