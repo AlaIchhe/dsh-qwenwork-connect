@@ -102,7 +102,7 @@ npm run check   # 等价于 tsc --noEmit && node scripts/build.mjs && node --tes
 ## 已知限制
 
 - **`qwen4-max` 无前缀缓存命中**：上游网关将 `qwen4-max` 路由至 `qwork-claude-chat-mode-pool` 时，网关返回的 `cached_tokens` 恒为 `0`。插件如实透传上游返回的 `usage`。
-- **上游强制开启思考**：千问办公网关对所有思考开关参数均忽略并强制返回 `reasoning_content`，因此本插件不向 DSH 声明虚假的推理档位选项。
+- **思考档位只有三档**：网关在 `parameters.reasoning_effort` 上只认 `low` / `medium` / `xhigh`（不传则由上游按 `medium` 处理）。DSH 的 `minimal` 归一为 `low`，`high` / `max` 归一为 `xhigh`；`off` 不下发——网关无论怎样都会返回 `reasoning_content`，声称能关闭思考是假承诺。
 
 ## License
 

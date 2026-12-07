@@ -95,7 +95,48 @@ export interface InferBodyParams {
    * - `undefined`: defaults to `MAX_OUTPUT_TOKENS` (131,072).
    */
   readonly maxOutputTokens?: number | null;
+  /**
+   * Wire spelling of the DSH thinking level, forwarded as `parameters.reasoning_effort`.
+   *
+   * Only `low` / `medium` / `xhigh` exist upstream (see `QWEN_REASONING_EFFORTS`);
+   * anything else is dropped instead of sent, because the gateway rejects an unknown
+   * level rather than ignoring it. `undefined` keeps the upstream default.
+   */
+  readonly reasoningEffort?: string;
   readonly sessionType?: string;
+}
+
+/**
+ * Thinking levels the gateway actually implements, in the spelling it expects.
+ *
+ * `medium` is the upstream default when no level is sent. `high` is deliberately
+ * absent: DSH offers it, the gateway does not accept it, so
+ * {@link normalizeReasoningEffort} maps it onto `xhigh` rather than sending a
+ * value the gateway would reject.
+ */
+export const QWEN_REASONING_EFFORTS = ['low', 'medium', 'xhigh'] as const;
+
+export type QwenReasoningEffort = (typeof QWEN_REASONING_EFFORTS)[number];
+
+const REASONING_EFFORT_ALIASES: Readonly<Record<string, QwenReasoningEffort>> = Object.freeze({
+  low: 'low',
+  minimal: 'low',
+  medium: 'medium',
+  high: 'xhigh',
+  xhigh: 'xhigh',
+  max: 'xhigh',
+});
+
+/**
+ * Map a DSH thinking level onto the gateway's vocabulary.
+ *
+ * Returns `undefined` for an unknown or empty level so the caller omits the field
+ * entirely: an unsupported string is rejected upstream, while an absent field
+ * simply keeps the gateway default.
+ */
+export function normalizeReasoningEffort(level: string | undefined): QwenReasoningEffort | undefined {
+  if (typeof level !== 'string') return undefined;
+  return REASONING_EFFORT_ALIASES[level.trim().toLowerCase()];
 }
 
 export function buildInferBody(params: InferBodyParams): string {
@@ -113,10 +154,14 @@ export function buildInferBody(params: InferBodyParams): string {
   const isReasoning = params.isReasoning !== false;
   const lastUserText = extractLastUserText(params.messages);
 
+  const reasoningEffort = normalizeReasoningEffort(params.reasoningEffort);
   const parameters: Record<string, unknown> = {
     enable_thinking: isReasoning,
     context_length: maxInput,
     ...(maxOutput !== undefined ? { max_tokens: maxOutput } : {}),
+    // Same slot and spelling as the official client. Level only matters while
+    // thinking is on, so a disabled call never carries one.
+    ...(isReasoning && reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
   };
 
   const body = {

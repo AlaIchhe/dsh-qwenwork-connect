@@ -8,6 +8,7 @@ import {
   EMPTY_RESPONSE_CODE,
   IMAGE_OFFLOAD_REQUIRED_CODE,
   LlmAdapter,
+  ReasoningEffortId,
   LlmError,
   ProviderRequestId,
   ToolCallId,
@@ -25,6 +26,7 @@ import {
   type GenerateOptions,
   type ImageBlock,
   type LlmModelInfo,
+  type LlmModelReasoningInfo,
   type LlmProviderInfo,
   type LlmResolvedModelInfo,
   type PreparedAdapterCall,
@@ -43,8 +45,10 @@ import type {
 } from './dsh-services.js';
 import { isQwenError, classifyUpstreamFailure, parseUpstreamFailureText, redactSecrets } from '../core/errors.js';
 import {
+  QWEN_REASONING_EFFORTS,
   buildInferBody,
   type OpenAiToolSpec,
+  type QwenReasoningEffort,
   type QwenWireMessage,
 } from '../core/gateway-client.js';
 import { readResponseText } from '../core/transport.js';
@@ -63,6 +67,13 @@ import {
 } from './config.js';
 import type { SiteRuntime } from './site-runtime.js';
 import type { DebugTracer } from './trace.js';
+
+/** Display names for the thinking levels the gateway implements. */
+const EFFORT_LABELS: Readonly<Record<QwenReasoningEffort, string>> = Object.freeze({
+  low: 'Low',
+  medium: 'Medium',
+  xhigh: 'X-High',
+});
 
 const REQUEST_IMAGE_PIXEL_BUDGET = DEFAULT_IMAGE_PIXEL_BUDGET;
 const REQUEST_IMAGE_MAX_BYTES = DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES;
@@ -204,8 +215,21 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? configuredMaxOutputTokens
         : entry?.maxTokens;
 
-    // Deliberately omit `reasoning`: QwenWork gateway forces thinking on and
-    // ignores reasoning effort levels, so we avoid advertising fake effort menus.
+    // The gateway does accept a thinking level: it reads `parameters.reasoning_effort`
+    // from the same slot the official client writes to, and only `low` / `medium` /
+    // `xhigh` exist there. Declaring the levels here is what makes DSH show the
+    // picker at all — a model that advertises nothing gets no menu. `off` is left
+    // out because the gateway always returns reasoning_content; see
+    // `QWEN_REASONING_EFFORTS` for the mapping used on the wire.
+    const efforts = isReasoning ? QWEN_REASONING_EFFORTS : [];
+    const reasoning: LlmModelReasoningInfo | undefined =
+      efforts.length > 0
+        ? {
+            efforts: efforts.map((level) => ({ id: ReasoningEffortId(level), name: EFFORT_LABELS[level] })),
+            defaultEffort: ReasoningEffortId('medium'),
+          }
+        : undefined;
+
     // DSH requires resolved metadata `id` to match the exact requested model ID,
     // while `modelKey` carries the normalized gateway key for upstream routing.
     const resolvedModel: LlmResolvedModelInfo = {
@@ -215,6 +239,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       ...(entry ? { description: describeModel(entry) } : {}),
       inputModalities: isVl ? ['text', 'image'] : ['text'],
       context: { contextWindow },
+      ...(reasoning !== undefined ? { reasoning } : {}),
       ...(configuredMaxOutputTokens > 0 && defaultMaxTokens !== undefined
         ? { defaultMaxTokens }
         : {}),
@@ -272,6 +297,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       sessionId,
       isVl,
       isReasoning,
+      reasoningEffort: options.reasoningEffort === undefined ? undefined : String(options.reasoningEffort),
       tools,
       maxInputTokens: snapshot.resolvedModel.context?.contextWindow ?? MAX_INPUT_TOKENS,
       maxOutputTokens,
