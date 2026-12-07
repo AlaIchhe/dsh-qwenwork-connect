@@ -68,10 +68,11 @@ import {
 import type { SiteRuntime } from './site-runtime.js';
 import type { DebugTracer } from './trace.js';
 
-/** Display names for the thinking levels the gateway implements. */
+/** Display names for the selectable thinking levels advertised to DSH. */
 const EFFORT_LABELS: Readonly<Record<QwenReasoningEffort, string>> = Object.freeze({
   low: 'Low',
   medium: 'Medium',
+  high: 'High',
   xhigh: 'X-High',
 });
 
@@ -215,18 +216,18 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? configuredMaxOutputTokens
         : entry?.maxTokens;
 
-    // The gateway does accept a thinking level: it reads `parameters.reasoning_effort`
-    // from the same slot the official client writes to, and only `low` / `medium` /
-    // `xhigh` exist there. Declaring the levels here is what makes DSH show the
-    // picker at all — a model that advertises nothing gets no menu. `off` is left
-    // out because the gateway always returns reasoning_content; see
-    // `QWEN_REASONING_EFFORTS` for the mapping used on the wire.
+    // Advertise selectable thinking levels from least to greatest so DSH renders
+    // the effort picker. `defaultEffort` is intentionally omitted: per DSH adapter
+    // contract, leaving it unset lets DSH offer a native "Provider Default" option
+    // and keeps unselected calls byte-for-byte identical (omitting
+    // `parameters.reasoning_effort` on the wire so each model uses its own default).
+    // `off` is left out because catalog `thinking_config` is currently null and
+    // several models still emit `reasoning_content` even under `none`.
     const efforts = isReasoning ? QWEN_REASONING_EFFORTS : [];
     const reasoning: LlmModelReasoningInfo | undefined =
       efforts.length > 0
         ? {
             efforts: efforts.map((level) => ({ id: ReasoningEffortId(level), name: EFFORT_LABELS[level] })),
-            defaultEffort: ReasoningEffortId('medium'),
           }
         : undefined;
 
@@ -308,6 +309,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       siteId: runtime.siteId,
       model: modelKey,
       sessionId,
+      reasoningEffort: options.reasoningEffort === undefined ? null : String(options.reasoningEffort),
       messageCount: wireMessages.length,
       toolCount: tools.length,
     });

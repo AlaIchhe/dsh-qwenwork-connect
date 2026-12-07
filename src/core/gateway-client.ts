@@ -96,47 +96,64 @@ export interface InferBodyParams {
    */
   readonly maxOutputTokens?: number | null;
   /**
-   * Wire spelling of the DSH thinking level, forwarded as `parameters.reasoning_effort`.
+   * Wire spelling of the thinking level forwarded as `parameters.reasoning_effort`.
    *
-   * Only `low` / `medium` / `xhigh` exist upstream (see `QWEN_REASONING_EFFORTS`);
-   * anything else is dropped instead of sent, because the gateway rejects an unknown
-   * level rather than ignoring it. `undefined` keeps the upstream default.
+   * The gateway accepts the 7-value OpenAI-style enum (`QWEN_GATEWAY_REASONING_EFFORTS`)
+   * and rejects any unknown string with an SSE 400 error frame. Invalid or absent
+   * values are omitted so upstream applies each model's own default.
    */
   readonly reasoningEffort?: string;
   readonly sessionType?: string;
 }
 
 /**
- * Thinking levels the gateway actually implements, in the spelling it expects.
+ * Full wire vocabulary accepted by the QwenWork gateway for `parameters.reasoning_effort`.
  *
- * `medium` is the upstream default when no level is sent. `high` is deliberately
- * absent: DSH offers it, the gateway does not accept it, so
- * {@link normalizeReasoningEffort} maps it onto `xhigh` rather than sending a
- * value the gateway would reject.
+ * Verified live across OpenAI-pool and Claude-pool models: all 7 values are accepted
+ * with HTTP 200, whereas strings outside this set (such as `off` or `auto`) trigger
+ * an upstream 400 error frame.
  */
-export const QWEN_REASONING_EFFORTS = ['low', 'medium', 'xhigh'] as const;
+export const QWEN_GATEWAY_REASONING_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export type QwenGatewayReasoningEffort = (typeof QWEN_GATEWAY_REASONING_EFFORTS)[number];
+
+/**
+ * Ordered selectable thinking levels advertised to DSH (least to greatest).
+ *
+ * `none` / `off` is intentionally omitted: catalog `thinking_config` is currently
+ * `null` across all models, and while `flash` / `qwen3.8-flash` / `qwen4-max` disable
+ * thinking under `none`, models like `deepseek-flash` and `glm-5.3-flash` still emit
+ * `reasoning_content`. Advertising `off` globally would therefore be a false promise.
+ */
+export const QWEN_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 export type QwenReasoningEffort = (typeof QWEN_REASONING_EFFORTS)[number];
 
-const REASONING_EFFORT_ALIASES: Readonly<Record<string, QwenReasoningEffort>> = Object.freeze({
-  low: 'low',
-  minimal: 'low',
-  medium: 'medium',
-  high: 'xhigh',
-  xhigh: 'xhigh',
-  max: 'xhigh',
-});
+const VALID_GATEWAY_REASONING_EFFORTS: ReadonlySet<string> = new Set(QWEN_GATEWAY_REASONING_EFFORTS);
 
 /**
- * Map a DSH thinking level onto the gateway's vocabulary.
+ * Validate and normalize a thinking level against the gateway's wire vocabulary.
  *
- * Returns `undefined` for an unknown or empty level so the caller omits the field
- * entirely: an unsupported string is rejected upstream, while an absent field
- * simply keeps the gateway default.
+ * Preserves valid gateway values verbatim (trimmed and lowercased) without silent
+ * remapping, and returns `undefined` for empty or unsupported values so the caller
+ * omits `parameters.reasoning_effort` instead of triggering an upstream 400 error.
  */
-export function normalizeReasoningEffort(level: string | undefined): QwenReasoningEffort | undefined {
+export function normalizeReasoningEffort(
+  level: string | undefined,
+): QwenGatewayReasoningEffort | undefined {
   if (typeof level !== 'string') return undefined;
-  return REASONING_EFFORT_ALIASES[level.trim().toLowerCase()];
+  const normalized = level.trim().toLowerCase();
+  return VALID_GATEWAY_REASONING_EFFORTS.has(normalized)
+    ? (normalized as QwenGatewayReasoningEffort)
+    : undefined;
 }
 
 export function buildInferBody(params: InferBodyParams): string {

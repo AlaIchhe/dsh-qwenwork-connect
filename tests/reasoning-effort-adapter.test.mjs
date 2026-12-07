@@ -35,7 +35,7 @@ function createFixture({ rawConfig = {}, fetchImpl } = {}) {
   return { runtime, adapter };
 }
 
-test('resolved metadata advertises the thinking levels the gateway implements', async () => {
+test('resolved metadata advertises selectable thinking levels without forcing a defaultEffort', async () => {
   const ctx = new Context();
   const fiber = ctx.plugin(LlmRuntime);
   await fiber.ready;
@@ -44,15 +44,16 @@ test('resolved metadata advertises the thinking levels the gateway implements', 
 
   try {
     const info = await ctx.llm.resolveModelInfo('qwenwork', 'deepseek-flash');
-    assert.equal(info.reasoning?.efforts?.length, 3);
     assert.deepEqual(
       info.reasoning?.efforts?.map((effort) => String(effort.id)),
-      ['low', 'medium', 'xhigh'],
+      ['low', 'medium', 'high', 'xhigh'],
     );
-    assert.equal(String(info.reasoning?.defaultEffort), 'medium');
-    // The gateway always returns reasoning_content, so no level means "no thinking".
+    // Omitting defaultEffort lets DSH offer a native Provider Default option and
+    // keeps unselected calls free of an injected parameters.reasoning_effort field.
+    assert.equal(info.reasoning?.defaultEffort, undefined);
+    // Neither `off` nor `none` is advertised because some models still emit reasoning_content.
     assert.equal(
-      info.reasoning?.efforts?.some((effort) => String(effort.id) === 'off'),
+      info.reasoning?.efforts?.some((effort) => String(effort.id) === 'off' || String(effort.id) === 'none'),
       false,
     );
   } finally {
@@ -61,7 +62,41 @@ test('resolved metadata advertises the thinking levels the gateway implements', 
   }
 });
 
-test('the selected level reaches parameters.reasoning_effort on the wire', async () => {
+test('non-reasoning catalog models omit reasoning metadata', async () => {
+  const fetchImpl = async () =>
+    new Response(
+      JSON.stringify({
+        qwork: [
+          {
+            key: 'non-reasoning-model',
+            display_name: 'Plain Model',
+            enable: true,
+            is_vl: false,
+            is_reasoning: false,
+            price_factor: 0.1,
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+
+  const ctx = new Context();
+  const fiber = ctx.plugin(LlmRuntime);
+  await fiber.ready;
+  const { runtime, adapter } = createFixture({ fetchImpl });
+  ctx.llm.registerAdapter(['qwenwork'], adapter);
+
+  try {
+    await runtime.refreshCatalog(true);
+    const info = await ctx.llm.resolveModelInfo('qwenwork', 'non-reasoning-model');
+    assert.equal(info.reasoning, undefined);
+  } finally {
+    runtime.dispose();
+    await fiber.dispose();
+  }
+});
+
+test('omitted reasoningEffort leaves parameters.reasoning_effort unset while selected levels reach the wire', async () => {
   const captured = [];
   const fetchImpl = async (_url, init) => {
     if (typeof init?.body === 'string') {
@@ -85,7 +120,19 @@ test('the selected level reaches parameters.reasoning_effort on the wire', async
   ctx.llm.registerAdapter(['qwenwork'], adapter);
 
   try {
-    for (const level of ['low', 'xhigh']) {
+    const defaultPrepared = await ctx.llm.prepareCall({
+      provider: 'qwenwork',
+      model: 'deepseek-flash',
+    });
+    assert.equal(defaultPrepared.config.reasoningEffort, undefined);
+    for await (const _chunk of defaultPrepared.stream({
+      ...defaultPrepared.config,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'ping' }] })],
+    })) {
+      // drain
+    }
+
+    for (const level of ['low', 'high', 'xhigh']) {
       const prepared = await ctx.llm.prepareCall({
         provider: 'qwenwork',
         model: 'deepseek-flash',
@@ -99,10 +146,12 @@ test('the selected level reaches parameters.reasoning_effort on the wire', async
       }
     }
 
-    assert.equal(captured.length, 2);
-    assert.equal(captured[0]?.reasoning_effort, 'low');
-    assert.equal(captured[1]?.reasoning_effort, 'xhigh');
+    assert.equal(captured.length, 4);
+    assert.equal('reasoning_effort' in captured[0], false);
     assert.equal(captured[0]?.enable_thinking, true);
+    assert.equal(captured[1]?.reasoning_effort, 'low');
+    assert.equal(captured[2]?.reasoning_effort, 'high');
+    assert.equal(captured[3]?.reasoning_effort, 'xhigh');
   } finally {
     runtime.dispose();
     await fiber.dispose();

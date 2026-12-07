@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  QWEN_GATEWAY_REASONING_EFFORTS,
   QWEN_REASONING_EFFORTS,
   buildInferBody,
   normalizeReasoningEffort,
@@ -17,42 +18,44 @@ function inferBody(extra = {}) {
   );
 }
 
-test('normalizeReasoningEffort maps DSH levels onto the three gateway spellings', () => {
-  // The gateway implements exactly three levels; the official client sends these
-  // strings verbatim in `parameters.reasoning_effort`.
-  assert.deepEqual([...QWEN_REASONING_EFFORTS], ['low', 'medium', 'xhigh']);
-  assert.equal(normalizeReasoningEffort('low'), 'low');
-  assert.equal(normalizeReasoningEffort('medium'), 'medium');
-  assert.equal(normalizeReasoningEffort('xhigh'), 'xhigh');
+test('normalizeReasoningEffort preserves valid gateway levels verbatim and drops unsupported ones', () => {
+  assert.deepEqual(
+    [...QWEN_GATEWAY_REASONING_EFFORTS],
+    ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  );
+  assert.deepEqual([...QWEN_REASONING_EFFORTS], ['low', 'medium', 'high', 'xhigh']);
 
-  // DSH offers levels the gateway has no spelling for; they collapse onto the
-  // nearest implemented one instead of being forwarded verbatim.
-  assert.equal(normalizeReasoningEffort('minimal'), 'low');
-  assert.equal(normalizeReasoningEffort('high'), 'xhigh');
-  assert.equal(normalizeReasoningEffort('max'), 'xhigh');
+  // All 7 gateway-accepted spellings pass through verbatim without silent remapping.
+  for (const level of QWEN_GATEWAY_REASONING_EFFORTS) {
+    assert.equal(normalizeReasoningEffort(level), level);
+  }
 
-  // Case and stray whitespace come from the UI, not the wire.
+  // Case and stray whitespace are normalized before validation.
   assert.equal(normalizeReasoningEffort('  XHIGH '), 'xhigh');
+  assert.equal(normalizeReasoningEffort(' High\t'), 'high');
 
-  // Unknown levels must not reach the gateway: it rejects the whole request
-  // when it cannot parse the level, so an unmapped value is dropped instead.
+  // Values outside the gateway enum trigger an upstream 400 error frame and must be dropped.
   assert.equal(normalizeReasoningEffort('off'), undefined);
+  assert.equal(normalizeReasoningEffort('auto'), undefined);
   assert.equal(normalizeReasoningEffort('turbo'), undefined);
   assert.equal(normalizeReasoningEffort(''), undefined);
   assert.equal(normalizeReasoningEffort(undefined), undefined);
 });
 
-test('buildInferBody forwards a normalized level in parameters and omits it otherwise', () => {
+test('buildInferBody forwards a valid level in parameters and omits it otherwise', () => {
   const defaultBody = inferBody();
   assert.equal('reasoning_effort' in defaultBody.parameters, false);
 
   const lowBody = inferBody({ reasoningEffort: 'low' });
   assert.equal(lowBody.parameters.reasoning_effort, 'low');
-  // The level rides next to enable_thinking, matching the official client shape.
   assert.equal(lowBody.parameters.enable_thinking, true);
 
-  assert.equal(inferBody({ reasoningEffort: 'high' }).parameters.reasoning_effort, 'xhigh');
+  assert.equal(inferBody({ reasoningEffort: 'high' }).parameters.reasoning_effort, 'high');
+  assert.equal(inferBody({ reasoningEffort: 'xhigh' }).parameters.reasoning_effort, 'xhigh');
+  assert.equal(inferBody({ reasoningEffort: 'none' }).parameters.reasoning_effort, 'none');
+
   assert.equal('reasoning_effort' in inferBody({ reasoningEffort: 'off' }).parameters, false);
+  assert.equal('reasoning_effort' in inferBody({ reasoningEffort: 'auto' }).parameters, false);
 });
 
 test('a disabled thinking mode never carries a level', () => {
