@@ -102,7 +102,7 @@ npm run check   # 等价于 tsc --noEmit && node scripts/build.mjs && node --tes
 ## 已知限制
 
 - **`qwen4-max` 无前缀缓存命中**：上游网关将 `qwen4-max` 路由至 `qwork-claude-chat-mode-pool` 时，网关返回的 `cached_tokens` 恒为 `0`。插件如实透传上游返回的 `usage`。
-- **上游强制开启思考**：千问办公网关对所有思考开关参数均忽略并强制返回 `reasoning_content`，因此本插件不向 DSH 声明虚假的推理档位选项。
+- **思考强度档位**：插件向 DSH 暴露 `low` / `medium` / `high` / `xhigh` 四档（不选档位时省略 `parameters.reasoning_effort`，由上游按各模型默认策略处理）。网关实际接受 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 七个值并拒绝其它字符串；由于目录接口的 `thinking_config` 当前全为 `null`，且 `deepseek-flash` / `glm-5.3-flash` 等模型即使收到 `none` 仍会返回 `reasoning_content`（`flash` / `qwen3.8-flash` / `qwen4-max` 则可关闭思考），为避免对不可关闭的模型做出虚假承诺，暂不向 DSH 暴露 `off` 档位。
 
 ## License
 
