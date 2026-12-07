@@ -158,7 +158,26 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
   ]);
 
   const { LlmRuntime, BlockAssembler, createUserMessage, ToolCallId } = dshLlm;
-  const { Session, SessionId } = dshSession;
+  const { SessionId } = dshSession;
+  let createLiveSession;
+  if (typeof dshSession.Session?.create === 'function') {
+    createLiveSession = (id) => dshSession.Session.create(id);
+  } else {
+    const [{ Session }, { ArraySessionData }] = await Promise.all([
+      importDsh('@deepseek-ai/dsh-session-store'),
+      importDsh('@deepseek-ai/dsh-session-data'),
+    ]);
+    createLiveSession = (id) => {
+      const log = dshSession.checkSessionLog(
+        id,
+        dshSession.buildSessionHeader(id),
+        [],
+        undefined,
+        'create',
+      );
+      return Session.fromData(new ArraySessionData(log), { mode: 'create' });
+    };
+  }
 
   const tmpAttachHome = await fs.mkdtemp(path.join(os.tmpdir(), 'qwenwork-live-attach-'));
   const ctx = new Context();
@@ -470,7 +489,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
     });
 
     await t.test('5. Real DSH Session + SessionProjectionRegistry + Inbox stall-guard integration', async () => {
-      const session = Session.create(SessionId(`live-stall-${Date.now()}`));
+      const session = createLiveSession(SessionId(`live-stall-${Date.now()}`));
       const appendAndDrive = (type, data, opts) => {
         const ev = opts === undefined ? session.append(type, data) : session.append(type, data, opts);
         ctx.emit('session/event', session, ev);
@@ -543,7 +562,7 @@ test('Real DSH host + live QwenWork gateway integration (status, text stream, mu
         rawConfig: { stallGuard: { enabled: true, maxContinues: 2 } },
         providers: [provider],
       });
-      const bareSession = Session.create(SessionId(`live-stall-bare-${Date.now()}`));
+      const bareSession = createLiveSession(SessionId(`live-stall-bare-${Date.now()}`));
       bareSession.append('turn/start', { turn: 1 });
       bareSession.append('user/message', userPrompt, { surfaceOp: 'append' });
       bareSession.append(
