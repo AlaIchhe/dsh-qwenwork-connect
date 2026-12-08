@@ -76,6 +76,9 @@ const EFFORT_LABELS: Readonly<Record<QwenReasoningEffort, string>> = Object.free
   xhigh: 'X-High',
 });
 
+/** Default thinking effort advertised to DSH so the picker lands cleanly on `High` without a synthetic `Default` row. */
+const DEFAULT_REASONING_EFFORT: QwenReasoningEffort = 'high';
+
 const REQUEST_IMAGE_PIXEL_BUDGET = DEFAULT_IMAGE_PIXEL_BUDGET;
 const REQUEST_IMAGE_MAX_BYTES = DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES;
 
@@ -216,18 +219,18 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? configuredMaxOutputTokens
         : entry?.maxTokens;
 
-    // Advertise selectable thinking levels from least to greatest so DSH renders
-    // the effort picker. `defaultEffort` is intentionally omitted: per DSH adapter
-    // contract, leaving it unset lets DSH offer a native "Provider Default" option
-    // and keeps unselected calls byte-for-byte identical (omitting
-    // `parameters.reasoning_effort` on the wire so each model uses its own default).
-    // `off` is left out because catalog `thinking_config` is currently null and
-    // several models still emit `reasoning_content` even under `none`.
+    // Advertise selectable thinking levels from least to greatest with explicit
+    // `defaultEffort: 'high'` so DSH renders a clean 4-level picker (`Low` /
+    // `Medium` / `High` / `X-High`) without prepending a synthetic `Default` row
+    // above `Low`. `off` is left out because catalog `thinking_config` is
+    // currently null and several models still emit `reasoning_content` even
+    // under `none`.
     const efforts = isReasoning ? QWEN_REASONING_EFFORTS : [];
     const reasoning: LlmModelReasoningInfo | undefined =
       efforts.length > 0
         ? {
             efforts: efforts.map((level) => ({ id: ReasoningEffortId(level), name: EFFORT_LABELS[level] })),
+            defaultEffort: ReasoningEffortId(DEFAULT_REASONING_EFFORT),
           }
         : undefined;
 

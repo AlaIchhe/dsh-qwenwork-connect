@@ -35,7 +35,7 @@ function createFixture({ rawConfig = {}, fetchImpl } = {}) {
   return { runtime, adapter };
 }
 
-test('resolved metadata advertises selectable thinking levels without forcing a defaultEffort', async () => {
+test('resolved metadata advertises selectable thinking levels with defaultEffort high', async () => {
   const ctx = new Context();
   const fiber = ctx.plugin(LlmRuntime);
   await fiber.ready;
@@ -48,9 +48,9 @@ test('resolved metadata advertises selectable thinking levels without forcing a 
       info.reasoning?.efforts?.map((effort) => String(effort.id)),
       ['low', 'medium', 'high', 'xhigh'],
     );
-    // Omitting defaultEffort lets DSH offer a native Provider Default option and
-    // keeps unselected calls free of an injected parameters.reasoning_effort field.
-    assert.equal(info.reasoning?.defaultEffort, undefined);
+    // Declaring defaultEffort: 'high' suppresses DSH's synthetic top-of-list "Default"
+    // entry and lands unselected calls cleanly on High.
+    assert.equal(String(info.reasoning?.defaultEffort), 'high');
     // Neither `off` nor `none` is advertised because some models still emit reasoning_content.
     assert.equal(
       info.reasoning?.efforts?.some((effort) => String(effort.id) === 'off' || String(effort.id) === 'none'),
@@ -96,7 +96,7 @@ test('non-reasoning catalog models omit reasoning metadata', async () => {
   }
 });
 
-test('omitted reasoningEffort leaves parameters.reasoning_effort unset while selected levels reach the wire', async () => {
+test('omitted reasoningEffort resolves to defaultEffort high while selected levels reach the wire', async () => {
   const captured = [];
   const fetchImpl = async (_url, init) => {
     if (typeof init?.body === 'string') {
@@ -124,7 +124,7 @@ test('omitted reasoningEffort leaves parameters.reasoning_effort unset while sel
       provider: 'qwenwork',
       model: 'deepseek-flash',
     });
-    assert.equal(defaultPrepared.config.reasoningEffort, undefined);
+    assert.equal(String(defaultPrepared.config.reasoningEffort), 'high');
     for await (const _chunk of defaultPrepared.stream({
       ...defaultPrepared.config,
       messages: [createUserMessage({ content: [{ type: 'text', text: 'ping' }] })],
@@ -132,7 +132,7 @@ test('omitted reasoningEffort leaves parameters.reasoning_effort unset while sel
       // drain
     }
 
-    for (const level of ['low', 'high', 'xhigh']) {
+    for (const level of ['low', 'medium', 'high', 'xhigh']) {
       const prepared = await ctx.llm.prepareCall({
         provider: 'qwenwork',
         model: 'deepseek-flash',
@@ -146,12 +146,13 @@ test('omitted reasoningEffort leaves parameters.reasoning_effort unset while sel
       }
     }
 
-    assert.equal(captured.length, 4);
-    assert.equal('reasoning_effort' in captured[0], false);
+    assert.equal(captured.length, 5);
+    assert.equal(captured[0]?.reasoning_effort, 'high');
     assert.equal(captured[0]?.enable_thinking, true);
     assert.equal(captured[1]?.reasoning_effort, 'low');
-    assert.equal(captured[2]?.reasoning_effort, 'high');
-    assert.equal(captured[3]?.reasoning_effort, 'xhigh');
+    assert.equal(captured[2]?.reasoning_effort, 'medium');
+    assert.equal(captured[3]?.reasoning_effort, 'high');
+    assert.equal(captured[4]?.reasoning_effort, 'xhigh');
   } finally {
     runtime.dispose();
     await fiber.dispose();
