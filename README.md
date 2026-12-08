@@ -9,7 +9,6 @@
 | 国内版 `.cn` | `gateway.qwenwork.cn` | `qwenwork` | QwenWork |
 | 国际版 `.ai` | `gateway.qwenwork.ai` | `qwenwork-intl` | QwenWork Global |
 
-> **开源声明**：本项目基于 `gaoqiaoliangjie666/dsh-qwen-connect`、`xiao-hans/dsh-qwen-connect` 与 `REALOIYO/dsh-qwenwork-connector` 二次开发，非官方项目，与千问办公官方无关。上游版权声明完整保留在 `LICENSE` 与 `THIRD-PARTY-NOTICES.md` 中；原作者如认为本仓库的二次分发不妥，请提 Issue 联系下架。
 
 ---
 
