@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "千问办公",
-    "description": "通过原生 LLM Adapter 与浏览器设备码登录直连千问办公国内版（.cn）与国际版（.ai）网关，支持双站点独立登录、模型启用开关、积分查看、工具调用与图片输入。"
+    "description": "基于 QwenWork 2.0.2 MaaS 多协议直连（Anthropic Messages / OpenAI Chat / Responses）与 chat-modes-v2 动态目录接入 DeepSeek Harness，支持国内版（.cn）与国际版（.ai）双站点、设备码与 PAT 登录、多身份热切换、三桶积分与视觉输入。"
   }
 }

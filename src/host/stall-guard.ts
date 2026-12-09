@@ -1,9 +1,5 @@
 /**
- * Configurable auto-continue guard for "announced next step without tool calls".
- *
- * Uses `ctx.sessionProjections` when available (pure, deterministic fold over
- * committed session events so resume/fork state stays consistent), falling back
- * to a lightweight event observer in minimal environments.
+ * Configurable auto-continue guard backed strictly by DSH `ctx.sessionProjections`.
  */
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -14,7 +10,6 @@ import type {
   HostContext,
   LoggerLike,
   OptionalSessionProjectionHandle,
-  SessionLike,
   SessionLikeEvent,
 } from './dsh-services.js';
 import { detectStall } from './stall-detector.js';
@@ -63,10 +58,6 @@ function initStallProjection(): StallProjectionState {
   };
 }
 
-/**
- * Pure synchronous fold over committed session events.
- * Returns the exact same object reference for ignored events (DSH projection rule).
- */
 function foldStallEvent(
   state: StallProjectionState,
   event: SessionLikeEvent,
@@ -78,256 +69,134 @@ function foldStallEvent(
     if (typeof data.turn !== 'number' || data.turn === state.currentTurn) return state;
     return {
       ...state,
+      stopped: false,
       currentTurn: data.turn,
     };
   }
 
-  if (event.type === 'user/message') {
-    const source = asRecord(data.source);
-    const kind = typeof source?.kind === 'string' ? source.kind : '';
-    if (kind === 'user') {
-      if (!state.stopped && state.sessionContinues === 0 && state.lastTurnContinues === 0) {
-        return state;
-      }
-      return {
-        ...state,
-        stopped: false,
-        sessionContinues: 0,
-        lastTurn: null,
-        lastTurnContinues: 0,
-      };
-    }
-    if (kind === STALL_STEER_SOURCE_KIND) {
-      const turn = state.currentTurn ?? state.lastAssistant?.turn ?? state.lastTurn;
-      const sameTurn = turn !== null && turn === state.lastTurn;
+  if (event.type === 'message/user') {
+    const source =
+      typeof data.source === 'object' && data.source !== null
+        ? (data.source as Record<string, unknown>)
+        : null;
+    if (source?.kind === STALL_STEER_SOURCE_KIND) {
+      const sameTurn = state.lastTurn === state.currentTurn;
       return {
         ...state,
         sessionContinues: state.sessionContinues + 1,
-        lastTurn: turn,
+        lastTurn: state.currentTurn,
         lastTurnContinues: sameTurn ? state.lastTurnContinues + 1 : 1,
       };
     }
-    return state;
-  }
-
-  if (event.type === 'assistant/message') {
-    const summary = summarizeAssistantMessage(data.message);
-    if (summary === null) return state;
-    const turn = typeof data.turn === 'number' ? data.turn : null;
     return {
       ...state,
-      currentTurn: turn ?? state.currentTurn,
+      stopped: false,
+      lastTurnContinues: 0,
+    };
+  }
+
+  if (event.type === 'message/assistant') {
+    const content = Array.isArray(data.content) ? data.content : [];
+    const textParts: string[] = [];
+    let toolCallCount = 0;
+    for (const block of content) {
+      if (typeof block !== 'object' || block === null) continue;
+      const rec = block as Record<string, unknown>;
+      if (rec.type === 'text' && typeof rec.text === 'string') textParts.push(rec.text);
+      else if (rec.type === 'tool-call') toolCallCount += 1;
+    }
+    const provider = typeof data.provider === 'string' ? data.provider : null;
+    return {
+      ...state,
       lastAssistant: {
-        turn,
-        provider: summary.provider ?? null,
-        text: summary.text,
-        toolCallCount: summary.toolCallCount,
+        turn: state.currentTurn,
+        provider,
+        text: textParts.join(''),
+        toolCallCount,
       },
     };
   }
 
-  if (event.type === 'turn/end') {
-    const reason = asRecord(data.reason);
-    const kind = typeof reason?.kind === 'string' ? reason.kind : '';
-    if (kind !== '' && kind !== 'completed') {
-      if (state.stopped) return state;
-      return { ...state, stopped: true };
-    }
-    return state;
+  if (event.type === 'turn/abort' || event.type === 'turn/error') {
+    if (state.stopped) return state;
+    return { ...state, stopped: true };
   }
 
   return state;
-}
-
-export interface InstallStallGuardOptions {
-  readonly rawConfig: unknown;
-  readonly providers: readonly string[];
-  readonly logger?: LoggerLike;
 }
 
 export function installStallGuard(
   ctx: HostContext,
-  options: InstallStallGuardOptions,
+  options: {
+    readonly rawConfig: unknown;
+    readonly providers: readonly string[];
+    readonly logger?: LoggerLike;
+  },
 ): () => void {
-  const targets = new Set(options.providers);
-  const logger = options.logger ?? ctx.logger;
-
-  let projectionHandle: OptionalSessionProjectionHandle<StallProjectionState> | null = null;
-  let disposed = false;
-
-  const attachProjections = (projections: HostContext['sessionProjections']) => {
-    if (
-      disposed ||
-      projectionHandle !== null ||
-      projections === undefined ||
-      typeof projections.register !== 'function'
-    ) {
-      return;
-    }
-    void Promise.resolve(
-      projections.register<StallProjectionState>({
-        key: STALL_PROJECTION_KEY,
-        stateVersion: 2,
-        stateSchema: StallProjectionStateSchema,
-        init: () => initStallProjection(),
-        apply: foldStallEvent,
-      }),
-    )
-      .then((handle) => {
-        if (disposed) {
-          void handle.dispose().catch(() => undefined);
-          return;
-        }
-        projectionHandle = handle;
-      })
-      .catch((error) => {
-        logger?.debug?.('dsh-qwenwork-connect: sessionProjections unavailable for stall-guard', error);
-      });
-  };
-
-  // Register pure session projection via ctx.inject so startup order does not matter
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['sessionProjections'], (projCtx) => {
-      attachProjections(projCtx.sessionProjections ?? projCtx.get?.('sessionProjections'));
-    });
-  } else {
-    attachProjections(ctx.get?.('sessionProjections'));
+  const registry = ctx.get?.<NonNullable<HostContext['sessionProjections']>>('sessionProjections');
+  if (registry === undefined) {
+    return () => undefined;
   }
 
-  const disposeStopping = ctx.on(
-    'agent/turn-stopping',
-    async ({
-      agent,
-      turn,
-      signal,
-    }: {
-      agent?: AgentLike;
-      turn?: number;
-      signal?: AbortSignal;
-    }) => {
-      try {
-        const cfg = readPluginConfig(options.rawConfig).stallGuard;
-        if (!cfg.enabled || cfg.maxContinues <= 0) return;
-        if (signal?.aborted) return;
+  const ownedProviders = new Set(options.providers);
+  let disposed = false;
+  let handle: OptionalSessionProjectionHandle<StallProjectionState> | null = null;
 
-        const session = agent?.session;
-        if (!session) return;
-        if (hasQueuedWork(agent)) return;
-
-        const state = readSessionState(session, projectionHandle);
-        if (state.stopped) return;
-
-        const last = state.lastAssistant;
-        if (last === null || last.provider === null || !targets.has(last.provider)) return;
-        if (turn !== undefined && last.turn !== null && last.turn !== turn) return;
-
-        const turnContinues =
-          turn !== undefined && state.lastTurn === turn ? state.lastTurnContinues : 0;
-        if (turnContinues >= cfg.maxContinues || state.sessionContinues >= cfg.maxContinues) {
-          return;
-        }
-
-        const res = detectStall(last.text, { toolCallCount: last.toolCallCount });
-        if (!res.stall || res.prompt === null) return;
-
-        logger?.info?.(
-          `dsh-qwenwork-connect: stall detected (turn=${turn}, attempt=${turnContinues + 1}/${cfg.maxContinues}, score=${res.score}, signals=${res.signals.join('+')}); steering continuation`,
-        );
-
-        agent.steer(
-          createUserMessage({
-            content: [{ type: 'text', text: res.prompt }],
-            source: {
-              kind: STALL_STEER_SOURCE_KIND as never,
-              form: 'notice',
-              summary: '模型宣布了下一步但未调用工具，已自动提示继续执行',
-            } as never,
-          }),
-        );
-      } catch (error) {
-        logger?.debug?.('dsh-qwenwork-connect: stall-guard skipped due to error', error);
+  void Promise.resolve(
+    registry.register<StallProjectionState>({
+      key: STALL_PROJECTION_KEY,
+      stateVersion: 1,
+      stateSchema: StallProjectionStateSchema,
+      init: initStallProjection,
+      apply: foldStallEvent,
+    }),
+  )
+    .then((registered) => {
+      if (disposed) {
+        void registered.dispose().catch(() => undefined);
+      } else {
+        handle = registered;
       }
-    },
-  );
+    })
+    .catch((error) => {
+      options.logger?.warn?.('dsh-qwenwork-connect: stall-guard projection 注册失败', error);
+    });
+
+  const off = ctx.on('agent/turn-end', (agent: AgentLike) => {
+    if (disposed || handle === null || agent?.session === undefined) return;
+    const cfg = readPluginConfig(options.rawConfig).stallGuard;
+    if (!cfg.enabled || cfg.maxContinues <= 0) return;
+
+    const inbox = agent.inbox;
+    if ((inbox?.nextTurn?.length ?? 0) > 0 || (inbox?.nextStep?.length ?? 0) > 0) return;
+
+    const state = handle.stateOf(agent.session);
+    if (state.stopped || state.lastAssistant === null) return;
+    if (state.lastAssistant.provider === null || !ownedProviders.has(state.lastAssistant.provider)) {
+      return;
+    }
+
+    const turnContinues = state.lastTurn === state.currentTurn ? state.lastTurnContinues : 0;
+    if (turnContinues >= cfg.maxContinues) return;
+
+    const result = detectStall(state.lastAssistant.text, state.lastAssistant.toolCallCount);
+    if (!result.stalled) return;
+
+    agent.steer(
+      createUserMessage({
+        content: [{ type: 'text', text: '请直接执行你刚才提到的下一步操作，不要只停留在口头说明。' }],
+        source: { kind: STALL_STEER_SOURCE_KIND } as never,
+      }),
+    );
+  });
 
   return () => {
     disposed = true;
-    disposeStopping();
-    if (projectionHandle !== null) {
-      const handle = projectionHandle;
-      projectionHandle = null;
-      void handle.dispose().catch(() => undefined);
+    off();
+    if (handle !== null) {
+      const h = handle;
+      handle = null;
+      void h.dispose().catch(() => undefined);
     }
   };
-}
-
-function readSessionState(
-  session: SessionLike,
-  handle: OptionalSessionProjectionHandle<StallProjectionState> | null,
-): StallProjectionState {
-  if (handle !== null) {
-    try {
-      return handle.stateOf(session);
-    } catch {
-      /* fallback to direct fold over Session snapshot */
-    }
-  }
-  let state = initStallProjection();
-  for (const ev of readEventsFromSession(session)) {
-    if (ev) state = foldStallEvent(state, ev);
-  }
-  return state;
-}
-
-function readEventsFromSession(session: SessionLike): readonly SessionLikeEvent[] {
-  if (typeof session.snapshotEvents === 'function') {
-    return session.snapshotEvents();
-  }
-  if (typeof session.eventAt === 'function' && typeof session.seq === 'number') {
-    const out: SessionLikeEvent[] = [];
-    for (let seq = 0; seq < session.seq; seq += 1) {
-      const ev = session.eventAt(seq);
-      if (ev !== undefined) out.push(ev);
-    }
-    return out;
-  }
-  return [];
-}
-
-function hasQueuedWork(agent: AgentLike): boolean {
-  try {
-    const inbox = agent.inbox;
-    if (inbox === undefined) return false;
-    return (
-      (Array.isArray(inbox.nextStep) && inbox.nextStep.length > 0) ||
-      (Array.isArray(inbox.nextTurn) && inbox.nextTurn.length > 0)
-    );
-  } catch {
-    return false;
-  }
-}
-
-function summarizeAssistantMessage(
-  raw: unknown,
-): { provider: string | undefined; text: string; toolCallCount: number } | null {
-  const msg = asRecord(raw);
-  if (msg === null) return null;
-  const source = asRecord(msg.source);
-  const provider = typeof source?.provider === 'string' ? source.provider : undefined;
-  const content = Array.isArray(msg.content) ? msg.content : [];
-  let toolCallCount = 0;
-  const textParts: string[] = [];
-  for (const block of content) {
-    const b = asRecord(block);
-    if (b === null) continue;
-    if (b.type === 'tool-call') toolCallCount += 1;
-    else if (b.type === 'text' && typeof b.text === 'string') textParts.push(b.text);
-  }
-  return { provider, text: textParts.join('\n').trim(), toolCallCount };
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }

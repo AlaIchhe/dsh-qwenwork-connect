@@ -46,9 +46,7 @@ export async function fetchSiteStatus(
   if (!opts.force && entry.inflight !== null) return entry.inflight;
 
   const baseUrl = pathForSite(STATUS_PATH, siteId);
-  const url = opts.force
-    ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}force=1`
-    : baseUrl;
+  const url = opts.force ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}force=1` : baseUrl;
 
   const run = (async () => {
     try {

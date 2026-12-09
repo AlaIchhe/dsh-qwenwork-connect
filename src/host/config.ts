@@ -1,7 +1,6 @@
 /**
  * Schemastery plugin Config schema and pure model-preference / runtime-settings helpers.
- * All hot-reloadable fields use `.volatile()` so edits take effect immediately
- * without restarting the plugin or disrupting active conversations.
+ * All hot-reloadable fields use `.volatile()` so edits apply immediately without restart.
  */
 
 import z from '@deepseek-ai/schemastery';
@@ -9,7 +8,11 @@ import {
   DEFAULT_FIRST_CONTENT_TIMEOUT_MS,
   DEFAULT_HEADER_TIMEOUT_MS,
   DEFAULT_IDLE_TIMEOUT_MS,
-} from '../core/gateway-client.js';
+} from '../runtime/stream-watchdog.js';
+import {
+  describeModel,
+  type ModelCatalogEntry,
+} from '../shared/catalog.js';
 import type {
   CardModelItem,
   PluginSettingsPatch,
@@ -19,9 +22,7 @@ import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   HARD_MAX_OUTPUT_TOKENS,
   SITE_IDS,
-  describeModel,
   parseSiteId,
-  type ModelCatalogEntry,
   type SiteId,
 } from '../shared/sites.js';
 
@@ -67,7 +68,7 @@ export const Config = z.object({
     })
     .default({ maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS })
     .volatile()
-    .description('生成参数：maxOutputTokens（0 = 不传 max_tokens 由上游决定；默认 131072，思考与正文共享）'),
+    .description('生成参数：maxOutputTokens（0 = 不传上限由上游决定；默认 131072）'),
   images: z
     .object({
       maxTotalBytes: z.number().default(DEFAULT_IMAGE_MAX_TOTAL_BYTES),
@@ -83,11 +84,6 @@ export const Config = z.object({
     })
     .volatile()
     .description('视觉请求图片预算：单次总字节、单张字节、最大张数与单图像素预算'),
-  trustedHosts: z
-    .array(z.string())
-    .default([])
-    .volatile()
-    .description('额外信任的反向代理 Host 域名列表（本地插件 HTTP 路由放行用）'),
   timeouts: z
     .object({
       headerMs: z.number().default(DEFAULT_HEADER_TIMEOUT_MS),
@@ -108,7 +104,7 @@ export const Config = z.object({
     })
     .default({ caCertPath: '', insecureTls: false })
     .volatile()
-    .description('企业 VPC 网关 TLS 配置：推荐配置自签根证书路径 caCertPath，或显式开启 insecureTls'),
+    .description('企业 VPC 网关 TLS 配置：caCertPath 自签根证书路径或显式开启 insecureTls'),
   stallGuard: z
     .object({
       enabled: z.boolean().default(true),
@@ -124,14 +120,13 @@ export const Config = z.object({
     })
     .default({ enabled: false, logPath: '' })
     .volatile()
-    .description('请求级异步诊断日志（默认关闭）'),
+    .description('请求级异步 JSONL 诊断日志（默认关闭）'),
 });
 
 export interface ResolvedPluginConfig {
   readonly enabledSites: readonly SiteId[];
   readonly disabledModels: Readonly<Record<string, readonly string[]>>;
   readonly generation: {
-    /** 0 = omit `parameters.max_tokens` (defer to upstream model default). */
     readonly maxOutputTokens: number;
   };
   readonly images: {
@@ -140,7 +135,6 @@ export interface ResolvedPluginConfig {
     readonly maxImages: number;
     readonly pixelBudget: number;
   };
-  readonly trustedHosts: readonly string[];
   readonly timeouts: {
     readonly headerMs: number;
     readonly firstContentMs: number;
@@ -160,438 +154,370 @@ export interface ResolvedPluginConfig {
   };
 }
 
-function unwrap<T>(field: unknown): T | undefined {
-  if (field !== null && typeof field === 'object' && typeof (field as { get?: unknown }).get === 'function') {
-    return (field as { get: () => T }).get();
-  }
-  return field as T | undefined;
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
-export function readPluginConfig(rawConfig: unknown): ResolvedPluginConfig {
-  const cfg = (rawConfig !== null && typeof rawConfig === 'object' ? rawConfig : {}) as Record<string, unknown>;
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
 
-  const rawSites = unwrap<unknown[]>(cfg.enabledSites);
-  const enabledSites: SiteId[] = Array.isArray(rawSites)
-    ? [...new Set(rawSites.map((s) => parseSiteId(s)).filter((s): s is SiteId => s !== undefined))]
-    : [...SITE_IDS];
+function parseMaxOutputTokens(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_MAX_OUTPUT_TOKENS;
+  const rounded = Math.round(value);
+  if (rounded <= 0) return 0;
+  return Math.max(SETTINGS_BOUNDS.minOutputTokens, Math.min(SETTINGS_BOUNDS.maxOutputTokens, rounded));
+}
 
-  const disabledModels = disabledDict(rawConfig);
+export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
+  const rec = asRecord(raw);
 
-  const rawGeneration = unwrap<Record<string, unknown>>(cfg.generation) ?? {};
-  const generation = {
-    maxOutputTokens: maxOutputTokensOr(rawGeneration.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS),
-  };
+  const rawSites = Array.isArray(rec.enabledSites) ? rec.enabledSites : SITE_IDS;
+  const parsedSites: SiteId[] = [];
+  for (const item of rawSites) {
+    const id = parseSiteId(item);
+    if (id !== undefined && !parsedSites.includes(id)) parsedSites.push(id);
+  }
+  const enabledSites: readonly SiteId[] = parsedSites.length > 0 ? parsedSites : [...SITE_IDS];
 
-  const rawImages = unwrap<Record<string, unknown>>(cfg.images) ?? {};
-  const maxPerImageBytes = positiveIntOr(rawImages.maxPerImageBytes, DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES);
+  const disabledModels: Record<string, readonly string[]> = {};
+  const rawDisabled = asRecord(rec[PREFS_CONFIG_FIELD]);
+  for (const [k, v] of Object.entries(rawDisabled)) {
+    const id = parseSiteId(k);
+    if (id === undefined || !Array.isArray(v)) continue;
+    disabledModels[id] = [
+      ...new Set(v.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim())),
+    ];
+  }
+
+  const gen = asRecord(rec.generation);
+  const img = asRecord(rec.images);
+  const timeouts = asRecord(rec.timeouts);
+  const vpc = asRecord(rec.vpc);
+  const stall = asRecord(rec.stallGuard);
+  const trace = asRecord(rec.debugTrace);
+
+  const maxPerImageBytes = clampInt(
+    img.maxPerImageBytes,
+    DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES,
+    SETTINGS_BOUNDS.minImagePerMiB * BYTES_PER_MIB,
+    SETTINGS_BOUNDS.maxImagePerMiB * BYTES_PER_MIB,
+  );
   const maxTotalBytes = Math.max(
     maxPerImageBytes,
-    positiveIntOr(rawImages.maxTotalBytes, DEFAULT_IMAGE_MAX_TOTAL_BYTES),
+    clampInt(
+      img.maxTotalBytes,
+      DEFAULT_IMAGE_MAX_TOTAL_BYTES,
+      SETTINGS_BOUNDS.minImageTotalMiB * BYTES_PER_MIB,
+      SETTINGS_BOUNDS.maxImageTotalMiB * BYTES_PER_MIB,
+    ),
   );
-  const images = {
-    maxTotalBytes,
-    maxPerImageBytes,
-    maxImages: positiveIntOr(rawImages.maxImages, DEFAULT_IMAGE_MAX_COUNT),
-    pixelBudget: positiveIntOr(rawImages.pixelBudget, DEFAULT_IMAGE_PIXEL_BUDGET),
-  };
-
-  const rawHosts = unwrap<unknown[]>(cfg.trustedHosts);
-  const trustedHosts = Array.isArray(rawHosts)
-    ? rawHosts.filter((h): h is string => typeof h === 'string' && h.trim() !== '').map((h) => h.trim().toLowerCase())
-    : [];
-
-  const rawTimeouts = unwrap<Record<string, unknown>>(cfg.timeouts) ?? {};
-  const timeouts = {
-    headerMs: positiveOr(rawTimeouts.headerMs, DEFAULT_HEADER_TIMEOUT_MS),
-    firstContentMs: positiveOr(rawTimeouts.firstContentMs, DEFAULT_FIRST_CONTENT_TIMEOUT_MS),
-    idleMs: positiveOr(rawTimeouts.idleMs, DEFAULT_IDLE_TIMEOUT_MS),
-  };
-
-  const rawVpc = unwrap<Record<string, unknown>>(cfg.vpc) ?? {};
-  const vpc = {
-    caCertPath: typeof rawVpc.caCertPath === 'string' ? rawVpc.caCertPath.trim() : '',
-    insecureTls: rawVpc.insecureTls === true,
-  };
-
-  const rawStall = unwrap<Record<string, unknown>>(cfg.stallGuard) ?? {};
-  const stallGuard = {
-    enabled: rawStall.enabled !== false,
-    maxContinues: nonNegIntOr(rawStall.maxContinues, DEFAULT_MAX_AUTO_CONTINUES),
-  };
-
-  const rawTrace = unwrap<Record<string, unknown>>(cfg.debugTrace) ?? {};
-  const debugTrace = {
-    enabled: rawTrace.enabled === true,
-    logPath: typeof rawTrace.logPath === 'string' ? rawTrace.logPath.trim() : '',
-  };
 
   return {
-    enabledSites: enabledSites.length > 0 ? enabledSites : [...SITE_IDS],
+    enabledSites,
     disabledModels,
-    generation,
-    images,
-    trustedHosts,
-    timeouts,
-    vpc,
-    stallGuard,
-    debugTrace,
+    generation: {
+      maxOutputTokens: parseMaxOutputTokens(gen.maxOutputTokens),
+    },
+    images: {
+      maxTotalBytes,
+      maxPerImageBytes,
+      maxImages: clampInt(
+        img.maxImages,
+        DEFAULT_IMAGE_MAX_COUNT,
+        SETTINGS_BOUNDS.minImageCount,
+        SETTINGS_BOUNDS.maxImageCount,
+      ),
+      pixelBudget: clampInt(
+        img.pixelBudget,
+        DEFAULT_IMAGE_PIXEL_BUDGET,
+        SETTINGS_BOUNDS.minImagePixels,
+        SETTINGS_BOUNDS.maxImagePixels,
+      ),
+    },
+    timeouts: {
+      headerMs: clampInt(
+        timeouts.headerMs,
+        DEFAULT_HEADER_TIMEOUT_MS,
+        SETTINGS_BOUNDS.minTimeoutSec * 1000,
+        SETTINGS_BOUNDS.maxTimeoutSec * 1000,
+      ),
+      firstContentMs: clampInt(
+        timeouts.firstContentMs,
+        DEFAULT_FIRST_CONTENT_TIMEOUT_MS,
+        SETTINGS_BOUNDS.minTimeoutSec * 1000,
+        SETTINGS_BOUNDS.maxTimeoutSec * 1000,
+      ),
+      idleMs: clampInt(
+        timeouts.idleMs,
+        DEFAULT_IDLE_TIMEOUT_MS,
+        SETTINGS_BOUNDS.minTimeoutSec * 1000,
+        SETTINGS_BOUNDS.maxTimeoutSec * 1000,
+      ),
+    },
+    vpc: {
+      caCertPath: typeof vpc.caCertPath === 'string' ? vpc.caCertPath.trim() : '',
+      insecureTls: vpc.insecureTls === true,
+    },
+    stallGuard: {
+      enabled: stall.enabled !== false,
+      maxContinues: clampInt(
+        stall.maxContinues,
+        DEFAULT_MAX_AUTO_CONTINUES,
+        0,
+        SETTINGS_BOUNDS.maxStallContinues,
+      ),
+    },
+    debugTrace: {
+      enabled: trace.enabled === true,
+      logPath: typeof trace.logPath === 'string' ? trace.logPath.trim() : '',
+    },
+  };
+}
+
+export function disabledForSite(rawConfig: unknown, siteId: SiteId): string[] {
+  return [...(readPluginConfig(rawConfig).disabledModels[siteId] ?? [])];
+}
+
+export function filterEnabledModels(
+  catalog: readonly ModelCatalogEntry[],
+  disabled: readonly string[],
+): ModelCatalogEntry[] {
+  const off = new Set(disabled);
+  return catalog.filter((entry) => !off.has(entry.id));
+}
+
+export function catalogForCard(
+  catalog: readonly ModelCatalogEntry[],
+  disabled: readonly string[],
+): CardModelItem[] {
+  const off = new Set(disabled);
+  return catalog.map((entry) => ({
+    id: entry.id,
+    name: entry.shortName || entry.id,
+    description: entry.description ?? describeModel(entry),
+    format: entry.format,
+    contextWindow: entry.contextWindow,
+    supportsImages: entry.supportsImages,
+    rate: entry.billingRate,
+    ...(entry.originalBillingRate !== undefined ? { originalRate: entry.originalBillingRate } : {}),
+    ...(entry.promotion?.active && entry.promotion.badge
+      ? { promotionBadge: entry.promotion.badge }
+      : {}),
+    enabled: !off.has(entry.id),
+    ...(entry.isDefault === true ? { isDefault: true } : {}),
+    ...(entry.isFrontier === true ? { isFrontier: true } : {}),
+    ...(entry.isNew === true ? { isNew: true } : {}),
+  }));
+}
+
+export function wouldLeaveNone(
+  catalog: readonly ModelCatalogEntry[],
+  disabled: readonly string[],
+  modelId: string,
+  enabled: boolean,
+): boolean {
+  if (enabled) return false;
+  const off = new Set(disabled);
+  off.add(modelId);
+  return catalog.length > 0 && catalog.every((entry) => off.has(entry.id));
+}
+
+export function nextRawConfig(
+  current: Record<string, unknown>,
+  siteId: SiteId,
+  modelId: string,
+  enabled: boolean,
+): Record<string, unknown> {
+  const existingMap = asRecord(current[PREFS_CONFIG_FIELD]);
+  const prev = Array.isArray(existingMap[siteId])
+    ? (existingMap[siteId] as unknown[]).filter((s): s is string => typeof s === 'string')
+    : [];
+  const nextSet = new Set(prev);
+  if (enabled) nextSet.delete(modelId);
+  else nextSet.add(modelId);
+
+  return {
+    ...current,
+    [PREFS_CONFIG_FIELD]: {
+      ...existingMap,
+      [siteId]: [...nextSet],
+    },
   };
 }
 
 export function defaultSettingsSnapshot(): PluginSettingsSnapshot {
-  return settingsSnapshotOf(readPluginConfig({}));
+  return {
+    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    stallGuardEnabled: true,
+    stallGuardMaxContinues: DEFAULT_MAX_AUTO_CONTINUES,
+    headerTimeoutSec: Math.round(DEFAULT_HEADER_TIMEOUT_MS / 1000),
+    firstContentTimeoutSec: Math.round(DEFAULT_FIRST_CONTENT_TIMEOUT_MS / 1000),
+    idleTimeoutSec: Math.round(DEFAULT_IDLE_TIMEOUT_MS / 1000),
+    imageMaxTotalMiB: Math.round(DEFAULT_IMAGE_MAX_TOTAL_BYTES / BYTES_PER_MIB),
+    imageMaxPerImageMiB: Math.round(DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES / BYTES_PER_MIB),
+    imageMaxCount: DEFAULT_IMAGE_MAX_COUNT,
+    imageMaxPixels: DEFAULT_IMAGE_PIXEL_BUDGET,
+    debugTraceEnabled: false,
+  };
 }
 
-export function settingsSnapshotOf(cfg: ResolvedPluginConfig): PluginSettingsSnapshot {
+export function settingsSnapshotOf(rawConfig: unknown): PluginSettingsSnapshot {
+  const cfg = readPluginConfig(rawConfig);
   return {
     maxOutputTokens: cfg.generation.maxOutputTokens,
     stallGuardEnabled: cfg.stallGuard.enabled,
     stallGuardMaxContinues: cfg.stallGuard.maxContinues,
-    headerTimeoutSec: Math.max(1, Math.round(cfg.timeouts.headerMs / 1000)),
-    firstContentTimeoutSec: Math.max(1, Math.round(cfg.timeouts.firstContentMs / 1000)),
-    idleTimeoutSec: Math.max(1, Math.round(cfg.timeouts.idleMs / 1000)),
-    imageMaxTotalMiB: Math.max(1, Math.round(cfg.images.maxTotalBytes / BYTES_PER_MIB)),
-    imageMaxPerImageMiB: Math.max(1, Math.round(cfg.images.maxPerImageBytes / BYTES_PER_MIB)),
+    headerTimeoutSec: Math.round(cfg.timeouts.headerMs / 1000),
+    firstContentTimeoutSec: Math.round(cfg.timeouts.firstContentMs / 1000),
+    idleTimeoutSec: Math.round(cfg.timeouts.idleMs / 1000),
+    imageMaxTotalMiB: Math.round(cfg.images.maxTotalBytes / BYTES_PER_MIB),
+    imageMaxPerImageMiB: Math.round(cfg.images.maxPerImageBytes / BYTES_PER_MIB),
     imageMaxCount: cfg.images.maxImages,
     imageMaxPixels: cfg.images.pixelBudget,
     debugTraceEnabled: cfg.debugTrace.enabled,
   };
 }
 
-export type SettingsPatchValidation =
+export type SettingsValidationResult =
   | { readonly ok: true; readonly patch: PluginSettingsPatch }
   | { readonly ok: false; readonly error: string };
 
-export function validateSettingsPatch(input: unknown): SettingsPatchValidation {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    return { ok: false, error: '请求体必须是 JSON 对象' };
+export function validateSettingsPatch(
+  raw: unknown,
+  current: PluginSettingsSnapshot,
+): SettingsValidationResult {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, error: '请求体必须是 JSON 对象。' };
   }
-  const rec = input as Record<string, unknown>;
-  const patch: Record<string, unknown> = {};
+  const rec = raw as Record<string, unknown>;
+  const patch: Record<string, number | boolean> = {};
 
-  if ('maxOutputTokens' in rec) {
-    const n = rec.maxOutputTokens;
-    if (
-      typeof n !== 'number' ||
-      !Number.isInteger(n) ||
-      (n !== 0 && (n < SETTINGS_BOUNDS.minOutputTokens || n > SETTINGS_BOUNDS.maxOutputTokens))
-    ) {
-      return {
-        ok: false,
-        error: `maxOutputTokens 必须为 0（上游默认）或 ${SETTINGS_BOUNDS.minOutputTokens}–${SETTINGS_BOUNDS.maxOutputTokens} 之间的整数`,
-      };
+  const checkInt = (
+    key: keyof PluginSettingsSnapshot,
+    min: number,
+    max: number,
+    allowZero = false,
+  ): string | null => {
+    if (!(key in rec)) return null;
+    const val = rec[key];
+    if (typeof val !== 'number' || !Number.isInteger(val)) {
+      return `${key} 必须是整数。`;
     }
-    patch.maxOutputTokens = n;
-  }
-
-  if ('stallGuardEnabled' in rec) {
-    if (typeof rec.stallGuardEnabled !== 'boolean') {
-      return { ok: false, error: 'stallGuardEnabled 必须是布尔值' };
+    if (allowZero && val === 0) {
+      patch[key] = 0;
+      return null;
     }
-    patch.stallGuardEnabled = rec.stallGuardEnabled;
-  }
-
-  if ('stallGuardMaxContinues' in rec) {
-    const n = rec.stallGuardMaxContinues;
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > SETTINGS_BOUNDS.maxStallContinues) {
-      return {
-        ok: false,
-        error: `stallGuardMaxContinues 必须是 0–${SETTINGS_BOUNDS.maxStallContinues} 之间的整数`,
-      };
+    if (val < min || val > max) {
+      return `${key} 必须在 ${min} 到 ${max} 之间${allowZero ? '（或 0）' : ''}。`;
     }
-    patch.stallGuardMaxContinues = n;
+    patch[key] = val;
+    return null;
+  };
+
+  const checkBool = (key: keyof PluginSettingsSnapshot): string | null => {
+    if (!(key in rec)) return null;
+    const val = rec[key];
+    if (typeof val !== 'boolean') return `${key} 必须是布尔值。`;
+    patch[key] = val;
+    return null;
+  };
+
+  const errors = [
+    checkInt('maxOutputTokens', SETTINGS_BOUNDS.minOutputTokens, SETTINGS_BOUNDS.maxOutputTokens, true),
+    checkBool('stallGuardEnabled'),
+    checkInt('stallGuardMaxContinues', 0, SETTINGS_BOUNDS.maxStallContinues),
+    checkInt('headerTimeoutSec', SETTINGS_BOUNDS.minTimeoutSec, SETTINGS_BOUNDS.maxTimeoutSec),
+    checkInt('firstContentTimeoutSec', SETTINGS_BOUNDS.minTimeoutSec, SETTINGS_BOUNDS.maxTimeoutSec),
+    checkInt('idleTimeoutSec', SETTINGS_BOUNDS.minTimeoutSec, SETTINGS_BOUNDS.maxTimeoutSec),
+    checkInt('imageMaxTotalMiB', SETTINGS_BOUNDS.minImageTotalMiB, SETTINGS_BOUNDS.maxImageTotalMiB),
+    checkInt('imageMaxPerImageMiB', SETTINGS_BOUNDS.minImagePerMiB, SETTINGS_BOUNDS.maxImagePerMiB),
+    checkInt('imageMaxCount', SETTINGS_BOUNDS.minImageCount, SETTINGS_BOUNDS.maxImageCount),
+    checkInt('imageMaxPixels', SETTINGS_BOUNDS.minImagePixels, SETTINGS_BOUNDS.maxImagePixels),
+    checkBool('debugTraceEnabled'),
+  ].filter((msg): msg is string => msg !== null);
+
+  if (errors.length > 0) {
+    return { ok: false, error: errors[0]! };
   }
 
-  for (const field of ['headerTimeoutSec', 'firstContentTimeoutSec', 'idleTimeoutSec'] as const) {
-    if (field in rec) {
-      const n = rec[field];
-      if (
-        typeof n !== 'number' ||
-        !Number.isInteger(n) ||
-        n < SETTINGS_BOUNDS.minTimeoutSec ||
-        n > SETTINGS_BOUNDS.maxTimeoutSec
-      ) {
-        return {
-          ok: false,
-          error: `${field} 必须是 ${SETTINGS_BOUNDS.minTimeoutSec}–${SETTINGS_BOUNDS.maxTimeoutSec} 秒之间的整数`,
-        };
-      }
-      patch[field] = n;
-    }
-  }
-
-  if ('imageMaxPerImageMiB' in rec) {
-    const n = rec.imageMaxPerImageMiB;
-    if (
-      typeof n !== 'number' ||
-      !Number.isInteger(n) ||
-      n < SETTINGS_BOUNDS.minImagePerMiB ||
-      n > SETTINGS_BOUNDS.maxImagePerMiB
-    ) {
-      return {
-        ok: false,
-        error: `imageMaxPerImageMiB 必须是 ${SETTINGS_BOUNDS.minImagePerMiB}–${SETTINGS_BOUNDS.maxImagePerMiB} 之间的整数`,
-      };
-    }
-    patch.imageMaxPerImageMiB = n;
-  }
-
-  if ('imageMaxTotalMiB' in rec) {
-    const n = rec.imageMaxTotalMiB;
-    if (
-      typeof n !== 'number' ||
-      !Number.isInteger(n) ||
-      n < SETTINGS_BOUNDS.minImageTotalMiB ||
-      n > SETTINGS_BOUNDS.maxImageTotalMiB
-    ) {
-      return {
-        ok: false,
-        error: `imageMaxTotalMiB 必须是 ${SETTINGS_BOUNDS.minImageTotalMiB}–${SETTINGS_BOUNDS.maxImageTotalMiB} 之间的整数`,
-      };
-    }
-    patch.imageMaxTotalMiB = n;
-  }
-
-  if ('imageMaxCount' in rec) {
-    const n = rec.imageMaxCount;
-    if (
-      typeof n !== 'number' ||
-      !Number.isInteger(n) ||
-      n < SETTINGS_BOUNDS.minImageCount ||
-      n > SETTINGS_BOUNDS.maxImageCount
-    ) {
-      return {
-        ok: false,
-        error: `imageMaxCount 必须是 ${SETTINGS_BOUNDS.minImageCount}–${SETTINGS_BOUNDS.maxImageCount} 之间的整数`,
-      };
-    }
-    patch.imageMaxCount = n;
-  }
-
-  if ('imageMaxPixels' in rec) {
-    const n = rec.imageMaxPixels;
-    if (
-      typeof n !== 'number' ||
-      !Number.isInteger(n) ||
-      n < SETTINGS_BOUNDS.minImagePixels ||
-      n > SETTINGS_BOUNDS.maxImagePixels
-    ) {
-      return {
-        ok: false,
-        error: `imageMaxPixels 必须是 ${SETTINGS_BOUNDS.minImagePixels}–${SETTINGS_BOUNDS.maxImagePixels} 之间的整数`,
-      };
-    }
-    patch.imageMaxPixels = n;
-  }
-
-  if ('debugTraceEnabled' in rec) {
-    if (typeof rec.debugTraceEnabled !== 'boolean') {
-      return { ok: false, error: 'debugTraceEnabled 必须是布尔值' };
-    }
-    patch.debugTraceEnabled = rec.debugTraceEnabled;
-  }
-
-  if (
-    typeof patch.imageMaxPerImageMiB === 'number' &&
-    typeof patch.imageMaxTotalMiB === 'number' &&
-    patch.imageMaxTotalMiB < patch.imageMaxPerImageMiB
-  ) {
-    return { ok: false, error: '图片总大小上限不能小于单张上限' };
-  }
-
-  if (Object.keys(patch).length === 0) {
-    return { ok: false, error: '未提供任何可更新的参数字段' };
+  const nextPerMiB =
+    typeof patch.imageMaxPerImageMiB === 'number'
+      ? patch.imageMaxPerImageMiB
+      : current.imageMaxPerImageMiB;
+  const nextTotalMiB =
+    typeof patch.imageMaxTotalMiB === 'number'
+      ? patch.imageMaxTotalMiB
+      : current.imageMaxTotalMiB;
+  if (nextPerMiB > nextTotalMiB) {
+    return { ok: false, error: '单张图片上限不能大于单次请求总上限。' };
   }
 
   return { ok: true, patch: patch as PluginSettingsPatch };
 }
 
 export function nextSettingsRawConfig(
-  currentRaw: unknown,
+  current: Record<string, unknown>,
   patch: PluginSettingsPatch,
 ): Record<string, unknown> {
-  const base: Record<string, unknown> =
-    currentRaw !== null && typeof currentRaw === 'object' && !Array.isArray(currentRaw)
-      ? { ...(currentRaw as Record<string, unknown>) }
-      : {};
-  const resolved = readPluginConfig(base);
+  const next: Record<string, unknown> = { ...current };
 
   if (patch.maxOutputTokens !== undefined) {
-    const prev = asPlainObject(unwrap(base.generation));
-    base.generation = { ...prev, maxOutputTokens: patch.maxOutputTokens };
-  }
-
-  if (patch.stallGuardEnabled !== undefined || patch.stallGuardMaxContinues !== undefined) {
-    const prev = asPlainObject(unwrap(base.stallGuard));
-    base.stallGuard = {
-      ...prev,
-      enabled: patch.stallGuardEnabled ?? resolved.stallGuard.enabled,
-      maxContinues: patch.stallGuardMaxContinues ?? resolved.stallGuard.maxContinues,
+    next.generation = {
+      ...asRecord(current.generation),
+      maxOutputTokens: patch.maxOutputTokens,
     };
   }
-
+  if (patch.stallGuardEnabled !== undefined || patch.stallGuardMaxContinues !== undefined) {
+    next.stallGuard = {
+      ...asRecord(current.stallGuard),
+      ...(patch.stallGuardEnabled !== undefined ? { enabled: patch.stallGuardEnabled } : {}),
+      ...(patch.stallGuardMaxContinues !== undefined
+        ? { maxContinues: patch.stallGuardMaxContinues }
+        : {}),
+    };
+  }
   if (
     patch.headerTimeoutSec !== undefined ||
     patch.firstContentTimeoutSec !== undefined ||
     patch.idleTimeoutSec !== undefined
   ) {
-    const prev = asPlainObject(unwrap(base.timeouts));
-    base.timeouts = {
-      ...prev,
-      headerMs:
-        patch.headerTimeoutSec !== undefined
-          ? patch.headerTimeoutSec * 1000
-          : resolved.timeouts.headerMs,
-      firstContentMs:
-        patch.firstContentTimeoutSec !== undefined
-          ? patch.firstContentTimeoutSec * 1000
-          : resolved.timeouts.firstContentMs,
-      idleMs:
-        patch.idleTimeoutSec !== undefined
-          ? patch.idleTimeoutSec * 1000
-          : resolved.timeouts.idleMs,
+    next.timeouts = {
+      ...asRecord(current.timeouts),
+      ...(patch.headerTimeoutSec !== undefined ? { headerMs: patch.headerTimeoutSec * 1000 } : {}),
+      ...(patch.firstContentTimeoutSec !== undefined
+        ? { firstContentMs: patch.firstContentTimeoutSec * 1000 }
+        : {}),
+      ...(patch.idleTimeoutSec !== undefined ? { idleMs: patch.idleTimeoutSec * 1000 } : {}),
     };
   }
-
   if (
     patch.imageMaxTotalMiB !== undefined ||
     patch.imageMaxPerImageMiB !== undefined ||
     patch.imageMaxCount !== undefined ||
     patch.imageMaxPixels !== undefined
   ) {
-    const prev = asPlainObject(unwrap(base.images));
-    const perBytes =
-      patch.imageMaxPerImageMiB !== undefined
-        ? patch.imageMaxPerImageMiB * BYTES_PER_MIB
-        : resolved.images.maxPerImageBytes;
-    const rawTotalBytes =
-      patch.imageMaxTotalMiB !== undefined
-        ? patch.imageMaxTotalMiB * BYTES_PER_MIB
-        : resolved.images.maxTotalBytes;
-    base.images = {
-      ...prev,
-      maxPerImageBytes: perBytes,
-      maxTotalBytes: Math.max(perBytes, rawTotalBytes),
-      maxImages: patch.imageMaxCount ?? resolved.images.maxImages,
-      pixelBudget: patch.imageMaxPixels ?? resolved.images.pixelBudget,
+    next.images = {
+      ...asRecord(current.images),
+      ...(patch.imageMaxTotalMiB !== undefined
+        ? { maxTotalBytes: patch.imageMaxTotalMiB * BYTES_PER_MIB }
+        : {}),
+      ...(patch.imageMaxPerImageMiB !== undefined
+        ? { maxPerImageBytes: patch.imageMaxPerImageMiB * BYTES_PER_MIB }
+        : {}),
+      ...(patch.imageMaxCount !== undefined ? { maxImages: patch.imageMaxCount } : {}),
+      ...(patch.imageMaxPixels !== undefined ? { pixelBudget: patch.imageMaxPixels } : {}),
     };
   }
-
   if (patch.debugTraceEnabled !== undefined) {
-    const prev = asPlainObject(unwrap(base.debugTrace));
-    base.debugTrace = {
-      ...prev,
+    next.debugTrace = {
+      ...asRecord(current.debugTrace),
       enabled: patch.debugTraceEnabled,
     };
   }
 
-  return base;
-}
-
-function disabledDict(config: unknown): Record<string, string[]> {
-  if (config === null || config === undefined || typeof config !== 'object') return {};
-  const field = (config as Record<string, unknown>)[PREFS_CONFIG_FIELD];
-  const value = unwrap<unknown>(field);
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
-  const out: Record<string, string[]> = {};
-  for (const [siteId, list] of Object.entries(value as Record<string, unknown>)) {
-    if (!Array.isArray(list)) continue;
-    const keys = list.filter((k): k is string => typeof k === 'string' && k !== '');
-    if (keys.length > 0) out[siteId] = [...new Set(keys)];
-  }
-  return out;
-}
-
-export function disabledForSite(config: unknown, siteId: SiteId): string[] {
-  return disabledDict(config)[siteId] ?? [];
-}
-
-export function nextRawConfig(
-  currentRaw: unknown,
-  siteId: SiteId,
-  modelKey: string,
-  enabled: boolean,
-): Record<string, unknown> {
-  const base: Record<string, unknown> =
-    currentRaw !== null && typeof currentRaw === 'object' && !Array.isArray(currentRaw)
-      ? { ...(currentRaw as Record<string, unknown>) }
-      : {};
-  const dict = disabledDict(base);
-  const list = [...(dict[siteId] ?? [])];
-  const at = list.indexOf(modelKey);
-  if (enabled) {
-    if (at >= 0) list.splice(at, 1);
-  } else if (at < 0) {
-    list.push(modelKey);
-  }
-  if (list.length === 0) delete dict[siteId];
-  else dict[siteId] = list;
-  if (Object.keys(dict).length === 0) delete base[PREFS_CONFIG_FIELD];
-  else base[PREFS_CONFIG_FIELD] = dict;
-  return base;
-}
-
-export function filterEnabledModels(
-  models: readonly ModelCatalogEntry[],
-  disabled: readonly string[],
-): ModelCatalogEntry[] {
-  if (disabled.length === 0) return [...models];
-  const set = new Set(disabled);
-  return models.filter((m) => !set.has(m.id));
-}
-
-export function wouldLeaveNone(
-  models: readonly ModelCatalogEntry[],
-  disabled: readonly string[],
-  modelKey: string,
-  enabled: boolean,
-): boolean {
-  if (enabled) return false;
-  const set = new Set(disabled);
-  if (set.has(modelKey)) return false;
-  return models.filter((m) => !set.has(m.id)).length <= 1;
-}
-
-export function catalogForCard(
-  models: readonly ModelCatalogEntry[],
-  disabled: readonly string[],
-): CardModelItem[] {
-  const off = new Set(disabled);
-  return models.map((model) => ({
-    id: model.id,
-    name: model.shortName || model.id,
-    description: describeModel(model),
-    rate: model.billingRate,
-    enabled: !off.has(model.id),
-    ...(model.isDefault === true ? { isDefault: true } : {}),
-    ...(model.isRecommended === true ? { isRecommended: true } : {}),
-    ...(model.isNew === true ? { isNew: true } : {}),
-  }));
-}
-
-function asPlainObject(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? { ...(value as Record<string, unknown>) }
-    : {};
-}
-
-function positiveOr(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function positiveIntOr(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-function nonNegIntOr(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
-}
-
-function maxOutputTokensOr(value: unknown, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isInteger(value)) return fallback;
-  if (value === 0) return 0;
-  if (value >= SETTINGS_BOUNDS.minOutputTokens && value <= SETTINGS_BOUNDS.maxOutputTokens) {
-    return value;
-  }
-  return fallback;
+  return next;
 }

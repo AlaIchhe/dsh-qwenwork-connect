@@ -1,9 +1,11 @@
 /**
- * OAuth2 PKCE Device Flow for QwenWork (.cn and .ai).
+ * OAuth2 PKCE Device Flow for QwenWork 2.0.2 (.cn and .ai).
  */
 
 import crypto from 'node:crypto';
-import { siteOf, type SiteId } from '../shared/sites.js';
+import { siteOf, type SiteId } from '../../shared/sites.js';
+import { redactSecrets } from '../errors.js';
+import { parsePositiveSeconds, readResponseText } from '../http.js';
 import {
   decodeJwtPayload,
   getOrCreateMachineId,
@@ -11,8 +13,6 @@ import {
   type CredentialStore,
   type StoredCredential,
 } from './credentials.js';
-import { redactSecrets } from './errors.js';
-import { readResponseText } from './transport.js';
 
 export interface PkcePair {
   readonly verifier: string;
@@ -106,10 +106,10 @@ export async function pollDeviceToken(options: {
     let bodyText = '';
     try {
       response = await fetchImpl(url, { signal: reqSignal });
-      if (response.status === 200 || response.status !== 404) {
+      if (response.status !== 404) {
         bodyText = await readResponseText(response, { signal: reqSignal, maxBytes: 64 * 1024 });
       }
-    } catch (error) {
+    } catch {
       if (signal?.aborted) throw new Error('login aborted');
       const leftAfterErr = deadline - Date.now();
       if (leftAfterErr <= 0) break;
@@ -124,16 +124,14 @@ export async function pollDeviceToken(options: {
       try {
         body = JSON.parse(bodyText) as Partial<DevicePollPayload>;
       } catch {
-        /* ignore non-JSON pending response */
+        /* pending non-JSON payload */
       }
       if (typeof body.token === 'string' && body.token.length > 0) {
         return body as DevicePollPayload;
       }
     } else if (response.status !== 404) {
       const safe = redactSecrets(bodyText, 200);
-      throw new Error(
-        `deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`,
-      );
+      throw new Error(`deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`);
     }
 
     const leftAfterAttempt = deadline - Date.now();
@@ -168,7 +166,7 @@ export function credentialFromPollPayload(
 
   return normalizeCredential(
     {
-      schemaVersion: 2,
+      schemaVersion: 3,
       token: payload.token,
       refreshToken: payload.refresh_token ?? payload.refreshToken ?? '',
       expiresAt,
@@ -180,26 +178,13 @@ export function credentialFromPollPayload(
         name: payload.user_name ?? claims.username ?? null,
         username: claims.username ?? null,
         email: claims.email ?? null,
-        organizationId: claims.biz_org_id ?? null,
+        organizationId: claims.biz_org_id ?? claims.org_id ?? null,
+        teamId: claims.team_id ?? null,
         dataPolicyAgreed: true,
       },
     },
     params.siteId,
   );
-}
-
-function parsePositiveSeconds(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-  }
-  return null;
 }
 
 export async function startDeviceLogin(options: {

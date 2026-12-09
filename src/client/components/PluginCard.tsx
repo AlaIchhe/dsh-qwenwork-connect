@@ -3,23 +3,34 @@ import {
   Button,
   Card,
   ConfirmButton,
+  KeyValueRow,
   Notice,
   ProviderShell,
+  Row,
+  SecretInput,
+  Section,
   SegmentedControl,
   StatusDot,
   Tag,
 } from 'dsh-provider-ui';
 import {
+  IDENTITIES_PATH,
+  IDENTITIES_SWITCH_PATH,
+  LOGIN_PAT_PATH,
   LOGIN_POLL_INTERVAL_MS,
   LOGIN_START_PATH,
   LOGIN_STATUS_PATH,
   LOGIN_WAIT_TIMEOUT_MS,
   LOGOUT_PATH,
   MODELS_TOGGLE_PATH,
+  PING_PATH,
   pathForSite,
   type CardModelItem,
+  type IdentitiesResponse,
+  type IdentityItem,
   type LoginPhase,
   type LoginStatusResponse,
+  type PingResponse,
   type PluginSettingsSnapshot,
   type SiteStatusResponse,
 } from '../../shared/contracts.js';
@@ -39,7 +50,6 @@ interface LocalLoginState {
 
 export function PluginCard(props: {
   readonly t: TranslateFn;
-  readonly initialOpen?: boolean;
   readonly initialSite?: SiteId;
   readonly initialState?: SiteStatusResponse | null;
 }) {
@@ -49,17 +59,23 @@ export function PluginCard(props: {
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [login, setLogin] = useState<LocalLoginState | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
+  const [patInput, setPatInput] = useState('');
+  const [patBusy, setPatBusy] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [toggleBusy, setToggleBusy] = useState(false);
   const [toggleError, setToggleError] = useState<string | null>(null);
+  const [identities, setIdentities] = useState<readonly IdentityItem[] | null>(null);
+  const [identitiesBusy, setIdentitiesBusy] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [pingResult, setPingResult] = useState<PingResponse | null>(null);
+  const [pingBusy, setPingBusy] = useState(false);
 
   const state = useSiteStatus(activeSite, true, {
     initialState: props.initialState,
     errorPrefix: t('requestFailed'),
   });
 
-  // Poll login status while waiting for browser authorization
   useEffect(() => {
     if (login === null || login.phase !== 'pending') return undefined;
     let cancelled = false;
@@ -81,6 +97,7 @@ export function PluginCard(props: {
         if (body.phase === 'ready') {
           clearInterval(timer);
           setLogin(null);
+          setIdentities(null);
           void fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') });
         } else if (body.phase === 'failed') {
           clearInterval(timer);
@@ -103,6 +120,9 @@ export function PluginCard(props: {
     setLogin(null);
     setLogoutError(null);
     setToggleError(null);
+    setIdentities(null);
+    setSwitchError(null);
+    setPingResult(null);
   };
 
   const handleRefresh = async () => {
@@ -140,6 +160,35 @@ export function PluginCard(props: {
     }
   };
 
+  const handlePatLogin = async () => {
+    const trimmed = patInput.trim();
+    if (trimmed === '' || patBusy) return;
+    setPatBusy(true);
+    setLogin(null);
+    try {
+      const res = await fetch(pathForSite(LOGIN_PAT_PATH, activeSite), {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ personalToken: trimmed }),
+      });
+      const body = (await res.json().catch(() => null)) as
+        | { error?: string; hint?: string }
+        | null;
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
+      setPatInput('');
+      setIdentities(null);
+      await fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') });
+    } catch (error) {
+      setLogin({
+        phase: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setPatBusy(false);
+    }
+  };
+
   const handleLogout = async () => {
     setLogoutBusy(true);
     setLogoutError(null);
@@ -152,13 +201,77 @@ export function PluginCard(props: {
       const body = (await res.json().catch(() => null)) as
         | { error?: string; hint?: string }
         | null;
-      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
       setLogin(null);
+      setIdentities(null);
       await fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') });
     } catch (error) {
       setLogoutError(`${t('logoutFailed')}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setLogoutBusy(false);
+    }
+  };
+
+  const handleLoadIdentities = async () => {
+    setIdentitiesBusy(true);
+    setSwitchError(null);
+    try {
+      const res = await fetch(pathForSite(IDENTITIES_PATH, activeSite), {
+        headers: { accept: 'application/json' },
+        credentials: 'same-origin',
+      });
+      const body = (await res.json().catch(() => null)) as
+        | (IdentitiesResponse & { error?: string; hint?: string })
+        | null;
+      if (!res.ok || !Array.isArray(body?.identities)) {
+        throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
+      }
+      setIdentities(body.identities);
+    } catch (error) {
+      setSwitchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIdentitiesBusy(false);
+    }
+  };
+
+  const handleSwitchIdentity = async (item: IdentityItem) => {
+    setIdentitiesBusy(true);
+    setSwitchError(null);
+    try {
+      const res = await fetch(pathForSite(IDENTITIES_SWITCH_PATH, activeSite), {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          target: item.target,
+          ...(item.teamId ? { teamId: item.teamId } : {}),
+          ...(item.orgId ? { orgId: item.orgId } : {}),
+        }),
+      });
+      const body = (await res.json().catch(() => null)) as
+        | { error?: string; hint?: string }
+        | null;
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
+      setIdentities(null);
+      await fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') });
+    } catch (error) {
+      setSwitchError(`${t('identitySwitchFailed')}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setIdentitiesBusy(false);
+    }
+  };
+
+  const handlePing = async () => {
+    setPingBusy(true);
+    try {
+      const res = await fetch(pathForSite(PING_PATH, activeSite), {
+        headers: { accept: 'application/json' },
+        credentials: 'same-origin',
+      });
+      const body = (await res.json().catch(() => null)) as PingResponse | null;
+      if (body !== null) setPingResult(body);
+    } finally {
+      setPingBusy(false);
     }
   };
 
@@ -177,8 +290,7 @@ export function PluginCard(props: {
       const body = (await res.json().catch(() => null)) as
         | { error?: string; hint?: string }
         | null;
-      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `${t('requestFailed')} (HTTP ${res.status})`);
-
+      if (!res.ok) throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
       patchSiteStatus(activeSite, (prev) =>
         prev === null || !Array.isArray(prev.models)
           ? prev
@@ -198,160 +310,203 @@ export function PluginCard(props: {
   };
 
   const handleSettingsSaved = (nextSettings: PluginSettingsSnapshot) => {
-    for (const id of SITE_IDS) {
-      patchSiteStatus(id, (prev) => (prev === null ? prev : { ...prev, settings: nextSettings }));
+    for (const siteId of SITE_IDS) {
+      patchSiteStatus(siteId, (prev) => (prev ? { ...prev, settings: nextSettings } : prev));
     }
   };
 
   const signedIn = state?.status === 'signed-in';
-  const subtitleText =
-    signedIn && state?.tierName
-      ? `${siteLabel(t, activeSite)} · ${state.tierName}`
-      : t('subtitle');
 
-  const creditsEntry = state?.entitlements?.find((e) => e.key === 'credits');
-  const remaining = state?.remaining ?? creditsEntry?.remain;
-  const models = Array.isArray(state?.models) ? state.models : [];
+  const accountContent = (
+    <div style={{ display: 'grid', gap: 12 }}>
+      <Card>
+        <Row between>
+          <Row>
+            <StatusDot tone={signedIn ? 'ok' : state?.status === 'unavailable' ? 'warn' : 'idle'} />
+            <strong>
+              {signedIn
+                ? t('signedInAs', { name: state.nickname ?? state.account ?? t('signedIn') })
+                : state === null
+                  ? t('loading')
+                  : t('notSignedIn')}
+            </strong>
+            {state?.tierName ? <Tag tone="brand">{state.tierName}</Tag> : null}
+          </Row>
+          <Row>
+            <Button size="sm" onClick={() => { void handlePing(); }} disabled={pingBusy}>
+              {pingBusy ? t('pinging') : t('pingTest')}
+            </Button>
+            <Button size="sm" onClick={() => { void handleRefresh(); }} disabled={refreshBusy}>
+              {refreshBusy ? t('refreshing') : t('refresh')}
+            </Button>
+            {signedIn ? (
+              <ConfirmButton
+                size="sm"
+                variant="danger"
+                label={logoutBusy ? t('loggingOut') : t('logout')}
+                confirmLabel={t('confirmLogout')}
+                disabled={logoutBusy}
+                onConfirm={() => { void handleLogout(); }}
+              />
+            ) : null}
+          </Row>
+        </Row>
+
+        {signedIn ? (
+          <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+            {state.organizationName ? (
+              <KeyValueRow label={t('organization')} value={state.organizationName} />
+            ) : null}
+            {state.maasBaseUrl ? (
+              <KeyValueRow label="MaaS" value={state.maasBaseUrl} />
+            ) : null}
+            <QuotaBar
+              remaining={state.remaining}
+              total={state.total}
+              usedPercentage={state.usedPercentage}
+              baseline={state.creditBaseline}
+              wallets={state.wallets}
+              nextResetAt={state.nextResetAt}
+              t={t}
+            />
+            {state.perf ? <PerfSection perf={state.perf} t={t} /> : null}
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+            <div className="dpui-field-desc">{t('loginHint')}</div>
+            <Row>
+              <Button
+                variant="primary"
+                onClick={() => { void handleStartLogin(); }}
+                disabled={loginBusy || login?.phase === 'pending'}
+              >
+                {login?.phase === 'pending' || loginBusy ? t('loggingIn') : t('login')}
+              </Button>
+            </Row>
+            <Row>
+              <SecretInput
+                value={patInput}
+                placeholder={t('patPlaceholder')}
+                onChange={(e) => setPatInput(e.target.value)}
+              />
+              <Button
+                onClick={() => { void handlePatLogin(); }}
+                disabled={patBusy || patInput.trim() === ''}
+              >
+                {patBusy ? t('patLoggingIn') : t('patLogin')}
+              </Button>
+            </Row>
+          </div>
+        )}
+      </Card>
+
+      {login?.phase === 'pending' ? (
+        <Notice kind="info">
+          {t('loginWaiting')}{' '}
+          {login.url ? (
+            <a href={login.url} target="_blank" rel="noopener noreferrer">
+              {login.url}
+            </a>
+          ) : null}
+        </Notice>
+      ) : null}
+      {login?.phase === 'failed' && login.error ? <Notice kind="error">{login.error}</Notice> : null}
+      {logoutError ? <Notice kind="error">{logoutError}</Notice> : null}
+      {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
+      {pingResult ? (
+        <Notice kind={pingResult.ok ? 'ok' : 'error'}>
+          {pingResult.ok
+            ? t('pingOk', {
+                ms: pingResult.gatewayLatencyMs,
+                maas: pingResult.maasSessionReady ? (pingResult.maasBaseUrl ?? 'OK') : 'N/A',
+              })
+            : t('pingFail', { error: pingResult.error ?? 'error' })}
+        </Notice>
+      ) : null}
+
+      {signedIn ? (
+        <Section
+          title={t('identitiesHeading')}
+          actions={
+            <Button
+              size="sm"
+              onClick={() => { void handleLoadIdentities(); }}
+              disabled={identitiesBusy}
+            >
+              {identitiesBusy ? t('loadingIdentities') : t('loadIdentities')}
+            </Button>
+          }
+        >
+          {switchError ? <Notice kind="error">{switchError}</Notice> : null}
+          {identities !== null ? (
+            <div style={{ display: 'grid', gap: 6 }}>
+              {identities.map((item) => (
+                <Row key={`${item.target}:${item.userId}:${item.teamId ?? ''}`} between>
+                  <Row>
+                    <strong>{item.orgName ?? t('identityPersonal')}</strong>
+                    <Tag tone={item.current ? 'brand' : 'default'}>
+                      {item.current ? t('identityCurrent') : item.target}
+                    </Tag>
+                    {item.status !== 'active' ? <Tag tone="warn">{item.status}</Tag> : null}
+                  </Row>
+                  {!item.current && item.status === 'active' ? (
+                    <Button
+                      size="sm"
+                      disabled={identitiesBusy}
+                      onClick={() => { void handleSwitchIdentity(item); }}
+                    >
+                      {t('identitySwitch')}
+                    </Button>
+                  ) : null}
+                </Row>
+              ))}
+            </div>
+          ) : null}
+        </Section>
+      ) : null}
+    </div>
+  );
+
+  const modelsContent = (
+    <div style={{ display: 'grid', gap: 10 }}>
+      {toggleError ? <Notice kind="error">{toggleError}</Notice> : null}
+      <ModelsSection
+        models={state?.models ?? []}
+        busy={toggleBusy}
+        refreshing={refreshBusy}
+        onRefresh={() => { void handleRefresh(); }}
+        onToggle={(model) => { void handleToggleModel(model); }}
+        t={t}
+      />
+    </div>
+  );
+
+  const advancedContent = state?.settings ? (
+    <SettingsSection
+      settings={state.settings}
+      onSaved={handleSettingsSaved}
+      t={t}
+    />
+  ) : null;
 
   return (
     <ProviderShell
       title={t('title')}
-      subtitle={subtitleText}
-      activeTab={tab}
-      onTabChange={setTab}
+      subtitle={t('subtitle')}
       headerExtra={
         <SegmentedControl
           value={activeSite}
           onChange={handleSwitchSite}
-          options={SITE_IDS.map((siteId) => ({
-            value: siteId,
-            label: siteLabel(t, siteId),
-          }))}
+          options={SITE_IDS.map((id) => ({ value: id, label: siteLabel(t, id) }))}
         />
       }
       tabs={[
-        {
-          id: 'account',
-          label: t('tabAccount'),
-          content: (
-            <>
-              {login !== null ? (
-                <Notice kind={login.phase === 'failed' ? 'error' : 'busy'}>
-                  <div style={{ display: 'grid', gap: 6 }}>
-                    <span>
-                      {login.phase === 'failed' ? (login.error ?? t('loginFailed')) : t('loginWaiting')}
-                    </span>
-                    {login.phase === 'pending' && login.url ? (
-                      <a
-                        href={login.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        style={{ color: 'var(--dsw-alias-brand-primary, #1677ff)', wordBreak: 'break-all' }}
-                      >
-                        {login.url}
-                      </a>
-                    ) : null}
-                  </div>
-                </Notice>
-              ) : null}
-
-              {logoutError !== null ? <Notice kind="error">{logoutError}</Notice> : null}
-
-              {state !== null &&
-              state.error !== undefined &&
-              !(state.status === 'signed-out' && state.error.code === 'CREDENTIALS_MISSING') ? (
-                <Notice kind={state.status === 'signed-in' ? 'warn' : 'error'}>
-                  {[state.error.message, state.error.recovery].filter(Boolean).join('\n')}
-                </Notice>
-              ) : null}
-
-              <Card active={signedIn}>
-                <div className="dpui-row-between">
-                  <div className="dpui-row">
-                    <StatusDot tone={signedIn ? 'ok' : 'idle'} />
-                    <strong>
-                      {state === null
-                        ? t('loading')
-                        : signedIn
-                          ? t('signedInAs', { name: state.nickname ?? state.account ?? '—' })
-                          : t('notSignedIn')}
-                    </strong>
-                    <Tag tone={signedIn ? 'ok' : 'default'}>
-                      {signedIn ? t('signedIn') : t('notSignedIn')}
-                    </Tag>
-                  </div>
-                  <div className="dpui-row">
-                    {!signedIn ? (
-                      <Button
-                        variant="primary"
-                        disabled={loginBusy || login?.phase === 'pending'}
-                        onClick={handleStartLogin}
-                      >
-                        {loginBusy || login?.phase === 'pending' ? t('loggingIn') : t('login')}
-                      </Button>
-                    ) : (
-                      <ConfirmButton
-                        label={logoutBusy ? t('loggingOut') : t('logout')}
-                        confirmLabel={t('confirmLogout')}
-                        disabled={logoutBusy}
-                        onConfirm={() => { void handleLogout(); }}
-                      />
-                    )}
-                    <Button disabled={refreshBusy} onClick={() => { void handleRefresh(); }}>
-                      {refreshBusy ? t('refreshing') : t('refresh')}
-                    </Button>
-                  </div>
-                </div>
-
-                {!signedIn && login === null ? (
-                  <p className="dpui-muted">{t('loginHint')}</p>
-                ) : null}
-
-                {signedIn && (typeof remaining === 'number' || typeof state?.usedPercentage === 'number') ? (
-                  <QuotaBar
-                    remaining={remaining}
-                    total={creditsEntry?.size ?? state?.total}
-                    usedPercentage={state?.usedPercentage}
-                    baseline={state?.creditBaseline}
-                    t={t}
-                  />
-                ) : null}
-
-                {state?.perf !== undefined ? <PerfSection perf={state.perf} t={t} /> : null}
-              </Card>
-            </>
-          ),
-        },
-        {
-          id: 'models',
-          label: t('tabModels'),
-          badge: models.length > 0 ? String(models.length) : undefined,
-          content: (
-            <>
-              {toggleError !== null ? <Notice kind="error">{toggleError}</Notice> : null}
-              <ModelsSection
-                models={models}
-                busy={toggleBusy}
-                refreshing={refreshBusy}
-                onRefresh={() => { void handleRefresh(); }}
-                onToggle={(model) => { void handleToggleModel(model); }}
-                t={t}
-              />
-            </>
-          ),
-        },
-        {
-          id: 'advanced',
-          label: t('tabAdvanced'),
-          content: (
-            <SettingsSection
-              settings={state?.settings}
-              onSaved={handleSettingsSaved}
-              t={t}
-            />
-          ),
-        },
+        { id: 'account', label: t('tabAccount'), content: accountContent },
+        { id: 'models', label: t('tabModels'), content: modelsContent },
+        { id: 'advanced', label: t('tabAdvanced'), content: advancedContent },
       ]}
+      activeTab={tab}
+      onTabChange={setTab}
     />
   );
 }

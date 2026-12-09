@@ -31,9 +31,8 @@ export function ComposerCredits(props: {
 
   if (!mine || activeSite === undefined) return null;
 
-  const creditsEntry = state?.entitlements?.find((e) => e.key === 'credits');
-  const credits = state?.remaining ?? creditsEntry?.remain;
-  const total = creditsEntry?.size ?? state?.total;
+  const credits = state?.remaining;
+  const total = state?.total;
   const usedPercentage = state?.usedPercentage;
   const denom =
     typeof total === 'number' && total > 0
@@ -102,6 +101,8 @@ export function ComposerCredits(props: {
           total={total}
           usedPercentage={usedPercentage}
           baseline={state?.creditBaseline}
+          wallets={state?.wallets}
+          nextResetAt={state?.nextResetAt}
           t={t}
         />
       ) : (

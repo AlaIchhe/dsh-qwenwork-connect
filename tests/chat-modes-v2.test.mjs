@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  QwenError,
+  QwenErrorCode,
+  parseChatModesV2Payload,
+  resolveModelReasoningOptions,
+  formatModelDisplayName,
+  describeModel,
+} from '../dist/core/index.js';
+
+const SAMPLE_CHAT_MODES = {
+  schema_version: 2,
+  catalog: [
+    {
+      key: 'qwen4-max',
+      i18n: {
+        display_name: { en: 'Qwen4-Max', zh: 'Qwen4-Max' },
+        description: { en: 'Most capable', zh: '强大出众' },
+      },
+      is_default: false,
+      frontier: true,
+      price_factor: 1.6,
+      enable: true,
+      format: 'anthropic/messages',
+      is_reasoning: true,
+      is_vl: true,
+      max_input_tokens: 1_000_000,
+      context_config: {
+        '1M': { token_count: 1_000_000, is_default: true },
+        '200K': { token_count: 200_000 },
+      },
+      thinking_policy: {
+        default_level: 'auto',
+        levels: {
+          auto: { effort: 'high' },
+          high: { effort: 'max' },
+          low: { effort: 'low' },
+        },
+      },
+      thinking_config: { effort: 'high' },
+      model_params: { reasoning_effort: 'high' },
+      tags: ['frontier'],
+    },
+    {
+      key: 'ling-3.1-flash',
+      i18n: {
+        display_name: { zh: 'Ling-3.1-Flash', en: 'Ling-3.1-Flash' },
+      },
+      price_factor: 0.1,
+      original_price_factor: 1.0,
+      promotion: {
+        active: true,
+        badge: { zh: '限时1折', en: '90% OFF' },
+        ruleId: 'ling-discount',
+      },
+      enable: true,
+      format: 'openai/chat-completions',
+      is_reasoning: true,
+      is_vl: false,
+      max_input_tokens: 1_000_000,
+      model_params: { thinking: { type: 'enabled' } },
+      tags: [],
+    },
+    {
+      key: 'disabled-model',
+      enable: false,
+      format: 'openai/chat-completions',
+      is_reasoning: false,
+      is_vl: false,
+    },
+  ],
+  subtask_routing: {
+    session_title: {
+      key: 'lite',
+      format: 'openai/chat-completions',
+      request_overrides: { reasoning_effort: 'none', max_output_tokens: 128 },
+    },
+  },
+};
+
+test('parseChatModesV2Payload parses models, thinking_policy, promotion, and subtask_routing', () => {
+  const snapshot = parseChatModesV2Payload(SAMPLE_CHAT_MODES, { etag: 'W/"v2"' });
+  assert.equal(snapshot.schemaVersion, 2);
+  assert.equal(snapshot.etag, 'W/"v2"');
+  assert.equal(snapshot.models.length, 2);
+
+  const qwen4 = snapshot.models[0];
+  assert.equal(qwen4.id, 'qwen4-max');
+  assert.equal(qwen4.format, 'anthropic/messages');
+  assert.equal(qwen4.supportsImages, true);
+  assert.equal(qwen4.contextWindow, 1_000_000);
+  assert.deepEqual(qwen4.availableContextWindows, [200_000, 1_000_000]);
+  assert.equal(qwen4.isFrontier, true);
+
+  const reasoning = resolveModelReasoningOptions(qwen4);
+  assert.deepEqual(reasoning, {
+    efforts: ['low', 'high', 'max'],
+    defaultEffort: 'high',
+  });
+
+  const ling = snapshot.models[1];
+  assert.equal(ling.supportsImages, false);
+  assert.equal(ling.originalBillingRate, 1.0);
+  assert.equal(ling.promotion?.active, true);
+  assert.equal(ling.promotion?.badge, '限时1折');
+  assert.match(formatModelDisplayName(ling), /限时1折/);
+  assert.match(describeModel(qwen4), /Anthropic/);
+  assert.match(describeModel(ling), /OpenAI Chat/);
+
+  assert.equal(snapshot.subtaskRouting.session_title?.key, 'lite');
+  assert.equal(snapshot.subtaskRouting.session_title?.format, 'openai/chat-completions');
+});
+
+test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown format', () => {
+  assert.throws(
+    () => parseChatModesV2Payload({ schema_version: 1, catalog: [] }),
+    (err) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
+  );
+
+  assert.throws(
+    () =>
+      parseChatModesV2Payload({
+        schema_version: 2,
+        catalog: [{ key: 'weird', enable: true, format: 'legacy/cosy' }],
+      }),
+    (err) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
+  );
+});

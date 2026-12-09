@@ -1,7 +1,8 @@
 /**
- * Shared route paths and HTTP DTO contracts between host routes and browser client.
+ * Shared HTTP route paths and DTO contracts between host routes and browser client.
  */
 
+import type { ApiProtocol } from './catalog.js';
 import { SITE_CN, normalizeSiteId, type SiteId } from './sites.js';
 
 export const PLUGIN_PACKAGE_NAME = 'dsh-qwenwork-connect';
@@ -11,9 +12,13 @@ export const ROUTE_PREFIX = '/plugins/dsh-qwenwork-connect';
 export const STATUS_PATH = `${ROUTE_PREFIX}/status`;
 export const LOGIN_START_PATH = `${ROUTE_PREFIX}/login/start`;
 export const LOGIN_STATUS_PATH = `${ROUTE_PREFIX}/login/status`;
+export const LOGIN_PAT_PATH = `${ROUTE_PREFIX}/login/pat`;
 export const LOGOUT_PATH = `${ROUTE_PREFIX}/logout`;
+export const IDENTITIES_PATH = `${ROUTE_PREFIX}/identities`;
+export const IDENTITIES_SWITCH_PATH = `${ROUTE_PREFIX}/identities/switch`;
 export const MODELS_TOGGLE_PATH = `${ROUTE_PREFIX}/models/toggle`;
 export const SETTINGS_PATH = `${ROUTE_PREFIX}/settings`;
+export const PING_PATH = `${ROUTE_PREFIX}/ping`;
 
 export const STATUS_POLL_INTERVAL_MS = 60_000;
 export const LOGIN_POLL_INTERVAL_MS = 2_000;
@@ -44,22 +49,39 @@ export interface StatusErrorPayload {
   readonly retryable?: boolean;
 }
 
-export interface EntitlementItem {
-  readonly key: string;
-  readonly label: string;
-  readonly remain?: number;
-  readonly size?: number;
-  readonly unit?: string;
+export interface WalletBreakdown {
+  readonly dailyBalance: number | null;
+  readonly monthlyBalance: number | null;
+  readonly longtermBalance: number | null;
+}
+
+export interface IdentityItem {
+  readonly target: 'c' | 'biz';
+  readonly userId: string;
+  readonly username: string;
+  readonly orgId: string | null;
+  readonly orgName: string | null;
+  readonly teamId: string | null;
+  readonly teamName: string | null;
+  readonly role: string | null;
+  readonly status: string;
+  readonly hasActivePlan: boolean;
+  readonly current: boolean;
 }
 
 export interface CardModelItem {
   readonly id: string;
   readonly name: string;
   readonly description: string;
+  readonly format: ApiProtocol;
+  readonly contextWindow: number;
+  readonly supportsImages: boolean;
   readonly rate: number | null;
+  readonly originalRate?: number | null;
+  readonly promotionBadge?: string;
   readonly enabled: boolean;
   readonly isDefault?: boolean;
-  readonly isRecommended?: boolean;
+  readonly isFrontier?: boolean;
   readonly isNew?: boolean;
 }
 
@@ -73,7 +95,7 @@ export interface PerfSummary {
 }
 
 export interface PluginSettingsSnapshot {
-  /** 0 = omit `parameters.max_tokens` and defer to upstream model default. */
+  /** 0 = omit output token limit and defer to upstream model default. */
   readonly maxOutputTokens: number;
   readonly stallGuardEnabled: boolean;
   readonly stallGuardMaxContinues: number;
@@ -100,23 +122,40 @@ export interface SiteStatusResponse {
   readonly siteId: SiteId;
   readonly siteLabel: string;
   readonly gateway: string;
-  readonly degraded?: boolean;
+  readonly maasBaseUrl?: string;
   readonly nickname?: string;
   readonly account?: string;
+  readonly organizationName?: string;
   readonly remaining?: number;
   readonly used?: number;
   readonly total?: number;
   readonly usedPercentage?: number;
   readonly tierName?: string;
-  readonly tier?: string | number;
+  readonly tier?: string;
   readonly isPersonal?: boolean;
   readonly nextDueDate?: string;
-  readonly entitlements?: readonly EntitlementItem[];
+  readonly nextResetAt?: string;
+  readonly wallets?: WalletBreakdown;
   readonly creditBaseline?: number;
   readonly models?: readonly CardModelItem[];
   readonly perf?: PerfSummary;
   readonly settings?: PluginSettingsSnapshot;
   readonly error?: StatusErrorPayload;
+}
+
+export interface IdentitiesResponse {
+  readonly siteId: SiteId;
+  readonly identities: readonly IdentityItem[];
+}
+
+export interface PingResponse {
+  readonly ok: boolean;
+  readonly siteId: SiteId;
+  readonly gateway: string;
+  readonly gatewayLatencyMs: number;
+  readonly maasBaseUrl?: string;
+  readonly maasSessionReady: boolean;
+  readonly error?: string;
 }
 
 export type LoginPhase = 'idle' | 'pending' | 'ready' | 'failed';

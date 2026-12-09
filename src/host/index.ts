@@ -1,22 +1,21 @@
 /**
- * DSH Host plugin entry point for dsh-qwenwork-connect (v1.0.0).
+ * DSH Host plugin entry point for dsh-qwenwork-connect (v2.0.0).
  *
  * Registers:
- * - Per-site SiteRuntime instances (cn & intl by default)
- * - Native QwenWorkLlmAdapter (direct COSY streaming, zero local HTTP shim)
+ * - Per-site SiteRuntime instances (cn & intl, pure QwenWork 2.0.2 MaaS + chat-modes-v2)
+ * - Native QwenWorkLlmAdapter (direct Anthropic Messages / OpenAI Chat / Responses streaming)
  * - Configurable provider directory entries
  * - Unified WebServer prefix routes (`/plugins/dsh-qwenwork-connect/*`)
- * - Configurable session-projection-backed stall guard
- *
- * Every resource is tied to `ctx.effect` so unload / HMR leaves zero leaks.
+ * - Session-projection-backed stall guard
  */
 
 import type { LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
+import { SiteRuntime } from '../runtime/site-runtime.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
 import { QwenWorkLlmAdapter } from './adapter.js';
 import { Config, readPluginConfig } from './config.js';
-import { HybridCredentialStore } from './dsh-credential-store.js';
+import { DshCredentialStore } from './dsh-credential-store.js';
 import type {
   HostContext,
   OptionalAttachmentsService,
@@ -24,7 +23,6 @@ import type {
   OptionalFsService,
 } from './dsh-services.js';
 import { registerPluginRoutes } from './routes.js';
-import { SiteRuntime } from './site-runtime.js';
 import { installStallGuard } from './stall-guard.js';
 import { DebugTracer } from './trace.js';
 
@@ -35,10 +33,9 @@ export { Config };
 export function apply(ctx: HostContext, config?: unknown): void {
   const initialConfig = readPluginConfig(config);
 
-  const credentialStore = new HybridCredentialStore(
+  const credentialStore = new DshCredentialStore(
     () => ctx.get?.<OptionalCredentialsService>('credentials'),
   );
-
   const tracer = new DebugTracer(() => readPluginConfig(config).debugTrace);
 
   let directoryHandle: { replace?: (entries: readonly LlmConfigurableProvider[]) => void } | null =
@@ -56,6 +53,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
   const settingsNs = ctx.fiber?.entry?.options?.id ?? name;
   let skipInitialCredentialsReady =
     ctx.get?.<OptionalCredentialsService>('credentials') !== undefined;
+
   const runtimes = new Map<SiteId, SiteRuntime>();
   for (const siteId of initialConfig.enabledSites) {
     try {
@@ -90,7 +88,6 @@ export function apply(ctx: HostContext, config?: unknown): void {
     runtimes.clear();
   }, 'dsh-qwenwork-connect: site runtimes');
 
-  // ---- Native LlmAdapter + configurable provider directory ----
   const providers = [...runtimes.values()].map((r) => r.site.provider);
   if (providers.length > 0) {
     try {
@@ -123,16 +120,13 @@ export function apply(ctx: HostContext, config?: unknown): void {
       }, 'dsh-qwenwork-connect: llm adapter & directory');
 
       ctx.logger?.info?.(
-        `dsh-qwenwork-connect: native LlmAdapter registered (${providers.join(', ')})`,
+        `dsh-qwenwork-connect v2: native MaaS LlmAdapter registered (${providers.join(', ')})`,
       );
     } catch (error) {
       ctx.logger?.error?.('dsh-qwenwork-connect: LLM adapter registration failed', error);
     }
   }
 
-  // ---- Re-sync catalogs when optional DSH credentials service mounts ----
-  // At startup `credentials` may mount after `llm`, so the initial background
-  // sync could have fallen back to a missing/stale FileCredentialStore.
   ctx.inject(['credentials'], () => {
     if (skipInitialCredentialsReady) {
       skipInitialCredentialsReady = false;
@@ -143,7 +137,6 @@ export function apply(ctx: HostContext, config?: unknown): void {
     }
   });
 
-  // ---- Unified WebServer routes for settings card & composer readout ----
   ctx.inject(['webServer'], (webCtx) => {
     registerPluginRoutes(webCtx, {
       rootCtx: ctx,
@@ -154,7 +147,6 @@ export function apply(ctx: HostContext, config?: unknown): void {
     });
   });
 
-  // ---- Configurable stall-guard (properly disposed via ctx.effect) ----
   if (providers.length > 0) {
     try {
       const disposeGuard = installStallGuard(ctx, {
@@ -172,10 +164,10 @@ export function apply(ctx: HostContext, config?: unknown): void {
 export {
   QwenWorkLlmAdapter,
   SiteRuntime,
-  HybridCredentialStore,
+  DshCredentialStore,
   installStallGuard,
 };
-export { createPluginRoutesHandler, isTrustedRequest } from './routes.js';
+export { createPluginRoutesHandler } from './routes.js';
 export {
   SETTINGS_BOUNDS,
   defaultSettingsSnapshot,

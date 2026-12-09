@@ -1,4 +1,9 @@
 import { ModelList, type ModelBadge, type ModelListItem } from 'dsh-provider-ui';
+import {
+  formatBillingRate,
+  formatContextWindow,
+  protocolShortLabel,
+} from '../../shared/catalog.js';
 import type { CardModelItem } from '../../shared/contracts.js';
 import type { TranslateFn } from '../i18n.js';
 
@@ -12,21 +17,36 @@ export function ModelsSection(props: {
 }) {
   const { models, busy, refreshing, onRefresh, onToggle, t } = props;
   const enabledCount = models.filter((m) => m.enabled !== false).length;
-
   const byId = new Map(models.map((m) => [m.id, m]));
 
   const items: ModelListItem[] = models.map((model) => {
     const enabled = model.enabled !== false;
     const canToggle = !enabled || enabledCount > 1;
-    const badges: ModelBadge[] = [];
+    const badges: ModelBadge[] = [
+      {
+        label: protocolShortLabel(model.format),
+        tone: model.format === 'anthropic/messages' ? 'brand' : 'default',
+      },
+    ];
+    if (model.promotionBadge) badges.push({ label: model.promotionBadge, tone: 'ok' });
     if (model.isDefault) badges.push({ label: t('badgeDefault'), tone: 'brand' });
-    if (model.isRecommended) badges.push({ label: t('badgeRecommended'), tone: 'ok' });
-    if (model.isNew) badges.push({ label: t('badgeNew'), tone: 'warn' });
+    if (model.isFrontier) badges.push({ label: t('badgeFrontier'), tone: 'warn' });
+    if (model.isNew) badges.push({ label: t('badgeNew'), tone: 'ok' });
+
+    const rateLabel = formatBillingRate(model.rate);
+    const meta = [
+      formatContextWindow(model.contextWindow),
+      model.supportsImages ? 'VL' : undefined,
+      rateLabel || undefined,
+      model.description || undefined,
+    ]
+      .filter((part): part is string => typeof part === 'string' && part !== '')
+      .join(' · ');
 
     return {
       id: model.id,
       name: model.name,
-      description: model.description || undefined,
+      description: meta || undefined,
       enabled,
       disabled: !canToggle || busy,
       title: canToggle ? t('modelSwitchHint') : model.id,

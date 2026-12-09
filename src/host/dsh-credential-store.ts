@@ -1,6 +1,6 @@
 /**
- * DSH-native CredentialStore backed by `ctx.credentials` (`@deepseek-ai/dsh-credentials`),
- * with seamless read/clear interop with FileCredentialStore for headless CLI logins.
+ * DSH-native CredentialStore backed by `ctx.credentials` (`@deepseek-ai/dsh-credentials`).
+ * Uses `FileCredentialStore` only when the host profile omits the `credentials` service.
  */
 
 import {
@@ -8,7 +8,7 @@ import {
   normalizeCredential,
   type CredentialStore,
   type StoredCredential,
-} from '../core/credentials.js';
+} from '../protocol/auth/credentials.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
 import type {
@@ -18,43 +18,43 @@ import type {
 } from './dsh-services.js';
 
 function recordKeyForSite(siteId: SiteId): string {
-  // Matches `@deepseek-ai/dsh-credentials` `credentialKey(scope, id)` grammar: `<scope>/<id>`
   return `${PLUGIN_CORDIS_NAME}/${siteId}`;
 }
 
-export class HybridCredentialStore implements CredentialStore {
+export class DshCredentialStore implements CredentialStore {
   private readonly getDshCredentials: () => OptionalCredentialsService | undefined;
-  private readonly fileFallback: FileCredentialStore;
+  private readonly standaloneStore: FileCredentialStore;
 
   constructor(
     getDshCredentials: () => OptionalCredentialsService | undefined,
-    fileFallback = new FileCredentialStore(),
+    standaloneStore = new FileCredentialStore(),
   ) {
     this.getDshCredentials = getDshCredentials;
-    this.fileFallback = fileFallback;
+    this.standaloneStore = standaloneStore;
   }
 
   async read(siteId: SiteId): Promise<StoredCredential | undefined> {
     const svc = this.getDshCredentials();
-    if (svc !== undefined) {
-      const record = await svc.readRecord(recordKeyForSite(siteId));
-      if (record !== undefined && record.kind === 'grant' && record.payload !== undefined) {
-        return normalizeCredential(record.payload, siteId);
-      }
+    if (svc === undefined) {
+      return this.standaloneStore.read(siteId);
     }
-    return this.fileFallback.read(siteId);
+    const record = await svc.readRecord(recordKeyForSite(siteId));
+    if (record !== undefined && record.kind === 'grant' && record.payload !== undefined) {
+      return normalizeCredential(record.payload, siteId);
+    }
+    return undefined;
   }
 
   async write(siteId: SiteId, credential: StoredCredential): Promise<void> {
     const svc = this.getDshCredentials();
-    if (svc !== undefined) {
-      await svc.modifyRecord(recordKeyForSite(siteId), async (): Promise<OptionalGrantRecord> => ({
-        kind: 'grant',
-        payload: credential,
-      }));
+    if (svc === undefined) {
+      await this.standaloneStore.write(siteId, credential);
       return;
     }
-    await this.fileFallback.write(siteId, credential);
+    await svc.modifyRecord(recordKeyForSite(siteId), async (): Promise<OptionalGrantRecord> => ({
+      kind: 'grant',
+      payload: credential,
+    }));
   }
 
   async update(
@@ -62,45 +62,38 @@ export class HybridCredentialStore implements CredentialStore {
     mutate: (current: StoredCredential | undefined) => Promise<StoredCredential | undefined>,
   ): Promise<StoredCredential | undefined> {
     const svc = this.getDshCredentials();
-    if (svc !== undefined) {
-      const key = recordKeyForSite(siteId);
-      const record = await svc.readRecord(key);
-      // If the credential came from the CLI file store (not yet in DSH credentials),
-      // migrate it atomically into DSH credentials during update, or update via modifyRecord.
-      let result: StoredCredential | undefined;
-      await svc.modifyRecord(
-        key,
-        async (existing: OptionalCredentialRecord | undefined): Promise<OptionalGrantRecord | undefined> => {
-          const current =
-            existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
-              ? normalizeCredential(existing.payload, siteId)
-              : record === undefined
-                ? await this.fileFallback.read(siteId)
-                : undefined;
-          const next = await mutate(current);
-          if (next === undefined) {
-            result = current;
-            return undefined;
-          }
-          result = next;
-          return { kind: 'grant', payload: next };
-        },
-      );
-      return result;
+    if (svc === undefined) {
+      return this.standaloneStore.update(siteId, mutate);
     }
-    return this.fileFallback.update(siteId, mutate);
+    const key = recordKeyForSite(siteId);
+    let result: StoredCredential | undefined;
+    await svc.modifyRecord(
+      key,
+      async (existing: OptionalCredentialRecord | undefined): Promise<OptionalGrantRecord | undefined> => {
+        const current =
+          existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
+            ? normalizeCredential(existing.payload, siteId)
+            : undefined;
+        const next = await mutate(current);
+        if (next === undefined) {
+          result = current;
+          return undefined;
+        }
+        result = next;
+        return { kind: 'grant', payload: next };
+      },
+    );
+    return result;
   }
 
   async clear(siteId: SiteId): Promise<boolean> {
-    let removed = false;
     const svc = this.getDshCredentials();
-    if (svc !== undefined) {
-      const key = recordKeyForSite(siteId);
-      const had = (await svc.readRecord(key)) !== undefined;
-      await svc.deleteRecord(key);
-      if (had) removed = true;
+    if (svc === undefined) {
+      return this.standaloneStore.clear(siteId);
     }
-    const removedFile = await this.fileFallback.clear(siteId);
-    return removed || removedFile;
+    const key = recordKeyForSite(siteId);
+    const had = (await svc.readRecord(key)) !== undefined;
+    await svc.deleteRecord(key);
+    return had;
   }
 }

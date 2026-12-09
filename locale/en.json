@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "QwenWork",
-    "description": "Connect QwenWork China (.cn) and Global (.ai) directly to DeepSeek Harness via a native LLM adapter and browser device-flow sign-in, with per-site model toggles, credit status, tool calls, and image inputs."
+    "description": "Connect QwenWork 2.0.2 (.cn & .ai) directly to DeepSeek Harness via MaaS multi-protocol drivers (Anthropic Messages, OpenAI Chat Completions, OpenAI Responses), chat-modes-v2 dynamic catalog, device-flow/PAT login, and multi-identity switching."
   }
 }

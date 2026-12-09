@@ -1,7 +1,6 @@
 /**
  * Structural interfaces for optional DSH runtime services accessed via
- * `ctx.get(...)` or `ctx.inject([...])`, avoiding hard runtime imports
- * when a profile omits optional services.
+ * `ctx.get(...)` or `ctx.inject([...])`.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -24,11 +23,8 @@ export interface ImageAttachmentRef {
 export interface ImageRequestTarget {
   readonly width: number;
   readonly height: number;
-  /** DSH <= 0.2.2-rc.5 (`@deepseek-ai/dsh-attachment-local`) byte budget key. */
   readonly maxBytes: number;
-  /** DSH >= 0.2.3-alpha.1 hard byte limit key. */
   readonly maxImageBytes: number;
-  /** DSH >= 0.2.3-alpha.1 preferred byte target key (must not exceed maxImageBytes). */
   readonly imageTargetBytes: number;
 }
 

@@ -1,6 +1,5 @@
 /**
- * DSH Client plugin entry point (compiled by scripts/build.mjs into
- * `window.__ModuleLoader__.load({ id: 'dsh-qwenwork-connect', factory })`).
+ * DSH Client plugin entry point (v2.0.0).
  */
 
 import {

@@ -1,9 +1,25 @@
+/**
+ * Standalone public library entry (`dsh-qwenwork-connect/core`, v2.0.0).
+ * Pure QwenWork 2.0.2 MaaS + chat-modes-v2 + auth-v2 protocol modules.
+ */
+
 export * from '../shared/sites.js';
+export * from '../shared/catalog.js';
 export * from '../shared/contracts.js';
-export * from './errors.js';
-export * from './cosy.js';
-export * from './sse.js';
-export * from './credentials.js';
-export * from './transport.js';
-export * from './device-flow.js';
-export * from './gateway-client.js';
+export * from '../protocol/errors.js';
+export * from '../protocol/headers.js';
+export * from '../protocol/http.js';
+export * from '../protocol/sse.js';
+export * from '../protocol/auth/credentials.js';
+export * from '../protocol/auth/device-flow.js';
+export * from '../protocol/auth/pat-exchange.js';
+export * from '../protocol/auth/token-refresh.js';
+export * from '../protocol/auth/identities.js';
+export * from '../protocol/maas/session-broker.js';
+export * from '../protocol/catalog/chat-modes-v2.js';
+export * from '../protocol/account/account-api.js';
+export * from '../protocol/drivers/index.js';
+export * from '../protocol/tools/web-search.js';
+export * from '../runtime/transport.js';
+export * from '../runtime/stream-watchdog.js';
+export * from '../runtime/site-runtime.js';
