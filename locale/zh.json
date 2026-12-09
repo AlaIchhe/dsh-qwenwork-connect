@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "千问办公",
-    "description": "基于 QwenWork 2.0.2 MaaS 多协议直连（Anthropic Messages / OpenAI Chat / Responses）与 chat-modes-v2 动态目录接入 DeepSeek Harness，支持国内版（.cn）与国际版（.ai）双站点、设备码与 PAT 登录、多身份热切换、三桶积分与视觉输入。"
+    "description": "基于 QwenWork 2.5.1 MaaS 四协议直连（Anthropic Messages / OpenAI Chat / Responses / Gemini）与 chat-modes-v2 动态目录接入 DeepSeek Harness，支持国内版（.cn）与国际版（.ai）双站点、设备码与 PAT 登录、多身份热切换、三桶积分与视觉输入。"
   }
 }
