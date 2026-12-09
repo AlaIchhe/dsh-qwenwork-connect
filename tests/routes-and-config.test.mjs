@@ -6,9 +6,12 @@ import {
   createPluginRoutesHandler,
   defaultSettingsSnapshot,
   nextSettingsRawConfig,
+  readPluginConfig,
+  settingsSnapshotOf,
   validateSettingsPatch,
 } from '../dist/host/index.js';
 import {
+  MODELS_TOGGLE_PATH,
   PING_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
@@ -104,4 +107,122 @@ test('validateSettingsPatch validates bounds and cross-field image limits', () =
 
   const badImg = validateSettingsPatch({ imageMaxPerImageMiB: 10, imageMaxTotalMiB: 4 }, defaults);
   assert.equal(badImg.ok, false);
+});
+
+test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } references', async () => {
+  const volatileRef = (initial) => {
+    let val = initial;
+    return {
+      get: () => val,
+      set: (next) => { val = next; },
+    };
+  };
+
+  const disabledRef = volatileRef({ cn: ['pro'] });
+  const generationRef = volatileRef({ maxOutputTokens: 65_536 });
+  const timeoutsRef = volatileRef({ headerMs: 120_000, firstContentMs: 60_000, idleMs: 240_000 });
+  const stallRef = volatileRef({ enabled: false, maxContinues: 4 });
+  const traceRef = volatileRef({ enabled: true, logPath: '/tmp/trace.log' });
+
+  const liveConfig = {
+    enabledSites: ['cn'],
+    disabledModels: disabledRef,
+    generation: generationRef,
+    timeouts: timeoutsRef,
+    stallGuard: stallRef,
+    debugTrace: traceRef,
+  };
+
+  const parsed = readPluginConfig(liveConfig);
+  assert.deepEqual(parsed.disabledModels, { cn: ['pro'] });
+  assert.equal(parsed.generation.maxOutputTokens, 65_536);
+  assert.equal(parsed.timeouts.headerMs, 120_000);
+  assert.equal(parsed.stallGuard.enabled, false);
+  assert.equal(parsed.stallGuard.maxContinues, 4);
+  assert.equal(parsed.debugTrace.enabled, true);
+
+  let persistedRaw = {
+    disabledModels: { cn: ['pro'] },
+    generation: { maxOutputTokens: 65_536 },
+  };
+  let notifiedSite = null;
+  const fakeEntry = { options: { id: 'llm-qwenwork' } };
+  const fakeEditor = {
+    async edit(_entry, change) {
+      persistedRaw = change(persistedRaw, {});
+      disabledRef.set(persistedRaw.disabledModels ?? {});
+      if (persistedRaw.generation) generationRef.set(persistedRaw.generation);
+    },
+  };
+
+  const store = {
+    async read() { return undefined; },
+    async write() {},
+    async update(_s, m) { return m(undefined); },
+    async clear() { return false; },
+  };
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: liveConfig,
+    fetchImpl: async () => new Response('ok', { status: 200 }),
+  });
+
+  try {
+    assert.deepEqual(runtime.disabledModels(), ['pro']);
+
+    const handler = createPluginRoutesHandler({
+      rootCtx: {
+        get: (name) => (name === 'configEditor' ? fakeEditor : undefined),
+        fiber: { entry: fakeEntry },
+      },
+      rawConfig: liveConfig,
+      runtimes: new Map([['cn', runtime]]),
+      onModelsChanged: (siteId) => { notifiedSite = siteId; },
+    });
+
+    // Disable flash via route -> volatile ref updates immediately
+    const resOff = mockRes();
+    await handler(
+      mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'flash', enabled: false }),
+      resOff,
+      { principal: { kind: 'owner' } },
+    );
+    assert.equal(resOff.result().status, 200);
+    assert.equal(notifiedSite, 'cn');
+    assert.deepEqual(runtime.disabledModels().sort(), ['flash', 'pro']);
+
+    // Re-enable both -> disabledModels cleanly pruned
+    const resOn1 = mockRes();
+    await handler(
+      mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'flash', enabled: true }),
+      resOn1,
+      { principal: { kind: 'owner' } },
+    );
+    assert.equal(resOn1.result().status, 200);
+    assert.deepEqual(runtime.disabledModels(), ['pro']);
+
+    const resOn2 = mockRes();
+    await handler(
+      mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'pro', enabled: true }),
+      resOn2,
+      { principal: { kind: 'owner' } },
+    );
+    assert.equal(resOn2.result().status, 200);
+    assert.deepEqual(runtime.disabledModels(), []);
+    assert.equal('disabledModels' in persistedRaw, false);
+
+    // Save settings via route -> volatile ref updates immediately
+    const resSettings = mockRes();
+    await handler(
+      mockReq('POST', SETTINGS_PATH, { maxOutputTokens: 262_144 }),
+      resSettings,
+      { principal: { kind: 'owner' } },
+    );
+    assert.equal(resSettings.result().status, 200);
+    assert.equal(resSettings.result().json.settings.maxOutputTokens, 262_144);
+    assert.equal(settingsSnapshotOf(liveConfig).maxOutputTokens, 262_144);
+  } finally {
+    runtime.dispose();
+  }
 });

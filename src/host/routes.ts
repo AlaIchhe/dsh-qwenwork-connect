@@ -46,7 +46,7 @@ export interface PluginRoutesDeps {
   readonly rootCtx: HostContext;
   readonly rawConfig: unknown;
   readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
-  readonly onModelsChanged?: () => void;
+  readonly onModelsChanged?: (siteId: SiteId) => void;
   readonly logger?: LoggerLike;
 }
 
@@ -120,15 +120,16 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
       reject(new Error('request body timeout'));
     }, READ_BODY_TIMEOUT_MS);
 
-    req.on('data', (chunk: Buffer) => {
-      total += chunk.byteLength;
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
       if (total > MAX_BODY_BYTES) {
         clearTimeout(timer);
         req.destroy();
         reject(new Error('request body too large'));
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on('end', () => {
       clearTimeout(timer);
@@ -212,8 +213,12 @@ export function createPluginRoutesHandler(
             sendJson(res, 400, { error: 'invalid-settings', hint: validated.error });
             return;
           }
-          await editConfig((cur) => nextSettingsRawConfig(cur, validated.patch));
-          sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(deps.rawConfig) });
+          let savedRaw: Record<string, unknown> | undefined;
+          await editConfig((cur) => {
+            savedRaw = nextSettingsRawConfig(cur, validated.patch);
+            return savedRaw;
+          });
+          sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(savedRaw ?? deps.rawConfig) });
         } catch (error) {
           sendJson(res, 400, { error: 'settings-save-failed', hint: redactSecrets(error, 200) });
         }
@@ -331,7 +336,7 @@ export function createPluginRoutesHandler(
           return;
         }
         await editConfig((cur) => nextRawConfig(cur, siteId, model, enabled));
-        deps.onModelsChanged?.();
+        deps.onModelsChanged?.(siteId);
         sendJson(res, 200, { ok: true, siteId, model, enabled });
       } catch (error) {
         sendJson(res, 400, { error: 'toggle-failed', hint: redactSecrets(error, 200) });

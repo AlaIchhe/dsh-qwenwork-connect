@@ -42,9 +42,18 @@ export function apply(ctx: HostContext, config?: unknown): void {
     null;
   const directoryEntries: LlmConfigurableProvider[] = [];
 
-  const publishModelsChanged = () => {
+  const publishModelsChanged = (siteId?: SiteId) => {
     try {
       directoryHandle?.replace?.(directoryEntries);
+      if (siteId !== undefined) {
+        const provider = runtimes.get(siteId)?.site.provider;
+        if (provider !== undefined) {
+          (ctx as { emit?: (event: string, ...args: unknown[]) => void }).emit?.(
+            'llm/models-updated',
+            provider,
+          );
+        }
+      }
     } catch (error) {
       ctx.logger?.warn?.('dsh-qwenwork-connect: 目录刷新通知失败', error);
     }
@@ -62,7 +71,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
         store: credentialStore,
         rawConfig: config,
         logger: ctx.logger,
-        onCatalogChanged: () => publishModelsChanged(),
+        onCatalogChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
       });
       runtime.startBackgroundCatalogSync();
       runtimes.set(siteId, runtime);
@@ -142,7 +151,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
       rootCtx: ctx,
       rawConfig: config,
       runtimes,
-      onModelsChanged: () => publishModelsChanged(),
+      onModelsChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
       logger: ctx.logger,
     });
   });

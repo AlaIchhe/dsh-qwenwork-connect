@@ -154,9 +154,21 @@ export interface ResolvedPluginConfig {
   };
 }
 
+function unwrap<T>(field: unknown): T | undefined {
+  if (
+    field !== null &&
+    typeof field === 'object' &&
+    typeof (field as { get?: unknown }).get === 'function'
+  ) {
+    return (field as { get: () => T }).get();
+  }
+  return field as T | undefined;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
+  const resolved = unwrap<unknown>(value);
+  return typeof resolved === 'object' && resolved !== null && !Array.isArray(resolved)
+    ? (resolved as Record<string, unknown>)
     : {};
 }
 
@@ -175,7 +187,8 @@ function parseMaxOutputTokens(value: unknown): number {
 export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   const rec = asRecord(raw);
 
-  const rawSites = Array.isArray(rec.enabledSites) ? rec.enabledSites : SITE_IDS;
+  const rawSitesVal = unwrap<unknown>(rec.enabledSites);
+  const rawSites = Array.isArray(rawSitesVal) ? rawSitesVal : SITE_IDS;
   const parsedSites: SiteId[] = [];
   for (const item of rawSites) {
     const id = parseSiteId(item);
@@ -332,21 +345,37 @@ export function nextRawConfig(
   modelId: string,
   enabled: boolean,
 ): Record<string, unknown> {
-  const existingMap = asRecord(current[PREFS_CONFIG_FIELD]);
-  const prev = Array.isArray(existingMap[siteId])
-    ? (existingMap[siteId] as unknown[]).filter((s): s is string => typeof s === 'string')
-    : [];
-  const nextSet = new Set(prev);
+  const base: Record<string, unknown> = { ...asRecord(current) };
+  const existingMap = asRecord(base[PREFS_CONFIG_FIELD]);
+  const nextMap: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(existingMap)) {
+    if (!Array.isArray(value)) continue;
+    const clean = [
+      ...new Set(
+        value
+          .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+          .map((s) => s.trim()),
+      ),
+    ];
+    if (clean.length > 0) nextMap[key] = clean;
+  }
+
+  const nextSet = new Set(nextMap[siteId] ?? []);
   if (enabled) nextSet.delete(modelId);
   else nextSet.add(modelId);
 
-  return {
-    ...current,
-    [PREFS_CONFIG_FIELD]: {
-      ...existingMap,
-      [siteId]: [...nextSet],
-    },
-  };
+  if (nextSet.size === 0) {
+    delete nextMap[siteId];
+  } else {
+    nextMap[siteId] = [...nextSet];
+  }
+
+  if (Object.keys(nextMap).length === 0) {
+    delete base[PREFS_CONFIG_FIELD];
+  } else {
+    base[PREFS_CONFIG_FIELD] = nextMap;
+  }
+  return base;
 }
 
 export function defaultSettingsSnapshot(): PluginSettingsSnapshot {
