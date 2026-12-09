@@ -25,7 +25,10 @@ export function ModelsSection(props: {
     const badges: ModelBadge[] = [
       {
         label: protocolShortLabel(model.format),
-        tone: model.format === 'anthropic/messages' ? 'brand' : 'default',
+        tone:
+          model.format === 'anthropic/messages' || model.format === 'gemini'
+            ? 'brand'
+            : 'default',
       },
     ];
     if (model.promotionBadge) badges.push({ label: model.promotionBadge, tone: 'ok' });

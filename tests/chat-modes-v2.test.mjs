@@ -127,3 +127,59 @@ test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown f
     (err) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
   );
 });
+
+test('parseChatModesV2Payload recognizes Gemini protocol fields (2.5.1) and excludes Gemini from subtask_routing', () => {
+  const snapshot = parseChatModesV2Payload({
+    schema_version: 2,
+    catalog: [
+      {
+        key: 'gemini-3-pro',
+        i18n: { display_name: { zh: 'Gemini 3 Pro' } },
+        enable: true,
+        protocol: 'gemini',
+        format: 'openai/chat-completions',
+        is_reasoning: true,
+        is_vl: true,
+        max_input_tokens: 1_000_000,
+      },
+      {
+        key: 'gemini-2.5-flash',
+        enable: true,
+        default_protocol: 'gemini',
+        is_reasoning: true,
+        is_vl: true,
+      },
+      {
+        key: 'gemini-direct-format',
+        enable: true,
+        format: 'gemini',
+        is_reasoning: false,
+        is_vl: true,
+      },
+    ],
+    subtask_routing: {
+      session_title: {
+        key: 'gemini-3-pro',
+        protocol: 'gemini',
+        format: 'gemini',
+      },
+      auto_mode_classifier: {
+        key: 'lite',
+        format: 'openai/chat-completions',
+      },
+    },
+  });
+
+  assert.equal(snapshot.models.length, 3);
+  assert.deepEqual(
+    snapshot.models.map((m) => [m.id, m.format]),
+    [
+      ['gemini-3-pro', 'gemini'],
+      ['gemini-2.5-flash', 'gemini'],
+      ['gemini-direct-format', 'gemini'],
+    ],
+  );
+  assert.match(describeModel(snapshot.models[0]), /Gemini/);
+  assert.equal(snapshot.subtaskRouting.session_title, undefined);
+  assert.equal(snapshot.subtaskRouting.auto_mode_classifier?.key, 'lite');
+});

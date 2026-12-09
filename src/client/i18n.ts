@@ -4,7 +4,7 @@ export type TranslateFn = (key: string, params?: Record<string, string | number>
 
 export const zh: Record<string, string> = {
   title: '千问办公',
-  subtitle: 'QwenWork 2.0.2 MaaS 多协议直连（Anthropic / OpenAI）',
+  subtitle: 'QwenWork 2.5.1 MaaS 多协议直连（Anthropic / OpenAI / Gemini）',
   siteCn: '国内版 .cn',
   siteIntl: '国际版 .ai',
   notSignedIn: '未登录',
@@ -107,7 +107,7 @@ export const zh: Record<string, string> = {
 
 export const en: Record<string, string> = {
   title: 'QwenWork',
-  subtitle: 'QwenWork 2.0.2 MaaS multi-protocol adapter (Anthropic / OpenAI)',
+  subtitle: 'QwenWork 2.5.1 MaaS multi-protocol adapter (Anthropic / OpenAI / Gemini)',
   siteCn: 'China (.cn)',
   siteIntl: 'Global (.ai)',
   notSignedIn: 'Not signed in',

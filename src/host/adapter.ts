@@ -369,6 +369,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
       let latestUsage: NormalizedUsage | null = null;
       let finishReason: DriverFinishReason | null = null;
+      let replayState: unknown = undefined;
 
       const closeReasoning = function* (): Generator<StreamChunk> {
         if (reasoningBlock === null) return;
@@ -412,6 +413,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
         if (event.kind === 'finish') {
           finishReason = event.reason;
+          if (event.replayState !== undefined) {
+            replayState = event.replayState;
+          }
           continue;
         }
 
@@ -527,7 +531,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           : finishReason === 'max-tokens' || finishReason === null
             ? { kind: 'max-tokens' }
             : { kind: 'stop' };
-      yield { type: 'finish', reason: finalReason };
+      yield {
+        type: 'finish',
+        reason: finalReason,
+        ...(replayState !== undefined ? { replayState: { response: replayState } } : {}),
+      };
 
       if (firstContentAt !== null && outputChars > 0) {
         const endedAt = Date.now();

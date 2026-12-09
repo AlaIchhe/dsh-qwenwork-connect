@@ -116,6 +116,19 @@ function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefine
   };
 }
 
+function declaresGeminiProtocol(raw: Record<string, unknown>): boolean {
+  const declared =
+    asNonEmptyString(raw.protocol) ??
+    asNonEmptyString(raw.default_protocol ?? raw.defaultProtocol) ??
+    asNonEmptyString(raw.format);
+  return declared === 'gemini' || declared === 'gemini-generate-content';
+}
+
+function resolveModelProtocol(raw: Record<string, unknown>): ApiProtocol | undefined {
+  if (declaresGeminiProtocol(raw)) return 'gemini';
+  return isApiProtocol(raw.format) ? raw.format : undefined;
+}
+
 function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
   if (!isRecord(raw)) return null;
   if (raw.enable === false || raw.enabled === false) return null;
@@ -123,11 +136,11 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
   const id = asNonEmptyString(raw.key);
   if (id === null) return null;
 
-  const format = raw.format;
-  if (!isApiProtocol(format)) {
+  const format = resolveModelProtocol(raw);
+  if (format === undefined) {
     throw new QwenError(
       QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      `chat-modes-v2 模型 "${id}" 包含不支持的协议格式: ${JSON.stringify(format)}`,
+      `chat-modes-v2 模型 "${id}" 包含不支持的协议格式: ${JSON.stringify(raw.protocol ?? raw.default_protocol ?? raw.format)}`,
     );
   }
 
@@ -202,6 +215,7 @@ function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRoute
   for (const [purpose, item] of Object.entries(raw)) {
     if (!isRecord(item)) continue;
     const key = asNonEmptyString(item.key);
+    if (declaresGeminiProtocol(item)) continue;
     const format = item.format;
     if (key === null || !isApiProtocol(format)) continue;
     const overrides = isRecord(item.request_overrides ?? item.requestOverrides)

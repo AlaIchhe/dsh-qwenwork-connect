@@ -1,8 +1,9 @@
 /**
- * Unified ProtocolDriver contract for QwenWork 2.0.2 MaaS multi-protocol streaming:
+ * Unified ProtocolDriver contract for QwenWork 2.5.1 MaaS multi-protocol streaming:
  * - anthropic/messages
  * - openai/chat-completions
  * - openai/responses
+ * - gemini
  */
 
 import type { ApiProtocol, ReasoningEffort } from '../../shared/catalog.js';
@@ -35,6 +36,7 @@ export type DriverMessage =
       readonly role: 'assistant';
       readonly text: string;
       readonly toolCalls: readonly DriverToolCall[];
+      readonly replayState?: unknown;
     }
   | {
       readonly role: 'tool';
@@ -90,7 +92,7 @@ export type DriverStreamEvent =
       readonly argumentsDelta: string;
     }
   | { readonly kind: 'usage'; readonly usage: NormalizedUsage }
-  | { readonly kind: 'finish'; readonly reason: DriverFinishReason }
+  | { readonly kind: 'finish'; readonly reason: DriverFinishReason; readonly replayState?: unknown }
   | { readonly kind: 'error'; readonly error: ParsedUpstreamFailure };
 
 export interface DriverStreamParser {

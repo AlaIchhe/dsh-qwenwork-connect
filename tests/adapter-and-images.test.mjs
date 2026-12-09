@@ -178,3 +178,146 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
     runtime.dispose();
   }
 });
+
+test('QwenWorkLlmAdapter sends 2.5.1 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u2', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-2',
+      loginDeviceId: 'dev-2',
+    },
+    'cn',
+  );
+
+  let seenCatalogHeaders = null;
+  const geminiBodies = [];
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/desktop/chat-modes')) {
+      seenCatalogHeaders = init?.headers ?? {};
+      return new Response(
+        JSON.stringify({
+          schema_version: 2,
+          catalog: [
+            {
+              key: 'gemini-3-pro',
+              i18n: { display_name: { zh: 'Gemini 3 Pro' } },
+              enable: true,
+              protocol: 'gemini',
+              is_vl: true,
+              is_reasoning: true,
+              price_factor: 1.2,
+              max_input_tokens: 1_000_000,
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith('/api/desktop-sessions')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          access_token: 't2-gemini-key',
+          base_url: 'https://api9.qwenwork.cn',
+          session_id: body.session_id ?? 'sess-gemini',
+          ttl_ms: 3_600_000,
+          expires_at_ms: Date.now() + 3_600_000,
+        }),
+        { status: 201 },
+      );
+    }
+    if (u === 'https://api9.qwenwork.cn/v1/contents') {
+      const reqBody = JSON.parse(String(init?.body ?? '{}'));
+      geminiBodies.push(reqBody);
+      assert.equal(init?.headers?.Authorization, 'Bearer t2-gemini-key');
+      assert.equal(init?.headers?.['x-goog-api-key'], undefined);
+      const sse =
+        geminiBodies.length === 1
+          ? [
+              'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"reason","thought":true,"thoughtSignature":"sig_turn1"},{"functionCall":{"id":"g_call_1","name":"ping","args":{}},"thoughtSignature":"sig_fc1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":10,"candidatesTokenCount":12,"thoughtsTokenCount":8,"totalTokenCount":70}}\n\n',
+            ].join('')
+          : [
+              'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"pong!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":5,"totalTokenCount":85}}\n\n',
+            ].join('');
+      return new Response(sse, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(cred),
+    rawConfig: {},
+    fetchImpl,
+  });
+  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+
+  try {
+    const models = await adapter.listModels('qwenwork');
+    assert.equal(models.length, 1);
+    assert.match(models[0].description ?? '', /Gemini/);
+    assert.equal(seenCatalogHeaders['X-QwenWork-Version'], '2.5.1');
+    assert.equal(seenCatalogHeaders['X-QwenWork-Release-Version'], '2.5.1-26120807');
+    assert.equal(seenCatalogHeaders['X-QwenWork-Build'], '26120807');
+
+    // Turn 1: emits tool call + ReplayEnvelope containing thoughtSignature
+    const turn1 = [];
+    for await (const chunk of adapter.stream({
+      provider: 'qwenwork',
+      model: 'gemini-3-pro',
+      reasoningEffort: 'high',
+      sessionId: 'sess-gemini-1',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'call ping' }] }],
+      tools: [{ name: 'ping', description: 'Ping', parameters: { type: 'object', properties: {} } }],
+    })) {
+      turn1.push(chunk);
+    }
+
+    const finish1 = turn1.find((c) => c.type === 'finish');
+    assert.deepEqual(finish1?.reason, { kind: 'tool-calls' });
+    assert.equal(finish1?.replayState?.response?.protocol, 'gemini');
+    assert.equal(finish1?.replayState?.response?.parts?.[0]?.thoughtSignature, 'sig_turn1');
+
+    // Turn 2: passes ReplayEnvelope back on assistant message; driver preserves thoughtSignature
+    const turn2 = [];
+    for await (const chunk of adapter.stream({
+      provider: 'qwenwork',
+      model: 'gemini-3-pro',
+      reasoningEffort: 'high',
+      sessionId: 'sess-gemini-1',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'call ping' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'g_call_1', name: 'ping', arguments: '{}' }],
+          source: {
+            kind: 'model',
+            provider: 'qwenwork',
+            model: 'gemini-3-pro',
+            replayState: finish1.replayState,
+          },
+        },
+        {
+          role: 'tool',
+          toolCallId: 'g_call_1',
+          content: [{ type: 'text', text: 'ok' }],
+        },
+      ],
+    })) {
+      turn2.push(chunk);
+    }
+
+    assert.equal(geminiBodies.length, 2);
+    assert.equal(geminiBodies[1].contents[1].role, 'model');
+    assert.equal(geminiBodies[1].contents[1].parts[0].thoughtSignature, 'sig_turn1');
+    assert.equal(geminiBodies[1].contents[1].parts[1].thoughtSignature, 'sig_fc1');
+    assert.equal(geminiBodies[1].contents[2].parts[0].functionResponse.name, 'ping');
+    assert.ok(turn2.some((c) => c.type === 'text-delta' && c.text === 'pong!'));
+  } finally {
+    runtime.dispose();
+  }
+});

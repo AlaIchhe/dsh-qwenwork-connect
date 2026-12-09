@@ -1,5 +1,5 @@
 /**
- * Single source of truth for QwenWork 2.0.2 site presets.
+ * Single source of truth for QwenWork 2.5.1 site presets.
  * Shared across host, protocol, runtime, CLI, and browser client bundles.
  */
 
@@ -36,9 +36,9 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     gateway: 'https://gateway.qwenwork.cn',
     clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
     redirectUri: 'qwenwork-cn://',
-    appVersion: '2.0.2',
-    appReleaseVersion: '2.0.2-26111601',
-    appBuild: '26111601',
+    appVersion: '2.5.1',
+    appReleaseVersion: '2.5.1-26120807',
+    appBuild: '26120807',
     appMode: 'general',
     credentialFile: 'qwenwork-desktop.json',
     envCredentialFile: 'QWENWORK_CREDENTIAL_FILE',
@@ -50,9 +50,9 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     gateway: 'https://gateway.qwenwork.ai',
     clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
     redirectUri: 'qwenwork://',
-    appVersion: '2.0.2',
-    appReleaseVersion: '2.0.2-26111601',
-    appBuild: '26111601',
+    appVersion: '2.5.1',
+    appReleaseVersion: '2.5.1-26120807',
+    appBuild: '26120807',
     appMode: 'general',
     credentialFile: 'qwenwork-global.json',
     envCredentialFile: 'QWENWORK_INTL_CREDENTIAL_FILE',

@@ -199,3 +199,162 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
     { kind: 'finish', reason: 'tool-calls' },
   ]);
 });
+
+test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAPI schema, replay thoughtSignature, and parses SSE stream', () => {
+  const driver = driverForProtocol('gemini');
+  const encoded = driver.encodeRequest({
+    model: 'gemini-3-pro',
+    isReasoning: true,
+    reasoningEffort: 'medium',
+    maxOutputTokens: 8192,
+    temperature: 0.2,
+    stop: ['END'],
+    messages: [
+      { role: 'system', text: 'System instruction' },
+      {
+        role: 'user',
+        parts: [
+          { type: 'text', text: 'Inspect image' },
+          { type: 'image', mediaType: 'image/png', base64Data: 'AAAA' },
+        ],
+      },
+      {
+        role: 'assistant',
+        text: 'Calling tool',
+        toolCalls: [{ id: 'call_g1', name: 'read_file', arguments: '{"path":"a.ts"}' }],
+        replayState: {
+          response: {
+            protocol: 'gemini',
+            parts: [
+              { text: 'plan step', thought: true, thoughtSignature: 'sig_thought_1' },
+              {
+                functionCall: { id: 'call_g1', name: 'read_file', args: { path: 'a.ts' } },
+                thoughtSignature: 'sig_fc_1',
+              },
+            ],
+          },
+        },
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_g1',
+        parts: [
+          { type: 'text', text: 'export const x = 1;' },
+          { type: 'image', mediaType: 'image/jpeg', base64Data: 'BBBB' },
+        ],
+      },
+    ],
+    tools: [
+      {
+        name: 'read_file',
+        description: 'Read a file',
+        parameters: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', minLength: 1 },
+            encoding: { type: ['string', 'null'] },
+            mode: { const: 'text' },
+          },
+          required: ['path'],
+        },
+      },
+      {
+        name: 'noop',
+        description: 'No args tool',
+        parameters: { type: 'object', properties: {} },
+      },
+    ],
+  });
+
+  assert.equal(encoded.path, '/v1/contents');
+  assert.deepEqual(encoded.headers, {});
+  assert.equal(encoded.body.model, 'gemini-3-pro');
+  assert.equal(encoded.body.stream, true);
+  assert.deepEqual(encoded.body.systemInstruction, { parts: [{ text: 'System instruction' }] });
+  assert.deepEqual(encoded.body.generationConfig, {
+    maxOutputTokens: 8192,
+    temperature: 0.2,
+    stopSequences: ['END'],
+    thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' },
+  });
+
+  // Replayed model turn preserves thoughtSignature verbatim
+  assert.equal(encoded.body.contents[1].role, 'model');
+  assert.equal(encoded.body.contents[1].parts[0].thought, true);
+  assert.equal(encoded.body.contents[1].parts[0].thoughtSignature, 'sig_thought_1');
+  assert.equal(encoded.body.contents[1].parts[1].thoughtSignature, 'sig_fc_1');
+
+  // Tool result correlates tool name from prior functionCall and preserves multimodal image parts
+  assert.equal(encoded.body.contents[2].role, 'user');
+  assert.deepEqual(encoded.body.contents[2].parts[0], {
+    functionResponse: {
+      id: 'call_g1',
+      name: 'read_file',
+      response: { name: 'read_file', content: 'export const x = 1;' },
+      parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'BBBB' } }],
+    },
+  });
+
+  // OpenAPI schema sanitization strips $schema/additionalProperties and omits empty root object
+  const decls = encoded.body.tools[0].functionDeclarations;
+  assert.equal(decls[0].parameters.$schema, undefined);
+  assert.equal(decls[0].parameters.additionalProperties, undefined);
+  assert.deepEqual(decls[0].parameters.properties.encoding, { type: 'string', nullable: true });
+  assert.deepEqual(decls[0].parameters.properties.mode, { enum: ['text'] });
+  assert.equal(decls[1].parameters, undefined);
+
+  // Gemini 2.5 uses thinkingBudget instead of thinkingLevel
+  const encoded25 = driver.encodeRequest({
+    model: 'gemini-2.5-pro',
+    isReasoning: true,
+    reasoningEffort: 'max',
+    messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  });
+  assert.deepEqual(encoded25.body.generationConfig.thinkingConfig, {
+    includeThoughts: true,
+    thinkingBudget: 24576,
+  });
+
+  const ssePayload = [
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true,"thoughtSignature":"sig_a"}]}}]}\n\n',
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Answer"}]}}]}\n\n',
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc_g1","name":"bash","args":{"cmd":"ls"}},"thoughtSignature":"sig_b"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":30,"candidatesTokenCount":25,"thoughtsTokenCount":15,"totalTokenCount":160}}\n\n',
+  ].join('');
+
+  const events = parseSseWithDriver('gemini', ssePayload);
+  assert.deepEqual(events[0], { kind: 'reasoning-delta', text: 'thinking...' });
+  assert.deepEqual(events[1], { kind: 'text-delta', text: 'Answer' });
+  assert.deepEqual(events[2], {
+    kind: 'usage',
+    usage: {
+      inputTokens: 90,
+      outputTokens: 40,
+      totalTokens: 160,
+      cacheReadTokens: 30,
+      reasoningTokens: 15,
+    },
+  });
+  assert.deepEqual(events[3], {
+    kind: 'tool-call-delta',
+    slotIndex: 0,
+    id: 'fc_g1',
+    name: 'bash',
+    argumentsDelta: '{"cmd":"ls"}',
+  });
+  const finishEvt = events.find((e) => e.kind === 'finish');
+  assert.equal(finishEvt?.reason, 'tool-calls');
+  assert.deepEqual(finishEvt?.replayState, {
+    protocol: 'gemini',
+    parts: [
+      { text: 'thinking...', thought: true, thoughtSignature: 'sig_a' },
+      { text: 'Answer' },
+      {
+        functionCall: { id: 'fc_g1', name: 'bash', args: { cmd: 'ls' } },
+        thoughtSignature: 'sig_b',
+      },
+    ],
+  });
+});

@@ -187,8 +187,17 @@ export async function serializeRequestMessages(params: {
         }
       }
       const text = textParts.join('');
-      if (text !== '' || toolCalls.length > 0) {
-        out.push({ role: 'assistant', text, toolCalls });
+      const replayState =
+        message.source !== undefined && 'replayState' in message.source
+          ? message.source.replayState
+          : undefined;
+      if (text !== '' || toolCalls.length > 0 || replayState !== undefined) {
+        out.push({
+          role: 'assistant',
+          text,
+          toolCalls,
+          ...(replayState !== undefined ? { replayState } : {}),
+        });
       }
       continue;
     }

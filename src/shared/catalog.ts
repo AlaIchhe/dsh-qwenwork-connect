@@ -6,6 +6,7 @@ export const API_PROTOCOLS = [
   'anthropic/messages',
   'openai/chat-completions',
   'openai/responses',
+  'gemini',
 ] as const;
 
 export type ApiProtocol = (typeof API_PROTOCOLS)[number];
@@ -153,6 +154,8 @@ export function protocolShortLabel(format: ApiProtocol): string {
       return 'Responses';
     case 'openai/chat-completions':
       return 'OpenAI Chat';
+    case 'gemini':
+      return 'Gemini';
   }
 }
 
