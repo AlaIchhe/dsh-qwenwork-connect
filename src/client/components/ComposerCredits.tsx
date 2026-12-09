@@ -34,25 +34,31 @@ export function ComposerCredits(props: {
   const creditsEntry = state?.entitlements?.find((e) => e.key === 'credits');
   const credits = state?.remaining ?? creditsEntry?.remain;
   const total = creditsEntry?.size ?? state?.total;
+  const usedPercentage = state?.usedPercentage;
   const denom =
     typeof total === 'number' && total > 0
       ? total
       : typeof state?.creditBaseline === 'number' && state.creditBaseline > 0
         ? state.creditBaseline
         : undefined;
-  const percent =
-    typeof credits === 'number' && denom !== undefined
-      ? Math.max(0, Math.min(100, Math.round((credits / denom) * 100)))
-      : undefined;
-
   const hasNumber = typeof credits === 'number';
+  const hasUsedPct = typeof usedPercentage === 'number' && Number.isFinite(usedPercentage);
+  const percent =
+    hasNumber && denom !== undefined
+      ? Math.max(0, Math.min(100, Math.round((credits / denom) * 100)))
+      : !hasNumber && hasUsedPct
+        ? Math.max(0, Math.min(100, Math.round(100 - usedPercentage)))
+        : undefined;
+
   const value = hasNumber
     ? formatNumber(credits)
-    : state?.status === 'signed-in'
-      ? t('creditsDegraded')
-      : t('creditsUnavailable');
+    : percent !== undefined
+      ? `${percent}%`
+      : state?.status === 'signed-in'
+        ? t('creditsDegraded')
+        : t('creditsUnavailable');
 
-  const tone = !hasNumber
+  const tone = !hasNumber && !hasUsedPct
     ? 'warn'
     : percent !== undefined
       ? resolveQuotaTone(percent)
@@ -90,15 +96,21 @@ export function ComposerCredits(props: {
       refreshingLabel={t('refreshing')}
       closeLabel={t('close')}
     >
-      {hasNumber ? (
+      {hasNumber || hasUsedPct ? (
         <QuotaBar
           remaining={credits}
           total={total}
+          usedPercentage={usedPercentage}
           baseline={state?.creditBaseline}
           t={t}
         />
       ) : (
-        <span className="dpui-muted">{value}</span>
+        <div style={{ display: 'grid', gap: 4 }}>
+          <span className="dpui-muted">{value}</span>
+          {state?.error?.message ? (
+            <span className="dpui-field-desc">{state.error.message}</span>
+          ) : null}
+        </div>
       )}
       {state?.perf !== undefined ? <PerfSection perf={state.perf} t={t} /> : null}
     </ComposerQuotaPill>

@@ -14,6 +14,7 @@ import {
   type ModelCatalogEntry,
   type SiteId,
 } from '../shared/sites.js';
+import type { StatusErrorPayload } from '../shared/contracts.js';
 import { buildCosyHeaders, encodeBody } from './cosy.js';
 import {
   computeRefreshSkewMs,
@@ -25,7 +26,11 @@ import {
 import {
   QwenError,
   QwenErrorCode,
+  UNSUPPORTED_COMPAT_MAPPING_REASON,
+  isAuthQwenError,
+  isQwenError,
   isTlsCertError,
+  parseUpstreamRestError,
   redactSecrets,
 } from './errors.js';
 import {
@@ -50,9 +55,14 @@ const INFER_PATH =
 const REST_ENDPOINTS = Object.freeze({
   accountContext:
     '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing',
+  premiumAccountContext: '/api/v1/adapter/user/account-context',
+  userWallets: '/api/v1/adapter/user/wallets',
   quotaUsage: '/api/v2/quota/usage',
   userPlan: '/api/v2/user/plan',
 });
+
+/** Plan IDs treated as enterprise by the official QwenWork 2.0.2 client. */
+const ENTERPRISE_PLAN_IDS: ReadonlySet<string> = new Set(['qwen-office-enterprise']);
 
 export const DEFAULT_HEADER_TIMEOUT_MS = 180_000;
 export const DEFAULT_FIRST_CONTENT_TIMEOUT_MS = 90_000;
@@ -239,6 +249,8 @@ export function buildInferBody(params: InferBodyParams): string {
 
 export interface AccountOverview {
   readonly degraded: boolean;
+  /** Non-fatal diagnostic when account metadata succeeded but quota enrichment degraded. */
+  readonly warning?: StatusErrorPayload;
   readonly user: {
     readonly id: string | null;
     readonly name: string | null;
@@ -300,6 +312,12 @@ export class GatewayClient {
 
   private refreshInflight: Promise<StoredCredential> | null = null;
   private transportCache: { key: string; transport: GatewayTransport } | null = null;
+  /**
+   * Per-(endpoint, user) negative cache when legacy `/api/v2/*` compatibility
+   * endpoints deterministically reject a new plan ID with
+   * `details.reason === "unsupported_for_compatibility_mapping"`.
+   */
+  private readonly v2CompatUnsupported = new Map<string, QwenError>();
 
   constructor(options: GatewayClientOptions) {
     this.siteId = options.siteId;
@@ -313,6 +331,7 @@ export class GatewayClient {
   dispose(): void {
     this.transportCache?.transport.dispose();
     this.transportCache = null;
+    this.v2CompatUnsupported.clear();
   }
 
   async hasCredential(): Promise<boolean> {
@@ -372,46 +391,174 @@ export class GatewayClient {
   async fetchAccountOverview(signal?: AbortSignal): Promise<AccountOverview> {
     const cred = await this.getValidCredential();
     const endpoint = resolveGatewayEndpoint(cred, this.siteId);
+    const vpc = isVpcEndpoint(endpoint);
+    const compatCacheKey = `${endpoint}|${cred.user.id ?? ''}`;
 
     let contextError: unknown;
+    let parsedContext: AccountOverview | null = null;
     try {
       const payload = await this.restGet(endpoint, REST_ENDPOINTS.accountContext, cred.token, signal);
-      const parsed = extractAccountContext(payload);
-      if (parsed !== null) return parsed;
+      parsedContext = extractAccountContext(payload);
     } catch (error) {
       contextError = error;
+      // Official VPC / Premium IAM sessions use bare `/api/v1/adapter/user/account-context`
+      // without `?include=...`; retry once on VPC gateways for non-auth failures.
+      if (vpc && !isAuthQwenError(error)) {
+        try {
+          const payload = await this.restGet(
+            endpoint,
+            REST_ENDPOINTS.premiumAccountContext,
+            cred.token,
+            signal,
+          );
+          parsedContext = extractAccountContext(payload);
+          if (parsedContext !== null) contextError = undefined;
+        } catch (vpcError) {
+          if (isAuthQwenError(vpcError)) throw vpcError;
+          contextError = vpcError;
+        }
+      }
     }
 
-    // Degraded fallback: fetch quota + plan separately
-    const [usage, plan] = await Promise.all([
-      this.restGet(endpoint, REST_ENDPOINTS.quotaUsage, cred.token, signal).catch(() => null),
-      this.restGet(endpoint, REST_ENDPOINTS.userPlan, cred.token, signal).catch(() => null),
+    if (isAuthQwenError(contextError)) {
+      throw contextError;
+    }
+
+    // Main path succeeded with complete quota.
+    if (parsedContext !== null && parsedContext.quota.remaining !== null) {
+      return parsedContext;
+    }
+
+    // Partial `account-context` (user/plan available, quota omitted):
+    // preserve user/plan and enrich quota using the official role-specific endpoint.
+    if (parsedContext !== null) {
+      if (vpc) return parsedContext;
+
+      if (parsedContext.plan?.isPersonalVersion === false) {
+        const cachedCompat = this.v2CompatUnsupported.get(compatCacheKey);
+        if (cachedCompat !== undefined) {
+          return { ...parsedContext, degraded: true, warning: cachedCompat.toJSON() };
+        }
+        try {
+          const usagePayload = await this.restGet(
+            endpoint,
+            REST_ENDPOINTS.quotaUsage,
+            cred.token,
+            signal,
+          );
+          const v2Quota = extractV2QuotaUsage(usagePayload);
+          if (v2Quota !== null) {
+            return {
+              ...parsedContext,
+              degraded: v2Quota.remaining === null,
+              quota: mergeQuota(parsedContext.quota, v2Quota),
+            };
+          }
+          return { ...parsedContext, degraded: true };
+        } catch (error) {
+          if (isAuthQwenError(error)) throw error;
+          if (isUnsupportedCompatError(error)) {
+            this.v2CompatUnsupported.set(compatCacheKey, error);
+          }
+          return { ...parsedContext, degraded: true, warning: toWarningPayload(error) };
+        }
+      }
+
+      // Personal plans (including new plans like `qwen-office-basic`) never use
+      // `/api/v2/quota/usage`; fall back to `/api/v1/adapter/user/wallets`.
+      try {
+        const walletsPayload = await this.restGet(
+          endpoint,
+          REST_ENDPOINTS.userWallets,
+          cred.token,
+          signal,
+        );
+        const walletsQuota = extractWalletsQuota(walletsPayload);
+        if (walletsQuota !== null) {
+          return {
+            ...parsedContext,
+            degraded: false,
+            quota: mergeQuota(parsedContext.quota, walletsQuota),
+          };
+        }
+        return { ...parsedContext, degraded: true };
+      } catch (error) {
+        if (isAuthQwenError(error)) throw error;
+        return { ...parsedContext, degraded: true, warning: toWarningPayload(error) };
+      }
+    }
+
+    // `account-context` itself failed or returned an invalid payload.
+    // 1. Try `/api/v1/adapter/user/wallets` first on public gateways (works for new personal plans).
+    let walletsError: unknown;
+    if (!vpc) {
+      try {
+        const walletsPayload = await this.restGet(
+          endpoint,
+          REST_ENDPOINTS.userWallets,
+          cred.token,
+          signal,
+        );
+        const walletsQuota = extractWalletsQuota(walletsPayload);
+        if (walletsQuota !== null) {
+          return {
+            degraded: true,
+            user: fallbackUserFromCredential(cred),
+            plan: null,
+            quota: walletsQuota,
+          };
+        }
+      } catch (error) {
+        if (isAuthQwenError(error)) throw error;
+        walletsError = error;
+      }
+    }
+
+    // 2. Legacy `/api/v2/*` fallback for enterprise / older gateways, unless already
+    //    known to reject this account's plan ID via `unsupported_for_compatibility_mapping`.
+    const cachedCompat = this.v2CompatUnsupported.get(compatCacheKey);
+    if (cachedCompat !== undefined) {
+      throw buildAccountFallbackError(contextError, cachedCompat, walletsError);
+    }
+
+    const [usageRes, planRes] = await Promise.allSettled([
+      this.restGet(endpoint, REST_ENDPOINTS.quotaUsage, cred.token, signal),
+      this.restGet(endpoint, REST_ENDPOINTS.userPlan, cred.token, signal),
     ]);
 
-    if (usage === null && plan === null) {
-      throw contextError instanceof Error
-        ? contextError
-        : new QwenError(QwenErrorCode.API_ERROR, '账号信息查询失败。', { retryable: true });
+    const usageErr = usageRes.status === 'rejected' ? usageRes.reason : undefined;
+    const planErr = planRes.status === 'rejected' ? planRes.reason : undefined;
+    if (isAuthQwenError(usageErr)) throw usageErr;
+    if (isAuthQwenError(planErr)) throw planErr;
+
+    const compatErr = isUnsupportedCompatError(usageErr)
+      ? usageErr
+      : isUnsupportedCompatError(planErr)
+        ? planErr
+        : undefined;
+    if (compatErr !== undefined) {
+      this.v2CompatUnsupported.set(compatCacheKey, compatErr);
     }
 
-    const planRec = isRecord(plan) ? plan : null;
-    const usageRec = isRecord(usage) ? usage : null;
+    const usagePayload = usageRes.status === 'fulfilled' ? usageRes.value : null;
+    const planPayload = planRes.status === 'fulfilled' ? planRes.value : null;
+    const parsedV2Quota = usagePayload !== null ? extractV2QuotaUsage(usagePayload) : null;
+    const parsedV2Plan = planPayload !== null ? extractV2UserPlan(planPayload) : null;
+
+    if (parsedV2Quota === null && parsedV2Plan === null) {
+      throw buildAccountFallbackError(contextError, compatErr, usageErr ?? planErr ?? walletsError);
+    }
+
     return {
       degraded: true,
-      user: null,
-      plan: planRec
-        ? {
-            pid: asString(planRec.plan_tier),
-            name: asString(planRec.plan_tier_name),
-            isPersonalVersion: typeof planRec.is_personal_version === 'boolean' ? planRec.is_personal_version : null,
-            nextDueDate: null,
-          }
-        : null,
-      quota: {
+      ...(compatErr !== undefined ? { warning: compatErr.toJSON() } : {}),
+      user: fallbackUserFromCredential(cred),
+      plan: parsedV2Plan,
+      quota: parsedV2Quota ?? {
         remaining: null,
         total: null,
         used: null,
-        usedPercentage: firstFiniteNumber(usageRec?.total_usage_percentage),
+        usedPercentage: null,
         unit: 'credits',
       },
     };
@@ -711,10 +858,35 @@ export class GatewayClient {
       );
     }
     if (!response.ok) {
+      const detail = parseUpstreamRestError(text);
+      if (detail?.reason === UNSUPPORTED_COMPAT_MAPPING_REASON) {
+        const planPart = detail.value ? ` ${detail.value}` : '';
+        const codePart = detail.errorCode ? `，${detail.errorCode}` : '';
+        throw new QwenError(
+          QwenErrorCode.API_ERROR,
+          `网关兼容接口 ${pathname} 暂不支持当前套餐${planPart}（${detail.reason}${codePart}）。`,
+          {
+            status: response.status,
+            retryable: false,
+            recovery:
+              '这是网关旧兼容端点尚未收录该套餐 ID 导致的预期返回，并非登录失效或本地故障；常规额度以 /api/v1/adapter/user/account-context 为准。',
+            upstreamDetail: detail,
+          },
+        );
+      }
+      const detailSummary = detail?.errorMessage
+        ? detail.errorCode
+          ? `${detail.errorCode}: ${detail.errorMessage}`
+          : detail.errorMessage
+        : text;
       throw new QwenError(
         QwenErrorCode.API_ERROR,
-        `请求 ${pathname} 失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-        { status: response.status, retryable: response.status >= 500 || response.status === 429 },
+        `请求 ${pathname} 失败（HTTP ${response.status}）：${redactSecrets(detailSummary, 200)}`,
+        {
+          status: response.status,
+          retryable: response.status >= 500 || response.status === 429,
+          ...(detail !== null ? { upstreamDetail: detail } : {}),
+        },
       );
     }
 
@@ -904,48 +1076,326 @@ function defaultContextConfigWindow(config: unknown): number | undefined {
   return defaultTokens ?? max;
 }
 
-function extractAccountContext(payload: unknown): AccountOverview | null {
+export function extractAccountContext(payload: unknown): AccountOverview | null {
   if (!isRecord(payload)) return null;
+  const envelopeCode = asString(payload.code)?.toLowerCase();
+  if (
+    envelopeCode !== undefined &&
+    envelopeCode !== 'ok' &&
+    envelopeCode !== 'success' &&
+    !isRecord(payload.data)
+  ) {
+    return null;
+  }
   const root = isRecord(payload.data) ? payload.data : payload;
   const user = isRecord(root.user) ? root.user : {};
   const plan = isRecord(root.plan) ? root.plan : {};
   const quota = isRecord(root.quota) ? root.quota : {};
+  const nestedQuota = isRecord(quota.user_quota)
+    ? quota.user_quota
+    : isRecord(quota.userQuota)
+      ? quota.userQuota
+      : null;
 
-  const remaining = firstFiniteNumber(quota.remaining, quota.remaining_credits, quota.left);
-  const total = firstFiniteNumber(quota.total, quota.total_credits, quota.limit);
+  const total = firstFiniteNumber(
+    quota.total,
+    quota.total_credits,
+    quota.limit,
+    nestedQuota?.total,
+    nestedQuota?.total_credits,
+    nestedQuota?.limit,
+  );
+  const directRemaining = firstFiniteNumber(
+    quota.remaining,
+    quota.remaining_credits,
+    quota.left,
+    nestedQuota?.remaining,
+    nestedQuota?.remaining_credits,
+    nestedQuota?.left,
+  );
+  const directUsed = firstFiniteNumber(
+    quota.used,
+    quota.used_credits,
+    nestedQuota?.used,
+    nestedQuota?.used_credits,
+  );
+  const remaining =
+    directRemaining ??
+    (total !== null && directUsed !== null ? Math.max(0, total - directUsed) : null);
   const used =
-    firstFiniteNumber(quota.used, quota.used_credits) ??
+    directUsed ??
     (total !== null && remaining !== null ? Math.max(0, total - remaining) : null);
+  const usedPercentage =
+    normalizeUsagePercentage(
+      firstFiniteNumber(
+        quota.used_percentage,
+        quota.total_usage_percentage,
+        quota.totalUsagePercentage,
+        nestedQuota?.percentage,
+      ),
+    ) ?? (total !== null && total > 0 && used !== null ? Math.round((used / total) * 100) : null);
+
+  const userId = asString(user.id) ?? asString(user.uid) ?? asString(root.id) ?? asString(root.uid);
+  const userName =
+    asString(user.name) ??
+    asString(user.nickname) ??
+    asString(user.display_name) ??
+    asString(root.name);
+  const username = asString(user.username) ?? asString(user.account) ?? asString(root.username);
+  const email = asString(user.email) ?? asString(root.email);
+
+  const pid = asString(plan.pid) ?? asString(plan.plan_tier) ?? asString(plan.tier);
+  const planName = asString(plan.name) ?? asString(plan.plan_tier_name) ?? asString(plan.tier_name);
+  const isPersonalVersion = inferIsPersonalVersion(root, user, plan, quota, pid);
+  const nextDueDate = normalizeDateIso(plan.next_deduct_date ?? plan.next_due_date ?? plan.nextDueDate);
+
+  const hasAnySignal =
+    userId !== null ||
+    userName !== null ||
+    username !== null ||
+    email !== null ||
+    pid !== null ||
+    planName !== null ||
+    remaining !== null ||
+    total !== null ||
+    used !== null ||
+    usedPercentage !== null;
+  if (!hasAnySignal) return null;
 
   return {
     degraded: false,
     user: {
-      id: asString(user.id) ?? asString(user.uid),
-      name: asString(user.name) ?? asString(user.nickname) ?? asString(user.display_name),
-      username: asString(user.username) ?? asString(user.account),
-      email: asString(user.email),
+      id: userId,
+      name: userName,
+      username,
+      email,
     },
     plan: {
-      pid: asString(plan.pid) ?? asString(plan.plan_tier) ?? asString(plan.tier),
-      name: asString(plan.name) ?? asString(plan.plan_tier_name) ?? asString(plan.tier_name),
-      isPersonalVersion:
-        typeof plan.is_personal_version === 'boolean'
-          ? plan.is_personal_version
-          : typeof plan.isPersonalVersion === 'boolean'
-            ? plan.isPersonalVersion
-            : null,
-      nextDueDate: normalizeDateIso(plan.next_deduct_date ?? plan.next_due_date),
+      pid,
+      name: planName,
+      isPersonalVersion,
+      nextDueDate,
     },
     quota: {
       remaining,
       total,
       used,
-      unit: asString(quota.unit) ?? 'credits',
-      usedPercentage:
-        firstFiniteNumber(quota.used_percentage, quota.total_usage_percentage) ??
-        (total !== null && total > 0 ? Math.round(((used ?? 0) / total) * 100) : null),
+      unit: asString(quota.unit) ?? asString(nestedQuota?.unit) ?? 'credits',
+      usedPercentage,
     },
   };
+}
+
+/**
+ * Parse `/api/v1/adapter/user/wallets` personal credit buckets
+ * (`daily_credits`, `monthly_credits`, `longterm_credits`).
+ */
+export function extractWalletsQuota(payload: unknown): AccountOverview['quota'] | null {
+  if (!isRecord(payload)) return null;
+  const root = isRecord(payload.data) ? payload.data : payload;
+  const buckets = ['daily_credits', 'monthly_credits', 'longterm_credits'] as const;
+  let sum = 0;
+  let found = 0;
+  for (const key of buckets) {
+    const bucket = root[key];
+    if (!isRecord(bucket)) continue;
+    const balance = firstFiniteNumber(bucket.total_balance, bucket.totalBalance);
+    if (balance !== null && balance >= 0) {
+      sum += balance;
+      found += 1;
+    }
+  }
+  if (found === 0) return null;
+  return {
+    remaining: Math.round(sum * 10_000) / 10_000,
+    total: null,
+    used: null,
+    usedPercentage: null,
+    unit: 'credits',
+  };
+}
+
+/**
+ * Parse `/api/v2/quota/usage` (official enterprise quota endpoint).
+ * Supports both nested `user_quota` (`{ total, used, remaining, percentage, unit }`)
+ * and legacy flat `total_usage_percentage` payloads.
+ */
+export function extractV2QuotaUsage(payload: unknown): AccountOverview['quota'] | null {
+  if (!isRecord(payload)) return null;
+  const root = isRecord(payload.data) ? payload.data : payload;
+  const userQuota = isRecord(root.user_quota)
+    ? root.user_quota
+    : isRecord(root.userQuota)
+      ? root.userQuota
+      : null;
+
+  const total = firstFiniteNumber(userQuota?.total, root.total, root.total_credits);
+  const directUsed = firstFiniteNumber(userQuota?.used, root.used, root.used_credits);
+  const directRemaining = firstFiniteNumber(
+    userQuota?.remaining,
+    root.remaining,
+    root.remaining_credits,
+  );
+  const remaining =
+    directRemaining ??
+    (total !== null && directUsed !== null ? Math.max(0, total - directUsed) : null);
+  const used =
+    directUsed ??
+    (total !== null && remaining !== null ? Math.max(0, total - remaining) : null);
+  const usedPercentage =
+    normalizeUsagePercentage(
+      firstFiniteNumber(
+        root.total_usage_percentage,
+        root.totalUsagePercentage,
+        userQuota?.percentage,
+      ),
+    ) ?? (total !== null && total > 0 && used !== null ? Math.round((used / total) * 100) : null);
+
+  if (remaining === null && total === null && used === null && usedPercentage === null) {
+    return null;
+  }
+
+  return {
+    remaining,
+    total,
+    used,
+    usedPercentage,
+    unit: asString(userQuota?.unit) ?? asString(root.unit) ?? 'credits',
+  };
+}
+
+function extractV2UserPlan(payload: unknown): AccountOverview['plan'] {
+  if (!isRecord(payload)) return null;
+  const root = isRecord(payload.data) ? payload.data : payload;
+  const pid = asString(root.plan_tier) ?? asString(root.pid);
+  const name = asString(root.plan_tier_name) ?? asString(root.name);
+  const isPersonalVersion =
+    typeof root.is_personal_version === 'boolean'
+      ? root.is_personal_version
+      : typeof root.isPersonalVersion === 'boolean'
+        ? root.isPersonalVersion
+        : null;
+  const nextDueDate = normalizeDateIso(root.next_due_date ?? root.nextDueDate);
+  if (pid === null && name === null && isPersonalVersion === null && nextDueDate === null) {
+    return null;
+  }
+  return { pid, name, isPersonalVersion, nextDueDate };
+}
+
+function inferIsPersonalVersion(
+  root: Record<string, unknown>,
+  user: Record<string, unknown>,
+  plan: Record<string, unknown>,
+  quota: Record<string, unknown>,
+  pid: string | null,
+): boolean | null {
+  if (typeof plan.is_personal_version === 'boolean') return plan.is_personal_version;
+  if (typeof plan.isPersonalVersion === 'boolean') return plan.isPersonalVersion;
+
+  const isBiz =
+    typeof user.is_biz === 'boolean'
+      ? user.is_biz
+      : typeof user.isBiz === 'boolean'
+        ? user.isBiz
+        : typeof root.is_biz === 'boolean'
+          ? root.is_biz
+          : typeof root.isBiz === 'boolean'
+            ? root.isBiz
+            : null;
+  if (isBiz !== null) return !isBiz;
+
+  const userType = (
+    asString(plan.user_type) ??
+    asString(plan.userType) ??
+    asString(quota.user_type) ??
+    asString(quota.userType)
+  )?.toLowerCase();
+  if (userType === 'personal') return true;
+  if (userType === 'enterprise') return false;
+
+  const org = isRecord(root.organization)
+    ? root.organization
+    : isRecord(user.organization)
+      ? user.organization
+      : null;
+  const orgType = (
+    asString(user.org_type) ??
+    asString(user.orgType) ??
+    asString(root.org_type) ??
+    asString(root.orgType) ??
+    asString(org?.org_type) ??
+    asString(org?.type)
+  )?.toLowerCase();
+  if (orgType === 'enterprise') return false;
+
+  if (pid !== null) {
+    return !ENTERPRISE_PLAN_IDS.has(pid);
+  }
+  return null;
+}
+
+function normalizeUsagePercentage(value: number | null): number | null {
+  if (value === null) return null;
+  const pct = value > 0 && value <= 1 ? value * 100 : value;
+  return Math.round(pct * 100) / 100;
+}
+
+function mergeQuota(
+  base: AccountOverview['quota'],
+  extra: AccountOverview['quota'],
+): AccountOverview['quota'] {
+  return {
+    remaining: base.remaining ?? extra.remaining,
+    total: base.total ?? extra.total,
+    used: base.used ?? extra.used,
+    usedPercentage: base.usedPercentage ?? extra.usedPercentage,
+    unit: base.unit || extra.unit || 'credits',
+  };
+}
+
+function fallbackUserFromCredential(cred: StoredCredential): AccountOverview['user'] {
+  const { id, name, username, email } = cred.user;
+  if (id === null && name === null && username === null && email === null) return null;
+  return { id, name, username, email };
+}
+
+function isUnsupportedCompatError(error: unknown): error is QwenError {
+  return (
+    isQwenError(error) &&
+    error.upstreamDetail?.reason === UNSUPPORTED_COMPAT_MAPPING_REASON
+  );
+}
+
+function toWarningPayload(error: unknown): StatusErrorPayload {
+  return isQwenError(error)
+    ? error.toJSON()
+    : { code: QwenErrorCode.API_ERROR, message: redactSecrets(error, 300), retryable: true };
+}
+
+function buildAccountFallbackError(
+  contextError: unknown,
+  compatError: QwenError | undefined,
+  fallbackError: unknown,
+): Error {
+  if (compatError !== undefined) {
+    if (contextError === undefined) return compatError;
+    const primaryMsg = redactSecrets(contextError, 240);
+    const retryable = isQwenError(contextError) ? contextError.retryable : true;
+    return new QwenError(
+      QwenErrorCode.API_ERROR,
+      `主接口查询失败（${primaryMsg}）；${compatError.message}`,
+      {
+        cause: contextError,
+        status: compatError.status ?? (isQwenError(contextError) ? contextError.status : undefined),
+        retryable,
+        recovery: compatError.recovery,
+        upstreamDetail: compatError.upstreamDetail,
+      },
+    );
+  }
+  if (contextError instanceof Error) return contextError;
+  if (fallbackError instanceof Error) return fallbackError;
+  return new QwenError(QwenErrorCode.API_ERROR, '账号信息查询失败。', { retryable: true });
 }
 
 function extractLastUserText(messages: readonly QwenWireMessage[]): string {

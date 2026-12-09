@@ -259,9 +259,8 @@ export function PluginCard(props: {
 
               {state !== null &&
               state.error !== undefined &&
-              !(state.status === 'signed-out' && state.error.code === 'CREDENTIALS_MISSING') &&
-              state.status !== 'signed-in' ? (
-                <Notice kind="error">
+              !(state.status === 'signed-out' && state.error.code === 'CREDENTIALS_MISSING') ? (
+                <Notice kind={state.status === 'signed-in' ? 'warn' : 'error'}>
                   {[state.error.message, state.error.recovery].filter(Boolean).join('\n')}
                 </Notice>
               ) : null}
@@ -308,10 +307,11 @@ export function PluginCard(props: {
                   <p className="dpui-muted">{t('loginHint')}</p>
                 ) : null}
 
-                {signedIn && typeof remaining === 'number' ? (
+                {signedIn && (typeof remaining === 'number' || typeof state?.usedPercentage === 'number') ? (
                   <QuotaBar
                     remaining={remaining}
                     total={creditsEntry?.size ?? state?.total}
+                    usedPercentage={state?.usedPercentage}
                     baseline={state?.creditBaseline}
                     t={t}
                   />

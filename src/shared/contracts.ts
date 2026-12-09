@@ -106,6 +106,7 @@ export interface SiteStatusResponse {
   readonly remaining?: number;
   readonly used?: number;
   readonly total?: number;
+  readonly usedPercentage?: number;
   readonly tierName?: string;
   readonly tier?: string | number;
   readonly isPersonal?: boolean;

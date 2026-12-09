@@ -38,16 +38,34 @@ const RECOVERY_HINTS: Readonly<Record<QwenErrorCodeValue, string>> = Object.free
     '上游返回了超过 8 MiB 的单个流事件，无法解析。请缩短输入（例如减少一次性附带的图片数量）后重试。',
 });
 
+export const UNSUPPORTED_COMPAT_MAPPING_REASON = 'unsupported_for_compatibility_mapping';
+
+export interface UpstreamRestErrorDetail {
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly stage?: string;
+  readonly field?: string;
+  readonly reason?: string;
+  readonly value?: string;
+}
+
 export class QwenError extends Error {
   readonly code: QwenErrorCodeValue;
   readonly recovery: string;
   readonly retryable: boolean;
   readonly status?: number;
+  readonly upstreamDetail?: UpstreamRestErrorDetail;
 
   constructor(
     code: QwenErrorCodeValue,
     message: string,
-    opts: { cause?: unknown; recovery?: string; retryable?: boolean; status?: number } = {},
+    opts: {
+      cause?: unknown;
+      recovery?: string;
+      retryable?: boolean;
+      status?: number;
+      upstreamDetail?: UpstreamRestErrorDetail;
+    } = {},
   ) {
     const safeMessage = redactSecrets(message, 2000);
     super(safeMessage, opts.cause !== undefined ? { cause: opts.cause } : undefined);
@@ -56,6 +74,7 @@ export class QwenError extends Error {
     this.recovery = opts.recovery ?? RECOVERY_HINTS[code];
     this.retryable = opts.retryable ?? false;
     this.status = opts.status;
+    this.upstreamDetail = opts.upstreamDetail;
   }
 
   toJSON() {
@@ -70,6 +89,80 @@ export class QwenError extends Error {
 
 export function isQwenError(error: unknown): error is QwenError {
   return error instanceof QwenError;
+}
+
+const AUTH_ERROR_CODES: ReadonlySet<QwenErrorCodeValue> = new Set([
+  QwenErrorCode.CREDENTIALS_MISSING,
+  QwenErrorCode.SCHEMA_INVALID,
+  QwenErrorCode.TOKEN_EXPIRED_NO_REFRESH,
+  QwenErrorCode.REFRESH_REJECTED,
+  QwenErrorCode.API_UNAUTHORIZED,
+]);
+
+/**
+ * Return true only for credential/authentication failures that require the user
+ * to sign in again (distinct from transient/schema API errors while signed in).
+ */
+export function isAuthQwenError(error: unknown): boolean {
+  return isQwenError(error) && AUTH_ERROR_CODES.has(error.code);
+}
+
+/**
+ * Parse structured JSON error details from QwenWork REST responses, e.g.:
+ * `{"errorCode":"QUOTA_UNAVAILABLE","errorMessage":"...","details":{"stage":"response","field":"plan.pid","reason":"unsupported_for_compatibility_mapping","value":"qwen-office-basic"}}`
+ */
+export function parseUpstreamRestError(rawText: string): UpstreamRestErrorDetail | null {
+  const parsed = tryParseJson(rawText);
+  if (!isRecord(parsed)) return null;
+  const nested = isRecord(parsed.data) ? parsed.data : undefined;
+
+  const pickString = (...sources: Array<Record<string, unknown> | undefined>) =>
+    (...keys: string[]): string | undefined => {
+      for (const src of sources) {
+        if (!src) continue;
+        for (const key of keys) {
+          const v = src[key];
+          if (typeof v === 'string' && v.trim() !== '') return v.trim();
+          if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+        }
+      }
+      return undefined;
+    };
+
+  const fromRoot = pickString(parsed, nested);
+  const errorCode = fromRoot('errorCode', 'error_code', 'code');
+  const errorMessage = fromRoot('errorMessage', 'error_message', 'message', 'error');
+
+  const detailsObj = isRecord(parsed.details)
+    ? parsed.details
+    : isRecord(nested?.details)
+      ? nested.details
+      : undefined;
+  const fromDetails = pickString(detailsObj);
+  const stage = fromDetails('stage');
+  const field = fromDetails('field');
+  const reason = fromDetails('reason');
+  const value = fromDetails('value');
+
+  if (
+    errorCode === undefined &&
+    errorMessage === undefined &&
+    stage === undefined &&
+    field === undefined &&
+    reason === undefined &&
+    value === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(stage !== undefined ? { stage } : {}),
+    ...(field !== undefined ? { field } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(value !== undefined ? { value } : {}),
+  };
 }
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu;

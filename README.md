@@ -100,6 +100,7 @@ npm run check   # 等价于 tsc --noEmit && node scripts/build.mjs && node --tes
 
 ## 已知限制
 
+- **新套餐 ID 与旧兼容端点 503**：网关旧兼容端点 `/api/v2/quota/usage`（官方客户端仅用于企业版账号）与 `/api/v2/user/plan`（官方客户端已废弃）对个人新套餐（如 `qwen-office-basic`）返回 HTTP 503（`unsupported_for_compatibility_mapping`）属网关侧预期行为。插件主路径统一使用 `/api/v1/adapter/user/account-context`（个人版缺额度时优先回退 `/api/v1/adapter/user/wallets`，企业版走 `/api/v2/quota/usage`），并在无法回退时透出明确的套餐兼容性诊断。
 - **`qwen4-max` 无前缀缓存命中**：上游网关将 `qwen4-max` 路由至 `qwork-claude-chat-mode-pool` 时，网关返回的 `cached_tokens` 恒为 `0`。插件如实透传上游返回的 `usage`。
 - **思考强度档位**：插件向 DSH 暴露 `low` / `medium` / `high` / `xhigh` 四档，默认档位为 `high`（菜单不显示 `Default` 伪档位，未显式切换时下发 `parameters.reasoning_effort: "high"`）。网关实际接受 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 七个值并拒绝其它字符串；由于目录接口的 `thinking_config` 当前全为 `null`，且 `deepseek-flash` / `glm-5.3-flash` 等模型即使收到 `none` 仍会返回 `reasoning_content`（`flash` / `qwen3.8-flash` / `qwen4-max` 则可关闭思考），为避免对不可关闭的模型做出虚假承诺，暂不向 DSH 暴露 `off` 档位。
 

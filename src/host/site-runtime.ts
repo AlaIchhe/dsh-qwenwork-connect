@@ -17,7 +17,7 @@ import {
   pollDeviceToken,
 } from '../core/device-flow.js';
 import { getOrCreateMachineId } from '../core/credentials.js';
-import { isQwenError, redactSecrets } from '../core/errors.js';
+import { isAuthQwenError, isQwenError, redactSecrets } from '../core/errors.js';
 import {
   GatewayClient,
   type AccountOverview,
@@ -371,6 +371,7 @@ export class SiteRuntime {
       const remaining = context.quota.remaining ?? undefined;
       const total = context.quota.total ?? undefined;
       const used = context.quota.used ?? undefined;
+      const usedPercentage = context.quota.usedPercentage ?? undefined;
 
       const entitlements: EntitlementItem[] = [];
       if (remaining !== undefined) {
@@ -401,6 +402,7 @@ export class SiteRuntime {
         ...(remaining !== undefined ? { remaining } : {}),
         ...(used !== undefined ? { used } : {}),
         ...(total !== undefined ? { total } : {}),
+        ...(usedPercentage !== undefined ? { usedPercentage } : {}),
         ...(context.plan?.name ? { tierName: context.plan.name } : {}),
         ...(context.plan?.pid ? { tier: context.plan.pid } : {}),
         ...(typeof context.plan?.isPersonalVersion === 'boolean'
@@ -412,14 +414,15 @@ export class SiteRuntime {
         ...(models.length > 0 ? { models } : {}),
         ...(perf !== null ? { perf } : {}),
         settings,
+        ...(context.warning !== undefined ? { error: context.warning } : {}),
       };
     } catch (error) {
       if (catalogRefresh !== null) {
         await catalogRefresh;
       }
       const models = catalogForCard(this.catalog, this.disabledModels());
-      const retryable = isQwenError(error) && error.retryable;
-      if (!retryable) {
+      const keepSignedIn = isQwenError(error) && !isAuthQwenError(error);
+      if (!keepSignedIn) {
         this.syncAuthState(false);
       }
       const errPayload: StatusErrorPayload = isQwenError(error)
@@ -427,8 +430,8 @@ export class SiteRuntime {
         : { code: 'UNKNOWN', message: redactSecrets(error) };
       return {
         ...base,
-        status: retryable ? 'signed-in' : 'signed-out',
-        ...(retryable ? { degraded: true } : {}),
+        status: keepSignedIn ? 'signed-in' : 'signed-out',
+        ...(keepSignedIn ? { degraded: true } : {}),
         error: errPayload,
         ...(models.length > 0 ? { models } : {}),
         ...(perf !== null ? { perf } : {}),

@@ -92,6 +92,12 @@ if (command === 'status') {
     console.log(`账号: ${overview.user?.name ?? cred.user.name ?? '(未知)'}`);
     if (overview.plan?.name) console.log(`套餐: ${overview.plan.name}`);
     if (overview.quota.remaining !== null) console.log(`剩余积分: ${overview.quota.remaining}`);
+    else if (overview.quota.usedPercentage !== null) {
+      console.log(`已用额度: ${overview.quota.usedPercentage}%`);
+    }
+    if (overview.warning?.message) {
+      console.warn(`提示: ${overview.warning.message}`);
+    }
   } catch (error) {
     console.error(`读取账号状态失败: ${redactSecrets(error)}`);
     process.exit(1);
