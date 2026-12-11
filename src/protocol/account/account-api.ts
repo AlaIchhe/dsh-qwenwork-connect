@@ -24,6 +24,12 @@ export const ENTERPRISE_QUOTA_PATH = '/api/v1/adapter/biz/settings/enterprise/qu
 
 const ENTERPRISE_PLAN_IDS: ReadonlySet<string> = new Set(['qwen-office-enterprise']);
 
+export interface AccountIdentitySnapshot {
+  readonly isBiz: boolean;
+  readonly organizationId: string | null;
+  readonly teamId: string | null;
+}
+
 export interface AccountOverview {
   readonly user: {
     readonly id: string | null;
@@ -127,6 +133,28 @@ export function parseWalletsPayload(payload: unknown): WalletBreakdown {
   };
 }
 
+export function parseAccountIdentityPayload(contextPayload: unknown): AccountIdentitySnapshot {
+  const data = unwrapAdapterData(contextPayload, 'account.context');
+  const userRec = isRecord(data.user) ? data.user : {};
+  const orgRec = isRecord(userRec.organization)
+    ? userRec.organization
+    : isRecord(userRec.biz)
+      ? userRec.biz
+      : null;
+  const organizationId =
+    asNonEmptyString(orgRec?.id ?? orgRec?.org_id ?? orgRec?.orgId) ??
+    asNonEmptyString(userRec.organization_id ?? userRec.organizationId);
+  const teamId =
+    asNonEmptyString(orgRec?.team_id ?? orgRec?.teamId) ??
+    asNonEmptyString(userRec.team_id ?? userRec.teamId);
+  const isBiz =
+    userRec.is_biz === true ||
+    userRec.isBiz === true ||
+    organizationId !== null ||
+    teamId !== null;
+  return { isBiz, organizationId, teamId };
+}
+
 export function parseAccountContextPayload(
   contextPayload: unknown,
   wallets: WalletBreakdown,
@@ -134,11 +162,16 @@ export function parseAccountContextPayload(
 ): AccountOverview {
   const data = unwrapAdapterData(contextPayload, 'account.context');
   const userRec = isRecord(data.user) ? data.user : {};
-  const orgRec = isRecord(userRec.organization) ? userRec.organization : null;
+  const orgRec = isRecord(userRec.organization)
+    ? userRec.organization
+    : isRecord(userRec.biz)
+      ? userRec.biz
+      : null;
   const planRec = isRecord(data.plan) ? data.plan : {};
   const quotaRec = isRecord(data.quota) ? data.quota : {};
 
   const pid = asNonEmptyString(planRec.pid ?? planRec.id);
+  const identity = parseAccountIdentityPayload(contextPayload);
   const isBiz = userRec.is_biz === true || userRec.isBiz === true;
   const isPersonalVersion =
     typeof planRec.is_personal_version === 'boolean'
@@ -181,9 +214,9 @@ export function parseAccountContextPayload(
       username: asNonEmptyString(userRec.username),
       email: asNonEmptyString(userRec.email),
       isBiz,
-      organizationId: asNonEmptyString(orgRec?.id),
+      organizationId: identity.organizationId,
       organizationName: asNonEmptyString(orgRec?.name),
-      teamId: asNonEmptyString(orgRec?.team_id ?? orgRec?.teamId),
+      teamId: identity.teamId,
     },
     plan: {
       pid,
@@ -200,6 +233,18 @@ export function parseAccountContextPayload(
     },
     wallets,
   };
+}
+
+export async function fetchAccountIdentity(options: {
+  readonly siteId: SiteId;
+  readonly endpoint: string;
+  readonly token: string;
+  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<AccountIdentitySnapshot> {
+  const contextPayload = await adapterGet({ ...options, pathname: ACCOUNT_CONTEXT_PATH });
+  return parseAccountIdentityPayload(contextPayload);
 }
 
 export async function fetchAccountOverview(options: {

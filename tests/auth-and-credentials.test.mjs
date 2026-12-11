@@ -7,6 +7,7 @@ import {
   FileCredentialStore,
   QwenError,
   QwenErrorCode,
+  SiteRuntime,
   buildRefreshRequestBody,
   deriveIdentityScopeKey,
   exchangePersonalAccessToken,
@@ -75,6 +76,36 @@ test('buildRefreshRequestBody aligns with QwenWork 2.0.2 target/team_id/client_i
   assert.equal(bizBody.refresh_token, 'rt-biz');
   assert.equal(bizBody.client_id, 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb');
   assert.equal(bizBody.redirect_uri, 'qwenwork-cn://');
+
+  const legacyBizNoTeam = normalizeCredential(
+    {
+      schemaVersion: 2,
+      token: fakeJwt({ user_id: 'u1', biz_org_id: 'org-1', is_biz: true }),
+      refreshToken: 'rt-legacy',
+      user: { id: 'u1', organizationId: 'org-1' },
+    },
+    'cn',
+  );
+  assert.equal(legacyBizNoTeam.accountTarget, 'biz');
+  assert.equal(legacyBizNoTeam.user.teamId, null);
+  const fallbackBody = buildRefreshRequestBody(legacyBizNoTeam, 'cn');
+  assert.equal(fallbackBody.refresh_token, 'rt-legacy');
+  assert.equal('target' in fallbackBody, false);
+  assert.equal('team_id' in fallbackBody, false);
+  assert.equal(fallbackBody.client_id, 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb');
+  assert.equal(fallbackBody.redirect_uri, 'qwenwork-cn://');
+
+  const personalCred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u2' }),
+      refreshToken: 'rt-c',
+      accountTarget: 'c',
+    },
+    'cn',
+  );
+  const personalBody = buildRefreshRequestBody(personalCred, 'cn');
+  assert.equal(personalBody.target, 'c');
+  assert.equal('team_id' in personalBody, false);
 
   const scope = deriveIdentityScopeKey(bizCred, 'https://gateway.qwenwork.cn');
   assert.equal(scope, 'v2:["https://gateway.qwenwork.cn","biz","u1","org-1"]');
@@ -165,4 +196,175 @@ test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching',
   assert.equal(next.accountTarget, 'c');
   assert.equal(next.user.organizationId, null);
   assert.equal(next.user.id, 'u2');
+});
+
+function createMemoryStore(initial) {
+  let current = initial;
+  return {
+    get value() {
+      return current;
+    },
+    async read() {
+      return current;
+    },
+    async write(_siteId, cred) {
+      current = cred;
+    },
+    async update(_siteId, mutate) {
+      const next = await mutate(current);
+      if (next !== undefined) current = next;
+      return current;
+    },
+    async clear() {
+      const had = current !== undefined;
+      current = undefined;
+      return had;
+    },
+  };
+}
+
+test('SiteRuntime resolves missing biz teamId via account-context before proactive refresh and persists it', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const oldToken = fakeJwt({
+    user_id: 'u-biz',
+    biz_org_id: 'org-123',
+    is_biz: true,
+    iat: nowSec - 6 * 86400,
+    exp: nowSec + 12 * 3600, // inside 48h proactive window, still valid
+  });
+  const newToken = fakeJwt({
+    user_id: 'u-biz',
+    biz_org_id: 'org-123',
+    is_biz: true,
+    iat: nowSec,
+    exp: nowSec + 7 * 86400,
+  });
+
+  const store = createMemoryStore(
+    normalizeCredential(
+      {
+        schemaVersion: 2,
+        token: oldToken,
+        refreshToken: 'rt-old',
+        expiresAt: new Date((nowSec + 12 * 3600) * 1000).toISOString(),
+        user: { id: 'u-biz', organizationId: 'org-123' },
+      },
+      'cn',
+    ),
+  );
+
+  const calls = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: () => ({}),
+    requestTimeoutMs: 5_000,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (url.includes('/api/v1/adapter/user/account-context')) {
+        return new Response(
+          JSON.stringify({
+            code: 'ok',
+            data: {
+              user: {
+                id: 'u-biz',
+                is_biz: true,
+                organization: { id: 'org-123', team_id: 'team-resolved-77' },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/v1/deviceToken/refresh')) {
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.target, 'biz');
+        assert.equal(body.team_id, 'team-resolved-77');
+        assert.equal(body.refresh_token, 'rt-old');
+        return new Response(
+          JSON.stringify({
+            device_token: newToken,
+            refresh_token: 'rt-new',
+            expires_in: 7 * 86400,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    const refreshed = await runtime.getValidCredential({ now: nowSec * 1000 });
+    assert.equal(refreshed.token, newToken);
+    assert.equal(refreshed.refreshToken, 'rt-new');
+    assert.equal(refreshed.user.teamId, 'team-resolved-77');
+    assert.equal(store.value?.user.teamId, 'team-resolved-77');
+    assert.equal(calls.length, 2);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('SiteRuntime falls back to still-valid token with cooldown on proactive refresh rejection, but throws when near expiry', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validToken = fakeJwt({
+    user_id: 'u-1',
+    biz_org_id: 'org-1',
+    is_biz: true,
+    iat: nowSec - 6 * 86400,
+    exp: nowSec + 12 * 3600,
+  });
+
+  const store = createMemoryStore(
+    normalizeCredential(
+      {
+        token: validToken,
+        refreshToken: 'rt-bad',
+        expiresAt: new Date((nowSec + 12 * 3600) * 1000).toISOString(),
+        user: { id: 'u-1', organizationId: 'org-1', teamId: 'team-1' },
+      },
+      'cn',
+    ),
+  );
+
+  let refreshAttempts = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: () => ({}),
+    requestTimeoutMs: 5_000,
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/deviceToken/refresh')) {
+        refreshAttempts += 1;
+        return new Response(
+          JSON.stringify({ errorCode: 'INVALID_REFRESH_REQUEST', errorMessage: 'bad request' }),
+          { status: 400 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    const cred1 = await runtime.getValidCredential({ now: nowSec * 1000 });
+    assert.equal(cred1.token, validToken);
+    assert.equal(refreshAttempts, 1);
+
+    // Within cooldown window, should reuse current token without hitting refresh endpoint again
+    const cred2 = await runtime.getValidCredential({ now: (nowSec + 10) * 1000 });
+    assert.equal(cred2.token, validToken);
+    assert.equal(refreshAttempts, 1);
+
+    // Near actual expiry (within 60s), must fail with REFRESH_REJECTED
+    await assert.rejects(
+      () => runtime.getValidCredential({ now: (nowSec + 12 * 3600 - 30) * 1000 }),
+      (err) => err instanceof QwenError && err.code === QwenErrorCode.REFRESH_REJECTED,
+    );
+    assert.equal(refreshAttempts, 2);
+  } finally {
+    runtime.dispose();
+  }
 });

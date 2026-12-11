@@ -22,7 +22,12 @@ import {
   settingsSnapshotOf,
 } from '../host/config.js';
 import type { LoggerLike } from '../host/dsh-services.js';
-import { fetchAccountOverview, type AccountOverview } from '../protocol/account/account-api.js';
+import {
+  fetchAccountIdentity,
+  fetchAccountOverview,
+  type AccountIdentitySnapshot,
+  type AccountOverview,
+} from '../protocol/account/account-api.js';
 import {
   computeRefreshSkewMs,
   deriveIdentityScopeKey,
@@ -97,6 +102,7 @@ import {
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const ACCOUNT_CACHE_TTL_MS = 10_000;
+const PROACTIVE_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const PERF_WINDOW = 20;
 const CREDIT_BASELINE_SEED = 2000;
 
@@ -169,6 +175,7 @@ export class SiteRuntime {
   private readonly transport: SiteTransport;
   private readonly sessionBroker: MaasSessionBroker;
   private refreshInflight: Promise<StoredCredential> | null = null;
+  private proactiveRefreshCooldownUntil = 0;
 
   private catalogSnapshot: ModelCatalogSnapshot | null = null;
   private catalogInflight: Promise<readonly ModelCatalogEntry[]> | null = null;
@@ -278,22 +285,39 @@ export class SiteRuntime {
     if (!opts.forceRefresh && !isTokenExpired(current, skewMs, now)) {
       return current;
     }
+    if (
+      !opts.forceRefresh &&
+      !isTokenExpired(current, 60_000, now) &&
+      now < this.proactiveRefreshCooldownUntil
+    ) {
+      return current;
+    }
 
     if (this.refreshInflight !== null) {
       return this.refreshInflight;
     }
 
-    const run = this.refreshSerialized(now, opts.forceRefresh === true).catch((error) => {
-      if (
-        !opts.forceRefresh &&
-        !isTokenExpired(current, 60_000, now) &&
-        error instanceof QwenError &&
-        error.code === QwenErrorCode.REFRESH_NETWORK
-      ) {
-        return current;
-      }
-      throw error;
-    });
+    const run = this.refreshSerialized(now, opts.forceRefresh === true)
+      .then((updated) => {
+        this.proactiveRefreshCooldownUntil = 0;
+        return updated;
+      })
+      .catch((error) => {
+        if (
+          !opts.forceRefresh &&
+          !isTokenExpired(current, 60_000, now) &&
+          error instanceof QwenError &&
+          (error.code === QwenErrorCode.REFRESH_NETWORK ||
+            error.code === QwenErrorCode.REFRESH_REJECTED)
+        ) {
+          this.proactiveRefreshCooldownUntil = now + PROACTIVE_REFRESH_RETRY_COOLDOWN_MS;
+          this.logger?.warn?.(
+            `dsh-qwenwork-connect: 提前续期失败（${this.siteId}，将暂用尚在有效期内的当前凭据并稍后重试）：${redactSecrets(error)}`,
+          );
+          return current;
+        }
+        throw error;
+      });
     this.refreshInflight = run;
     const clear = () => {
       if (this.refreshInflight === run) this.refreshInflight = null;
@@ -546,6 +570,7 @@ export class SiteRuntime {
         fetchImpl: (ep, url, init) => this.transport.fetch(ep, url, init),
         timeoutMs: this.requestTimeoutMs,
       });
+      await this.persistAccountIdentity(cred.token, overview.user).catch(() => undefined);
       this.accountCache = { overview, fetchedAt: Date.now() };
       const remaining = overview.quota.remaining;
       if (typeof remaining === 'number' && Number.isFinite(remaining) && remaining > this.maxObservedCredits) {
@@ -604,10 +629,11 @@ export class SiteRuntime {
       signal,
     });
     await this.store.write(this.siteId, credential);
+    const enriched = await this.backfillCredentialIdentity(credential, signal);
     this.invalidateCaches();
     await this.refreshCatalog(true);
     this.syncAuthState(true, true);
-    return credential;
+    return enriched;
   }
 
   async ping(signal?: AbortSignal): Promise<PingResponse> {
@@ -772,6 +798,8 @@ export class SiteRuntime {
           machineId,
         });
         await this.store.write(this.siteId, credential);
+        const enriched = await this.backfillCredentialIdentity(credential, controller.signal);
+        if (this.disposed || this.loginSlot.epoch !== epoch) return;
         this.invalidateCaches();
         await this.refreshCatalog(true);
         this.syncAuthState(true, true);
@@ -782,10 +810,10 @@ export class SiteRuntime {
             phase: 'ready',
             controller: null,
             account: {
-              id: credential.user.id,
-              name: credential.user.name,
-              organizationId: credential.user.organizationId,
-              email: credential.user.email,
+              id: enriched.user.id,
+              name: enriched.user.name,
+              organizationId: enriched.user.organizationId,
+              email: enriched.user.email,
             },
           };
         }
@@ -860,6 +888,7 @@ export class SiteRuntime {
 
   invalidateCaches(): void {
     this.accountCache = null;
+    this.proactiveRefreshCooldownUntil = 0;
     this.sessionBroker.clear();
   }
 
@@ -903,6 +932,103 @@ export class SiteRuntime {
     return models.map((m) => `${m.id}:${m.format}:${m.billingRate}`).join(',');
   }
 
+  private async resolveMissingTeamId(
+    credential: StoredCredential,
+    endpoint: string,
+    signal?: AbortSignal,
+  ): Promise<AccountIdentitySnapshot | null> {
+    try {
+      const identity = await fetchAccountIdentity({
+        siteId: this.siteId,
+        endpoint,
+        token: credential.token,
+        fetchImpl: (ep, url, init) => this.transport.fetch(ep, url, init),
+        timeoutMs: this.requestTimeoutMs,
+        signal,
+      });
+      if (identity.teamId !== null || !identity.isBiz) {
+        return identity;
+      }
+    } catch {
+      /* fallback to identities directory below */
+    }
+
+    try {
+      const identities = await fetchAuthIdentities({
+        siteId: this.siteId,
+        endpoint,
+        credential,
+        fetchImpl: (url, init) => this.transport.fetch(endpoint, String(url), init ?? {}),
+        timeoutMs: this.requestTimeoutMs,
+        signal,
+      });
+      const matched =
+        identities.find((item) => item.current && item.teamId !== null) ??
+        identities.find(
+          (item) =>
+            item.target === 'biz' &&
+            item.teamId !== null &&
+            (credential.user.organizationId === null ||
+              item.orgId === credential.user.organizationId) &&
+            (credential.user.id === null || item.userId === credential.user.id),
+        );
+      if (matched !== undefined) {
+        return {
+          isBiz: matched.target === 'biz',
+          organizationId: matched.orgId,
+          teamId: matched.teamId,
+        };
+      }
+    } catch {
+      /* non-fatal; buildRefreshRequestBody will safely omit target/team_id */
+    }
+    return null;
+  }
+
+  private async persistAccountIdentity(
+    expectedToken: string,
+    identity: AccountIdentitySnapshot,
+  ): Promise<StoredCredential | undefined> {
+    return this.store.update(this.siteId, async (stored) => {
+      if (stored === undefined || stored.token !== expectedToken) return undefined;
+      const nextTarget = identity.isBiz ? 'biz' : 'c';
+      const nextOrgId = identity.organizationId ?? stored.user.organizationId;
+      const nextTeamId = identity.teamId ?? stored.user.teamId;
+      if (
+        stored.accountTarget === nextTarget &&
+        stored.user.organizationId === nextOrgId &&
+        stored.user.teamId === nextTeamId
+      ) {
+        return undefined;
+      }
+      return {
+        ...stored,
+        accountTarget: nextTarget,
+        user: {
+          ...stored.user,
+          organizationId: nextOrgId,
+          teamId: nextTeamId,
+        },
+      };
+    });
+  }
+
+  private async backfillCredentialIdentity(
+    credential: StoredCredential,
+    signal?: AbortSignal,
+  ): Promise<StoredCredential> {
+    if (credential.accountTarget !== 'biz' || credential.user.teamId !== null) {
+      return credential;
+    }
+    const endpoint = resolveGatewayOrigin(credential, this.siteId);
+    const resolved = await this.resolveMissingTeamId(credential, endpoint, signal);
+    if (resolved === null) return credential;
+    const persisted = await this.persistAccountIdentity(credential.token, resolved).catch(
+      () => undefined,
+    );
+    return persisted ?? credential;
+  }
+
   private async refreshSerialized(now: number, force: boolean): Promise<StoredCredential> {
     const updated = await this.store.update(this.siteId, async (current) => {
       if (current === undefined) {
@@ -922,26 +1048,46 @@ export class SiteRuntime {
       }
 
       const endpoint = resolveGatewayOrigin(current, this.siteId);
+      let effective = current;
+      if (
+        effective.accountTarget === 'biz' &&
+        !effective.user.teamId &&
+        !isTokenExpired(effective, 5_000, now)
+      ) {
+        const resolved = await this.resolveMissingTeamId(effective, endpoint);
+        if (resolved !== null) {
+          effective = {
+            ...effective,
+            accountTarget: resolved.isBiz ? 'biz' : 'c',
+            user: {
+              ...effective.user,
+              organizationId: resolved.organizationId ?? effective.user.organizationId,
+              teamId: resolved.teamId ?? effective.user.teamId,
+            },
+          };
+        }
+      }
+
       const refreshed = await refreshDeviceToken({
         siteId: this.siteId,
         endpoint,
-        credential: current,
+        credential: effective,
         fetchImpl: (url, init) => this.transport.fetch(endpoint, String(url), init ?? {}),
         timeoutMs: this.requestTimeoutMs,
         now,
       });
       const rotatedRefresh =
-        refreshed.refreshToken !== null && refreshed.refreshToken !== current.refreshToken;
+        refreshed.refreshToken !== null && refreshed.refreshToken !== effective.refreshToken;
       const nextRefreshExpiresAt =
         refreshed.refreshTokenExpiresAt !== null
           ? refreshed.refreshTokenExpiresAt
           : rotatedRefresh
             ? null
-            : current.refreshTokenExpiresAt;
+            : effective.refreshTokenExpiresAt;
       return {
-        ...current,
+        ...effective,
         token: refreshed.token,
-        refreshToken: refreshed.refreshToken ?? current.refreshToken,
+        refreshToken: refreshed.refreshToken ?? effective.refreshToken,
         expiresAt: refreshed.expiresAt,
         refreshTokenExpiresAt: nextRefreshExpiresAt,
       };
