@@ -1,4 +1,4 @@
-# dsh-qwenwork-connect (v2.0.1)
+# dsh-qwenwork-connect (v2.1.0)
 
 将千问办公（**QwenWork 2.5.1**）以**原生 DSH `LlmAdapter`** 方式接入 DeepSeek Harness（DSH）的模型提供方插件。
 
