@@ -159,6 +159,23 @@ export function protocolShortLabel(format: ApiProtocol): string {
   }
 }
 
+export function resolveModelContextWindow(
+  entry: Pick<ModelCatalogEntry, 'contextWindow' | 'availableContextWindows'>,
+  preferredTier: number,
+): number {
+  if (!Number.isFinite(preferredTier) || preferredTier <= 0) {
+    return entry.contextWindow;
+  }
+  const available = entry.availableContextWindows;
+  if (available.length > 0) {
+    if (available.includes(preferredTier)) return preferredTier;
+    const within = available.filter((w) => w <= preferredTier);
+    if (within.length > 0) return within[within.length - 1]!;
+    return available[0]!;
+  }
+  return Math.min(entry.contextWindow, Math.round(preferredTier));
+}
+
 export function formatContextWindow(tokens: number): string {
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
@@ -185,12 +202,12 @@ export function formatModelDisplayName(entry: ModelCatalogEntry): string {
   return parts.join(' · ');
 }
 
-export function describeModel(entry: ModelCatalogEntry): string {
+export function describeModel(entry: ModelCatalogEntry, contextWindowOverride?: number): string {
   const rate = formatBillingRate(entry.billingRate);
   return [
     protocolShortLabel(entry.format),
     entry.supportsImages ? '视觉' : '仅文本',
-    formatContextWindow(entry.contextWindow),
+    formatContextWindow(contextWindowOverride ?? entry.contextWindow),
     rate === '' ? undefined : rate,
   ]
     .filter((item): item is string => typeof item === 'string' && item !== '')

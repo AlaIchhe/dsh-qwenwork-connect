@@ -11,6 +11,7 @@ import {
 } from '../runtime/stream-watchdog.js';
 import {
   describeModel,
+  resolveModelContextWindow,
   type ModelCatalogEntry,
 } from '../shared/catalog.js';
 import type {
@@ -29,14 +30,17 @@ import {
 const PREFS_CONFIG_FIELD = 'disabledModels';
 const DEFAULT_MAX_AUTO_CONTINUES = 2;
 
-export const DEFAULT_IMAGE_MAX_TOTAL_BYTES = 6 * 1024 * 1024;
-export const DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES = 1 * 1024 * 1024;
-export const DEFAULT_IMAGE_MAX_COUNT = 32;
+/** Aligned with QwenWork 2.5.1 `OPENCODE_NATIVE_IMAGE_LIMITS` (4 MiB/img, 12 MiB total, 10 imgs, <=32MP). */
+export const DEFAULT_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+export const DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_IMAGE_MAX_COUNT = 10;
 export const DEFAULT_IMAGE_PIXEL_BUDGET = 4_194_304; // 2048 x 2048
 
 export const SETTINGS_BOUNDS = Object.freeze({
   minOutputTokens: 256,
   maxOutputTokens: HARD_MAX_OUTPUT_TOKENS,
+  minContextWindowTier: 32_768,
+  maxContextWindowTier: 2_000_000,
   maxStallContinues: 10,
   minTimeoutSec: 5,
   maxTimeoutSec: 3600,
@@ -47,7 +51,8 @@ export const SETTINGS_BOUNDS = Object.freeze({
   minImageCount: 1,
   maxImageCount: 64,
   minImagePixels: 262_144, // 512 x 512
-  maxImagePixels: 16_777_216, // 4096 x 4096
+  maxImagePixels: 32_000_000, // QwenWork 2.5.1 native 32MP ceiling
+  maxPathLength: 1024,
 });
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -65,10 +70,11 @@ export const Config = z.object({
   generation: z
     .object({
       maxOutputTokens: z.number().default(DEFAULT_MAX_OUTPUT_TOKENS),
+      contextWindowTier: z.number().default(0),
     })
-    .default({ maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS })
+    .default({ maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS, contextWindowTier: 0 })
     .volatile()
-    .description('生成参数：maxOutputTokens（0 = 不传上限由上游决定；默认 131072）'),
+    .description('生成参数：maxOutputTokens（0 = 由上游决定；默认 131072）与 contextWindowTier（0 = 跟随模型默认）'),
   images: z
     .object({
       maxTotalBytes: z.number().default(DEFAULT_IMAGE_MAX_TOTAL_BYTES),
@@ -128,6 +134,7 @@ export interface ResolvedPluginConfig {
   readonly disabledModels: Readonly<Record<string, readonly string[]>>;
   readonly generation: {
     readonly maxOutputTokens: number;
+    readonly contextWindowTier: number;
   };
   readonly images: {
     readonly maxTotalBytes: number;
@@ -184,6 +191,16 @@ function parseMaxOutputTokens(value: unknown): number {
   return Math.max(SETTINGS_BOUNDS.minOutputTokens, Math.min(SETTINGS_BOUNDS.maxOutputTokens, rounded));
 }
 
+function parseContextWindowTier(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  const rounded = Math.round(value);
+  if (rounded <= 0) return 0;
+  return Math.max(
+    SETTINGS_BOUNDS.minContextWindowTier,
+    Math.min(SETTINGS_BOUNDS.maxContextWindowTier, rounded),
+  );
+}
+
 export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   const rec = asRecord(raw);
 
@@ -234,6 +251,7 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
     disabledModels,
     generation: {
       maxOutputTokens: parseMaxOutputTokens(gen.maxOutputTokens),
+      contextWindowTier: parseContextWindowTier(gen.contextWindowTier),
     },
     images: {
       maxTotalBytes,
@@ -306,25 +324,29 @@ export function filterEnabledModels(
 export function catalogForCard(
   catalog: readonly ModelCatalogEntry[],
   disabled: readonly string[],
+  contextWindowTier = 0,
 ): CardModelItem[] {
   const off = new Set(disabled);
-  return catalog.map((entry) => ({
-    id: entry.id,
-    name: entry.shortName || entry.id,
-    description: entry.description ?? describeModel(entry),
-    format: entry.format,
-    contextWindow: entry.contextWindow,
-    supportsImages: entry.supportsImages,
-    rate: entry.billingRate,
-    ...(entry.originalBillingRate !== undefined ? { originalRate: entry.originalBillingRate } : {}),
-    ...(entry.promotion?.active && entry.promotion.badge
-      ? { promotionBadge: entry.promotion.badge }
-      : {}),
-    enabled: !off.has(entry.id),
-    ...(entry.isDefault === true ? { isDefault: true } : {}),
-    ...(entry.isFrontier === true ? { isFrontier: true } : {}),
-    ...(entry.isNew === true ? { isNew: true } : {}),
-  }));
+  return catalog.map((entry) => {
+    const contextWindow = resolveModelContextWindow(entry, contextWindowTier);
+    return {
+      id: entry.id,
+      name: entry.shortName || entry.id,
+      description: entry.description ?? describeModel(entry, contextWindow),
+      format: entry.format,
+      contextWindow,
+      supportsImages: entry.supportsImages,
+      rate: entry.billingRate,
+      ...(entry.originalBillingRate !== undefined ? { originalRate: entry.originalBillingRate } : {}),
+      ...(entry.promotion?.active && entry.promotion.badge
+        ? { promotionBadge: entry.promotion.badge }
+        : {}),
+      enabled: !off.has(entry.id),
+      ...(entry.isDefault === true ? { isDefault: true } : {}),
+      ...(entry.isFrontier === true ? { isFrontier: true } : {}),
+      ...(entry.isNew === true ? { isNew: true } : {}),
+    };
+  });
 }
 
 export function wouldLeaveNone(
@@ -381,6 +403,7 @@ export function nextRawConfig(
 export function defaultSettingsSnapshot(): PluginSettingsSnapshot {
   return {
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    contextWindowTier: 0,
     stallGuardEnabled: true,
     stallGuardMaxContinues: DEFAULT_MAX_AUTO_CONTINUES,
     headerTimeoutSec: Math.round(DEFAULT_HEADER_TIMEOUT_MS / 1000),
@@ -390,7 +413,10 @@ export function defaultSettingsSnapshot(): PluginSettingsSnapshot {
     imageMaxPerImageMiB: Math.round(DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES / BYTES_PER_MIB),
     imageMaxCount: DEFAULT_IMAGE_MAX_COUNT,
     imageMaxPixels: DEFAULT_IMAGE_PIXEL_BUDGET,
+    vpcCaCertPath: '',
+    vpcInsecureTls: false,
     debugTraceEnabled: false,
+    debugTraceLogPath: '',
   };
 }
 
@@ -398,6 +424,7 @@ export function settingsSnapshotOf(rawConfig: unknown): PluginSettingsSnapshot {
   const cfg = readPluginConfig(rawConfig);
   return {
     maxOutputTokens: cfg.generation.maxOutputTokens,
+    contextWindowTier: cfg.generation.contextWindowTier,
     stallGuardEnabled: cfg.stallGuard.enabled,
     stallGuardMaxContinues: cfg.stallGuard.maxContinues,
     headerTimeoutSec: Math.round(cfg.timeouts.headerMs / 1000),
@@ -407,7 +434,10 @@ export function settingsSnapshotOf(rawConfig: unknown): PluginSettingsSnapshot {
     imageMaxPerImageMiB: Math.round(cfg.images.maxPerImageBytes / BYTES_PER_MIB),
     imageMaxCount: cfg.images.maxImages,
     imageMaxPixels: cfg.images.pixelBudget,
+    vpcCaCertPath: cfg.vpc.caCertPath,
+    vpcInsecureTls: cfg.vpc.insecureTls,
     debugTraceEnabled: cfg.debugTrace.enabled,
+    debugTraceLogPath: cfg.debugTrace.logPath,
   };
 }
 
@@ -423,7 +453,7 @@ export function validateSettingsPatch(
     return { ok: false, error: '请求体必须是 JSON 对象。' };
   }
   const rec = raw as Record<string, unknown>;
-  const patch: Record<string, number | boolean> = {};
+  const patch: Record<string, number | boolean | string> = {};
 
   const checkInt = (
     key: keyof PluginSettingsSnapshot,
@@ -455,8 +485,29 @@ export function validateSettingsPatch(
     return null;
   };
 
+  const checkPathString = (key: keyof PluginSettingsSnapshot): string | null => {
+    if (!(key in rec)) return null;
+    const val = rec[key];
+    if (typeof val !== 'string') return `${key} 必须是字符串。`;
+    const trimmed = val.trim();
+    if (trimmed.length > SETTINGS_BOUNDS.maxPathLength) {
+      return `${key} 长度不能超过 ${SETTINGS_BOUNDS.maxPathLength} 个字符。`;
+    }
+    if (/[\0\r\n]/.test(trimmed)) {
+      return `${key} 不能包含空字符或换行符。`;
+    }
+    patch[key] = trimmed;
+    return null;
+  };
+
   const errors = [
     checkInt('maxOutputTokens', SETTINGS_BOUNDS.minOutputTokens, SETTINGS_BOUNDS.maxOutputTokens, true),
+    checkInt(
+      'contextWindowTier',
+      SETTINGS_BOUNDS.minContextWindowTier,
+      SETTINGS_BOUNDS.maxContextWindowTier,
+      true,
+    ),
     checkBool('stallGuardEnabled'),
     checkInt('stallGuardMaxContinues', 0, SETTINGS_BOUNDS.maxStallContinues),
     checkInt('headerTimeoutSec', SETTINGS_BOUNDS.minTimeoutSec, SETTINGS_BOUNDS.maxTimeoutSec),
@@ -466,7 +517,10 @@ export function validateSettingsPatch(
     checkInt('imageMaxPerImageMiB', SETTINGS_BOUNDS.minImagePerMiB, SETTINGS_BOUNDS.maxImagePerMiB),
     checkInt('imageMaxCount', SETTINGS_BOUNDS.minImageCount, SETTINGS_BOUNDS.maxImageCount),
     checkInt('imageMaxPixels', SETTINGS_BOUNDS.minImagePixels, SETTINGS_BOUNDS.maxImagePixels),
+    checkPathString('vpcCaCertPath'),
+    checkBool('vpcInsecureTls'),
     checkBool('debugTraceEnabled'),
+    checkPathString('debugTraceLogPath'),
   ].filter((msg): msg is string => msg !== null);
 
   if (errors.length > 0) {
@@ -494,10 +548,13 @@ export function nextSettingsRawConfig(
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...current };
 
-  if (patch.maxOutputTokens !== undefined) {
+  if (patch.maxOutputTokens !== undefined || patch.contextWindowTier !== undefined) {
     next.generation = {
       ...asRecord(current.generation),
-      maxOutputTokens: patch.maxOutputTokens,
+      ...(patch.maxOutputTokens !== undefined ? { maxOutputTokens: patch.maxOutputTokens } : {}),
+      ...(patch.contextWindowTier !== undefined
+        ? { contextWindowTier: patch.contextWindowTier }
+        : {}),
     };
   }
   if (patch.stallGuardEnabled !== undefined || patch.stallGuardMaxContinues !== undefined) {
@@ -541,10 +598,18 @@ export function nextSettingsRawConfig(
       ...(patch.imageMaxPixels !== undefined ? { pixelBudget: patch.imageMaxPixels } : {}),
     };
   }
-  if (patch.debugTraceEnabled !== undefined) {
+  if (patch.vpcCaCertPath !== undefined || patch.vpcInsecureTls !== undefined) {
+    next.vpc = {
+      ...asRecord(current.vpc),
+      ...(patch.vpcCaCertPath !== undefined ? { caCertPath: patch.vpcCaCertPath } : {}),
+      ...(patch.vpcInsecureTls !== undefined ? { insecureTls: patch.vpcInsecureTls } : {}),
+    };
+  }
+  if (patch.debugTraceEnabled !== undefined || patch.debugTraceLogPath !== undefined) {
     next.debugTrace = {
       ...asRecord(current.debugTrace),
-      enabled: patch.debugTraceEnabled,
+      ...(patch.debugTraceEnabled !== undefined ? { enabled: patch.debugTraceEnabled } : {}),
+      ...(patch.debugTraceLogPath !== undefined ? { logPath: patch.debugTraceLogPath } : {}),
     };
   }
 

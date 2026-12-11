@@ -25,6 +25,8 @@ import type { LoggerLike } from '../host/dsh-services.js';
 import {
   fetchAccountIdentity,
   fetchAccountOverview,
+  fetchEnterpriseDataPolicy,
+  updateDataPolicySetting,
   type AccountIdentitySnapshot,
   type AccountOverview,
 } from '../protocol/account/account-api.js';
@@ -77,6 +79,8 @@ import type {
   ModelCatalogSnapshot,
 } from '../shared/catalog.js';
 import type {
+  DataPolicyMode,
+  DataPolicyState,
   IdentityItem,
   LoginAccountSummary,
   LoginPhase,
@@ -102,6 +106,7 @@ import {
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const ACCOUNT_CACHE_TTL_MS = 10_000;
+const DATA_POLICY_CACHE_TTL_MS = 60_000;
 const PROACTIVE_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const PERF_WINDOW = 20;
 const CREDIT_BASELINE_SEED = 2000;
@@ -186,6 +191,7 @@ export class SiteRuntime {
 
   private accountCache: { overview: AccountOverview; fetchedAt: number } | null = null;
   private accountInflight: Promise<AccountOverview> | null = null;
+  private dataPolicyCache: { policy: DataPolicyState | null; fetchedAt: number } | null = null;
   private maxObservedCredits = 0;
 
   private readonly perfSamples: PerfSample[] = [];
@@ -587,6 +593,62 @@ export class SiteRuntime {
     return run;
   }
 
+  async updateDataPolicy(mode: DataPolicyMode, signal?: AbortSignal): Promise<DataPolicyState> {
+    const cred = await this.getValidCredential();
+    const endpoint = resolveGatewayOrigin(cred, this.siteId);
+    const updated = await updateDataPolicySetting({
+      siteId: this.siteId,
+      endpoint,
+      token: cred.token,
+      mode,
+      fetchImpl: (ep, url, init) => this.transport.fetch(ep, url, init),
+      timeoutMs: this.requestTimeoutMs,
+      signal,
+    });
+    this.dataPolicyCache = { policy: updated, fetchedAt: Date.now() };
+    this.accountCache = null;
+    return updated;
+  }
+
+  private async resolveDataPolicy(
+    overview: AccountOverview,
+    force = false,
+  ): Promise<DataPolicyState | undefined> {
+    if (!overview.user.isBiz) {
+      return overview.dataSharingMode !== undefined
+        ? {
+            mode: overview.dataSharingMode,
+            modifiable: true,
+            userType: 'personal',
+          }
+        : undefined;
+    }
+
+    if (
+      !force &&
+      this.dataPolicyCache !== null &&
+      Date.now() - this.dataPolicyCache.fetchedAt < DATA_POLICY_CACHE_TTL_MS
+    ) {
+      return this.dataPolicyCache.policy ?? undefined;
+    }
+
+    try {
+      const cred = await this.getValidCredential();
+      const endpoint = resolveGatewayOrigin(cred, this.siteId);
+      const policy = await fetchEnterpriseDataPolicy({
+        siteId: this.siteId,
+        endpoint,
+        token: cred.token,
+        fetchImpl: (ep, url, init) => this.transport.fetch(ep, url, init),
+        timeoutMs: this.requestTimeoutMs,
+      });
+      this.dataPolicyCache = { policy, fetchedAt: Date.now() };
+      return policy ?? undefined;
+    } catch {
+      return this.dataPolicyCache?.policy ?? undefined;
+    }
+  }
+
   async listIdentities(signal?: AbortSignal): Promise<IdentityItem[]> {
     const cred = await this.getValidCredential();
     const endpoint = resolveGatewayOrigin(cred, this.siteId);
@@ -702,6 +764,7 @@ export class SiteRuntime {
 
     try {
       const overview = await this.fetchAccountOverviewCached(force);
+      const dataPolicy = await this.resolveDataPolicy(overview, force);
       const remaining = overview.quota.remaining;
       const total = overview.quota.total;
       const creditBaseline =
@@ -710,6 +773,7 @@ export class SiteRuntime {
           : Math.max(CREDIT_BASELINE_SEED, this.maxObservedCredits, remaining ?? 0);
 
       const perf = this.perfSummary();
+      const contextWindowTier = this.config().generation.contextWindowTier;
       return {
         ...base,
         gateway,
@@ -730,8 +794,9 @@ export class SiteRuntime {
         ...(overview.quota.nextResetAt ? { nextResetAt: overview.quota.nextResetAt } : {}),
         wallets: overview.wallets,
         creditBaseline,
-        models: catalogForCard(this.allModels(), this.disabledModels()),
+        models: catalogForCard(this.allModels(), this.disabledModels(), contextWindowTier),
         ...(perf !== undefined ? { perf } : {}),
+        ...(dataPolicy !== undefined ? { dataPolicy } : {}),
       };
     } catch (error) {
       if (isAuthQwenError(error)) {
@@ -750,7 +815,11 @@ export class SiteRuntime {
         status: 'unavailable',
         nickname: cred.user.name ?? cred.user.username ?? undefined,
         account: cred.user.email ?? undefined,
-        models: catalogForCard(this.allModels(), this.disabledModels()),
+        models: catalogForCard(
+          this.allModels(),
+          this.disabledModels(),
+          this.config().generation.contextWindowTier,
+        ),
         error: isQwenError(error)
           ? error.toJSON()
           : { code: QwenErrorCode.API_ERROR, message: redactSecrets(error, 200) },
@@ -888,6 +957,7 @@ export class SiteRuntime {
 
   invalidateCaches(): void {
     this.accountCache = null;
+    this.dataPolicyCache = null;
     this.proactiveRefreshCooldownUntil = 0;
     this.sessionBroker.clear();
   }

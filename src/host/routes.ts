@@ -8,6 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isQwenError, redactSecrets } from '../protocol/errors.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
+  DATA_POLICY_PATH,
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
   LOGIN_PAT_PATH,
@@ -218,6 +219,11 @@ export function createPluginRoutesHandler(
             savedRaw = nextSettingsRawConfig(cur, validated.patch);
             return savedRaw;
           });
+          if (validated.patch.contextWindowTier !== undefined) {
+            for (const id of deps.runtimes.keys()) {
+              deps.onModelsChanged?.(id);
+            }
+          }
           sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(savedRaw ?? deps.rawConfig) });
         } catch (error) {
           sendJson(res, 400, { error: 'settings-save-failed', hint: redactSecrets(error, 200) });
@@ -317,6 +323,24 @@ export function createPluginRoutesHandler(
       } catch (error) {
         const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
         sendJson(res, status, { error: 'identity-switch-failed', hint: redactSecrets(error, 200) });
+      }
+      return;
+    }
+
+    if (pathname === DATA_POLICY_PATH && method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const mode =
+          body.mode === 'private' || body.mode === 'shared' ? body.mode : undefined;
+        if (mode === undefined) {
+          sendJson(res, 400, { error: 'invalid-data-policy', hint: 'mode 必须为 "private" 或 "shared"。' });
+          return;
+        }
+        const dataPolicy = await runtime.updateDataPolicy(mode);
+        sendJson(res, 200, { ok: true, siteId, dataPolicy });
+      } catch (error) {
+        const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
+        sendJson(res, status, { error: 'data-policy-failed', hint: redactSecrets(error, 200) });
       }
       return;
     }

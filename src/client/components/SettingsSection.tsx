@@ -3,57 +3,115 @@ import {
   Chip,
   DirtyBar,
   Field,
-  Grid,
+  KeyValueRow,
   Notice,
   Row,
   Section,
   SwitchRow,
-  TextInput,
+  Tag,
 } from 'dsh-provider-ui';
 import {
+  DATA_POLICY_PATH,
   SETTINGS_PATH,
+  pathForSite,
+  type DataPolicyMode,
+  type DataPolicyResponse,
+  type DataPolicyState,
   type PluginSettingsSnapshot,
   type SettingsResponse,
 } from '../../shared/contracts.js';
+import type { SiteId } from '../../shared/sites.js';
 import type { TranslateFn } from '../i18n.js';
 
-const DEFAULT_SNAPSHOT: PluginSettingsSnapshot = {
-  maxOutputTokens: 131_072,
+interface UiSettingsDraft {
+  readonly contextWindowTier: number;
+  readonly stallGuardEnabled: boolean;
+}
+
+const DEFAULT_UI_DRAFT: UiSettingsDraft = {
+  contextWindowTier: 0,
   stallGuardEnabled: true,
-  stallGuardMaxContinues: 2,
-  headerTimeoutSec: 180,
-  firstContentTimeoutSec: 90,
-  idleTimeoutSec: 300,
-  imageMaxTotalMiB: 6,
-  imageMaxPerImageMiB: 1,
-  imageMaxCount: 32,
-  imageMaxPixels: 4_194_304,
-  debugTraceEnabled: false,
 };
 
+const CONTEXT_TIERS = [
+  { value: 0, labelKey: 'settingsContextDefault' },
+  { value: 200_000, label: '200K' },
+  { value: 400_000, label: '400K' },
+  { value: 1_000_000, label: '1M' },
+] as const;
+
+function pickUiDraft(settings: PluginSettingsSnapshot): UiSettingsDraft {
+  return {
+    contextWindowTier: settings.contextWindowTier,
+    stallGuardEnabled: settings.stallGuardEnabled,
+  };
+}
+
 export function SettingsSection(props: {
+  readonly siteId: SiteId;
+  readonly siteLabel: string;
+  readonly signedIn: boolean;
+  readonly dataPolicy?: DataPolicyState;
   readonly settings: PluginSettingsSnapshot;
   readonly onSaved: (next: PluginSettingsSnapshot) => void;
+  readonly onDataPolicyChanged: (next: DataPolicyState) => void;
   readonly t: TranslateFn;
 }) {
-  const { settings, onSaved, t } = props;
-  const [draft, setDraft] = useState<PluginSettingsSnapshot>(settings);
+  const { siteId, siteLabel, signedIn, dataPolicy, settings, onSaved, onDataPolicyChanged, t } =
+    props;
+
+  const base = pickUiDraft(settings);
+  const [draft, setDraft] = useState<UiSettingsDraft>(base);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+
   useEffect(() => {
-    setDraft(settings);
+    setDraft(pickUiDraft(settings));
   }, [settings]);
 
-  const dirty = JSON.stringify(draft) !== JSON.stringify(settings);
+  useEffect(() => {
+    setPolicyError(null);
+  }, [siteId]);
 
-  const patchNum = (key: keyof PluginSettingsSnapshot, raw: string) => {
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return;
+  const dirty =
+    draft.contextWindowTier !== base.contextWindowTier ||
+    draft.stallGuardEnabled !== base.stallGuardEnabled;
+
+  const updateDraft = (patch: Partial<UiSettingsDraft>) => {
     setSavedNotice(false);
     setError(null);
-    setDraft((prev) => ({ ...prev, [key]: Math.round(parsed) }));
+    setDraft((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleToggleDataPolicy = async (shared: boolean) => {
+    setPolicyBusy(true);
+    setPolicyError(null);
+    const nextMode: DataPolicyMode = shared ? 'shared' : 'private';
+    try {
+      const res = await fetch(pathForSite(DATA_POLICY_PATH, siteId), {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ mode: nextMode }),
+      });
+      const body = (await res.json().catch(() => null)) as
+        | (DataPolicyResponse & { error?: string; hint?: string })
+        | null;
+      if (!res.ok || !body?.dataPolicy) {
+        throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
+      }
+      onDataPolicyChanged(body.dataPolicy);
+    } catch (err) {
+      setPolicyError(
+        `${t('privacySaveFailed')}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setPolicyBusy(false);
+    }
   };
 
   const handleSave = async () => {
@@ -73,7 +131,7 @@ export function SettingsSection(props: {
       if (!res.ok || !body?.settings) {
         throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
       }
-      setDraft(body.settings);
+      setDraft(pickUiDraft(body.settings));
       onSaved(body.settings);
       setSavedNotice(true);
     } catch (err) {
@@ -85,144 +143,65 @@ export function SettingsSection(props: {
 
   return (
     <div style={{ display: 'grid', gap: 12 }}>
-      <Section title={t('settingsHeading')} description={t('settingsSubtitle')}>
-        <Field label={t('settingsMaxOutputTokens')} description={t('settingsMaxOutputHint')}>
-          <div style={{ display: 'grid', gap: 6 }}>
-            <TextInput
-              type="number"
-              min={0}
-              max={393216}
-              value={String(draft.maxOutputTokens)}
-              onChange={(e) => patchNum('maxOutputTokens', e.target.value)}
+      {signedIn && dataPolicy ? (
+        <Section
+          title={t('privacyHeading')}
+          actions={<Tag tone="default">{siteLabel}</Tag>}
+        >
+          {dataPolicy.modifiable ? (
+            <SwitchRow
+              label={t('privacyDataSharingSwitch')}
+              description={t('privacyDataSharingHint')}
+              checked={dataPolicy.mode === 'shared'}
+              disabled={policyBusy}
+              onChange={(checked) => {
+                void handleToggleDataPolicy(checked);
+              }}
             />
-            <Row>
-              {[
-                { label: t('settingsPresetAuto'), value: 0 },
-                { label: t('settingsPreset64k'), value: 65_536 },
-                { label: t('settingsPreset128k'), value: 131_072 },
-                { label: t('settingsPreset256k'), value: 262_144 },
-              ].map((preset) => (
-                <Chip
-                  key={preset.value}
-                  type="button"
-                  active={draft.maxOutputTokens === preset.value}
-                  onClick={() => {
-                    setSavedNotice(false);
-                    setError(null);
-                    setDraft((prev) => ({ ...prev, maxOutputTokens: preset.value }));
-                  }}
-                >
-                  {preset.label}
-                </Chip>
-              ))}
-            </Row>
-          </div>
+          ) : (
+            <KeyValueRow
+              label={t('privacyDataSharing')}
+              value={
+                <Row>
+                  <Tag tone={dataPolicy.mode === 'private' ? 'ok' : 'warn'}>
+                    {dataPolicy.mode === 'private'
+                      ? t('privacyModePrivate')
+                      : t('privacyModeShared')}
+                  </Tag>
+                  <Tag tone="default">{t('privacyTeamManaged')}</Tag>
+                </Row>
+              }
+            />
+          )}
+          {policyError ? <Notice kind="error">{policyError}</Notice> : null}
+        </Section>
+      ) : null}
+
+      <Section
+        title={t('settingsHeading')}
+        description={t('settingsSubtitle')}
+        actions={<Tag tone="default">{t('settingsScopeGlobal')}</Tag>}
+      >
+        <Field label={t('settingsContextTier')} description={t('settingsContextTierHint')}>
+          <Row>
+            {CONTEXT_TIERS.map((tier) => (
+              <Chip
+                key={tier.value}
+                type="button"
+                active={draft.contextWindowTier === tier.value}
+                onClick={() => updateDraft({ contextWindowTier: tier.value })}
+              >
+                {'labelKey' in tier ? t(tier.labelKey) : tier.label}
+              </Chip>
+            ))}
+          </Row>
         </Field>
 
         <SwitchRow
           label={t('settingsStallGuard')}
           description={t('settingsStallGuardHint')}
           checked={draft.stallGuardEnabled}
-          onChange={(checked) => {
-            setSavedNotice(false);
-            setDraft((prev) => ({ ...prev, stallGuardEnabled: checked }));
-          }}
-        />
-        {draft.stallGuardEnabled ? (
-          <Field label={t('settingsStallMaxContinues')}>
-            <TextInput
-              type="number"
-              min={0}
-              max={10}
-              value={String(draft.stallGuardMaxContinues)}
-              onChange={(e) => patchNum('stallGuardMaxContinues', e.target.value)}
-            />
-          </Field>
-        ) : null}
-      </Section>
-
-      <Section title={t('settingsTimeoutsHeading')}>
-        <Grid>
-          <Field label={t('settingsHeaderTimeout')}>
-            <TextInput
-              type="number"
-              min={5}
-              max={3600}
-              value={String(draft.headerTimeoutSec)}
-              onChange={(e) => patchNum('headerTimeoutSec', e.target.value)}
-            />
-          </Field>
-          <Field label={t('settingsFirstContentTimeout')}>
-            <TextInput
-              type="number"
-              min={5}
-              max={3600}
-              value={String(draft.firstContentTimeoutSec)}
-              onChange={(e) => patchNum('firstContentTimeoutSec', e.target.value)}
-            />
-          </Field>
-          <Field label={t('settingsIdleTimeout')}>
-            <TextInput
-              type="number"
-              min={5}
-              max={3600}
-              value={String(draft.idleTimeoutSec)}
-              onChange={(e) => patchNum('idleTimeoutSec', e.target.value)}
-            />
-          </Field>
-        </Grid>
-      </Section>
-
-      <Section title={t('settingsImagesHeading')}>
-        <Grid>
-          <Field label={t('settingsImagePerMiB')}>
-            <TextInput
-              type="number"
-              min={1}
-              max={16}
-              value={String(draft.imageMaxPerImageMiB)}
-              onChange={(e) => patchNum('imageMaxPerImageMiB', e.target.value)}
-            />
-          </Field>
-          <Field label={t('settingsImageTotalMiB')}>
-            <TextInput
-              type="number"
-              min={1}
-              max={64}
-              value={String(draft.imageMaxTotalMiB)}
-              onChange={(e) => patchNum('imageMaxTotalMiB', e.target.value)}
-            />
-          </Field>
-          <Field label={t('settingsImageMaxCount')}>
-            <TextInput
-              type="number"
-              min={1}
-              max={64}
-              value={String(draft.imageMaxCount)}
-              onChange={(e) => patchNum('imageMaxCount', e.target.value)}
-            />
-          </Field>
-          <Field label={t('settingsImagePixels')}>
-            <TextInput
-              type="number"
-              min={262144}
-              max={16777216}
-              value={String(draft.imageMaxPixels)}
-              onChange={(e) => patchNum('imageMaxPixels', e.target.value)}
-            />
-          </Field>
-        </Grid>
-      </Section>
-
-      <Section>
-        <SwitchRow
-          label={t('settingsDebugTrace')}
-          description={t('settingsDebugTraceHint')}
-          checked={draft.debugTraceEnabled}
-          onChange={(checked) => {
-            setSavedNotice(false);
-            setDraft((prev) => ({ ...prev, debugTraceEnabled: checked }));
-          }}
+          onChange={(checked) => updateDraft({ stallGuardEnabled: checked })}
         />
       </Section>
 
@@ -236,13 +215,15 @@ export function SettingsSection(props: {
         savingLabel={t('settingsSaving')}
         discardLabel={t('discard')}
         resetLabel={t('settingsReset')}
-        onSave={() => { void handleSave(); }}
+        onSave={() => {
+          void handleSave();
+        }}
         onDiscard={() => {
-          setDraft(settings);
+          setDraft(base);
           setError(null);
         }}
         onReset={() => {
-          setDraft(DEFAULT_SNAPSHOT);
+          setDraft(DEFAULT_UI_DRAFT);
           setError(null);
         }}
       />

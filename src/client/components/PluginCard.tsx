@@ -26,6 +26,7 @@ import {
   PING_PATH,
   pathForSite,
   type CardModelItem,
+  type DataPolicyState,
   type IdentitiesResponse,
   type IdentityItem,
   type LoginPhase,
@@ -310,9 +311,17 @@ export function PluginCard(props: {
   };
 
   const handleSettingsSaved = (nextSettings: PluginSettingsSnapshot) => {
+    const contextChanged = state?.settings?.contextWindowTier !== nextSettings.contextWindowTier;
     for (const siteId of SITE_IDS) {
       patchSiteStatus(siteId, (prev) => (prev ? { ...prev, settings: nextSettings } : prev));
     }
+    if (contextChanged) {
+      void fetchSiteStatus(activeSite, { force: false });
+    }
+  };
+
+  const handleDataPolicyChanged = (nextPolicy: DataPolicyState) => {
+    patchSiteStatus(activeSite, (prev) => (prev ? { ...prev, dataPolicy: nextPolicy } : prev));
   };
 
   const signedIn = state?.status === 'signed-in';
@@ -483,8 +492,13 @@ export function PluginCard(props: {
 
   const advancedContent = state?.settings ? (
     <SettingsSection
+      siteId={activeSite}
+      siteLabel={siteLabel(t, activeSite)}
+      signedIn={signedIn}
+      dataPolicy={state.dataPolicy}
       settings={state.settings}
       onSaved={handleSettingsSaved}
+      onDataPolicyChanged={handleDataPolicyChanged}
       t={t}
     />
   ) : null;

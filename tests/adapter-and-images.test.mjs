@@ -173,7 +173,7 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
     });
     assert.equal(imgTarget.width, 2048);
     assert.equal(imgTarget.height, 2048);
-    assert.equal(imgTarget.maxImageBytes, 1024 * 1024);
+    assert.equal(imgTarget.maxImageBytes, 4 * 1024 * 1024);
   } finally {
     runtime.dispose();
   }

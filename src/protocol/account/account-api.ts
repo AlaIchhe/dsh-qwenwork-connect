@@ -5,7 +5,7 @@
  * - GET /api/v1/adapter/biz/settings/enterprise/quota (enterprise accounts only)
  */
 
-import type { WalletBreakdown } from '../../shared/contracts.js';
+import type { DataPolicyMode, DataPolicyState, WalletBreakdown } from '../../shared/contracts.js';
 import { siteOf, type SiteId } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
@@ -19,8 +19,11 @@ import {
 
 export const ACCOUNT_CONTEXT_PATH =
   '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing';
+export const ACCOUNT_SETTINGS_PATH = '/api/v1/adapter/user/account-settings';
 export const USER_WALLETS_PATH = '/api/v1/adapter/user/wallets';
+export const ENTERPRISE_SETTINGS_PATH = '/api/v1/adapter/biz/settings/enterprise';
 export const ENTERPRISE_QUOTA_PATH = '/api/v1/adapter/biz/settings/enterprise/quota';
+export const ENTERPRISE_DATA_SHARING_MODULE = 'data-sharing-mode';
 
 const ENTERPRISE_PLAN_IDS: ReadonlySet<string> = new Set(['qwen-office-enterprise']);
 
@@ -55,22 +58,29 @@ export interface AccountOverview {
     readonly nextResetAt: string | null;
   };
   readonly wallets: WalletBreakdown;
+  readonly dataSharingMode?: DataPolicyMode;
 }
 
-async function adapterGet(options: {
+function parseDataPolicyMode(value: unknown): DataPolicyMode | undefined {
+  return value === 'private' || value === 'shared' ? value : undefined;
+}
+
+async function adapterRequest(options: {
   readonly siteId: SiteId;
   readonly endpoint: string;
   readonly pathname: string;
+  readonly method: 'GET' | 'PATCH';
   readonly token: string;
+  readonly body?: unknown;
   readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<unknown> {
-  const { siteId, endpoint, pathname, token, fetchImpl, timeoutMs = 15_000 } = options;
+  const { siteId, endpoint, pathname, method, token, body, fetchImpl, timeoutMs = 15_000 } = options;
   const site = siteOf(siteId);
   const ac = new AbortController();
   const timer = setTimeout(
-    () => ac.abort(new DOMException(`GET ${pathname} timeout after ${timeoutMs}ms`, 'TimeoutError')),
+    () => ac.abort(new DOMException(`${method} ${pathname} timeout after ${timeoutMs}ms`, 'TimeoutError')),
     timeoutMs,
   );
   const signal = options.signal ? AbortSignal.any([options.signal, ac.signal]) : ac.signal;
@@ -78,9 +88,14 @@ async function adapterGet(options: {
   let response: Response;
   let text: string;
   try {
+    const headers: Record<string, string> = {
+      ...buildGatewayClientHeaders(site, { token }),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    };
     response = await fetchImpl(endpoint, `${endpoint}${pathname}`, {
-      method: 'GET',
-      headers: buildGatewayClientHeaders(site, { token }),
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal,
     });
     text = await readResponseText(response, { signal });
@@ -117,6 +132,18 @@ async function adapterGet(options: {
       cause: error,
     });
   }
+}
+
+async function adapterGet(options: {
+  readonly siteId: SiteId;
+  readonly endpoint: string;
+  readonly pathname: string;
+  readonly token: string;
+  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<unknown> {
+  return adapterRequest({ ...options, method: 'GET' });
 }
 
 export function parseWalletsPayload(payload: unknown): WalletBreakdown {
@@ -207,6 +234,9 @@ export function parseAccountContextPayload(
     usedPercentage = Number(((used / total) * 100).toFixed(2));
   }
 
+  const dataSharingRec = isRecord(data.data_sharing) ? data.data_sharing : null;
+  const dataSharingMode = parseDataPolicyMode(dataSharingRec?.mode);
+
   return {
     user: {
       id: asNonEmptyString(userRec.id),
@@ -232,6 +262,60 @@ export function parseAccountContextPayload(
       nextResetAt,
     },
     wallets,
+    ...(dataSharingMode !== undefined ? { dataSharingMode } : {}),
+  };
+}
+
+export async function fetchEnterpriseDataPolicy(options: {
+  readonly siteId: SiteId;
+  readonly endpoint: string;
+  readonly token: string;
+  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<DataPolicyState | null> {
+  const payload = await adapterGet({
+    ...options,
+    pathname: `${ENTERPRISE_SETTINGS_PATH}?include=${encodeURIComponent(ENTERPRISE_DATA_SHARING_MODULE)}`,
+  });
+  const data = unwrapAdapterData(payload, 'account.enterpriseDataPolicy');
+  const mod = isRecord(data[ENTERPRISE_DATA_SHARING_MODULE])
+    ? data[ENTERPRISE_DATA_SHARING_MODULE]
+    : null;
+  const mode = parseDataPolicyMode(mod?.mode);
+  if (mode === undefined) return null;
+  return {
+    mode,
+    modifiable: false,
+    userType: 'enterprise',
+    reason: 'team_managed',
+  };
+}
+
+export async function updateDataPolicySetting(options: {
+  readonly siteId: SiteId;
+  readonly endpoint: string;
+  readonly token: string;
+  readonly mode: DataPolicyMode;
+  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<DataPolicyState> {
+  const payload = await adapterRequest({
+    ...options,
+    method: 'PATCH',
+    pathname: ACCOUNT_SETTINGS_PATH,
+    body: { data_sharing_mode: options.mode },
+  });
+  const data = unwrapAdapterData(payload, 'account.updateDataPolicy');
+  const mode = parseDataPolicyMode(data.data_sharing_mode ?? data.dataSharingMode);
+  if (mode === undefined) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '数据共享设置响应缺少有效的 mode 字段。');
+  }
+  return {
+    mode,
+    modifiable: true,
+    userType: 'personal',
   };
 }
 

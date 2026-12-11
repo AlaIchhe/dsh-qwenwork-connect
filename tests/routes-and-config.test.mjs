@@ -11,10 +11,13 @@ import {
   validateSettingsPatch,
 } from '../dist/host/index.js';
 import {
+  DATA_POLICY_PATH,
   MODELS_TOGGLE_PATH,
   PING_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
+  normalizeCredential,
+  resolveModelContextWindow,
 } from '../dist/core/index.js';
 
 function mockReq(method, url, body) {
@@ -222,6 +225,142 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
     assert.equal(resSettings.result().status, 200);
     assert.equal(resSettings.result().json.settings.maxOutputTokens, 262_144);
     assert.equal(settingsSnapshotOf(liveConfig).maxOutputTokens, 262_144);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('settings align with QwenWork 2.5.1 image limits, context tier, VPC TLS, and trace path', () => {
+  const defaults = defaultSettingsSnapshot();
+  assert.equal(defaults.imageMaxPerImageMiB, 4);
+  assert.equal(defaults.imageMaxTotalMiB, 12);
+  assert.equal(defaults.imageMaxCount, 10);
+  assert.equal(defaults.contextWindowTier, 0);
+  assert.equal(defaults.vpcCaCertPath, '');
+  assert.equal(defaults.vpcInsecureTls, false);
+  assert.equal(defaults.debugTraceLogPath, '');
+
+  const ok = validateSettingsPatch(
+    {
+      contextWindowTier: 400_000,
+      imageMaxPixels: 32_000_000,
+      vpcCaCertPath: '  /etc/ssl/corp.pem  ',
+      vpcInsecureTls: true,
+      debugTraceLogPath: ' /tmp/qw.jsonl ',
+    },
+    defaults,
+  );
+  assert.equal(ok.ok, true);
+  const next = nextSettingsRawConfig({}, ok.patch);
+  assert.equal(next.generation.contextWindowTier, 400_000);
+  assert.equal(next.images.pixelBudget, 32_000_000);
+  assert.equal(next.vpc.caCertPath, '/etc/ssl/corp.pem');
+  assert.equal(next.vpc.insecureTls, true);
+  assert.equal(next.debugTrace.logPath, '/tmp/qw.jsonl');
+
+  const badPath = validateSettingsPatch({ vpcCaCertPath: '/tmp/bad\npath.pem' }, defaults);
+  assert.equal(badPath.ok, false);
+
+  const model = { contextWindow: 1_000_000, availableContextWindows: [200_000, 400_000, 1_000_000] };
+  assert.equal(resolveModelContextWindow(model, 0), 1_000_000);
+  assert.equal(resolveModelContextWindow(model, 400_000), 400_000);
+  assert.equal(resolveModelContextWindow(model, 300_000), 200_000);
+  assert.equal(
+    resolveModelContextWindow({ contextWindow: 500_000, availableContextWindows: [500_000] }, 400_000),
+    500_000,
+  );
+});
+
+test('data-policy route updates personal account data_sharing_mode and status exposes enterprise read-only policy', async () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 7 * 86400;
+  const fakeJwt = (payload) =>
+    `${Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-p', exp: futureExp }),
+      refreshToken: 'rt-1',
+      expiresAt: new Date(futureExp * 1000).toISOString(),
+      accountTarget: 'c',
+    },
+    'cn',
+  );
+
+  const store = {
+    async read() { return cred; },
+    async write() {},
+    async update(_s, m) { return m(cred); },
+    async clear() { return false; },
+  };
+
+  let patchedBody = null;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {},
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/v1/adapter/user/account-settings')) {
+        assert.equal(init?.method, 'PATCH');
+        patchedBody = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({ code: 'ok', data: { data_sharing_mode: patchedBody.data_sharing_mode } }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/desktop/chat-modes')) {
+        return new Response(JSON.stringify({ schema_version: 2, catalog: [] }), { status: 200 });
+      }
+      if (url.includes('/api/v1/adapter/user/account-context')) {
+        return new Response(
+          JSON.stringify({
+            code: 'ok',
+            data: {
+              user: { id: 'u-p', name: 'Alice', is_biz: false },
+              plan: { pid: 'free', name: 'Free', is_personal_version: true },
+              quota: { total: 100, used: 10, remaining: 90 },
+              data_sharing: { mode: 'private' },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/v1/adapter/user/wallets')) {
+        return new Response(JSON.stringify({ code: 'ok', data: {} }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    const handler = createPluginRoutesHandler({
+      rootCtx: { get: () => undefined },
+      rawConfig: {},
+      runtimes: new Map([['cn', runtime]]),
+    });
+
+    const statusRes = mockRes();
+    await handler(mockReq('GET', STATUS_PATH), statusRes, { principal: { kind: 'owner' } });
+    assert.equal(statusRes.result().status, 200);
+    assert.deepEqual(statusRes.result().json.dataPolicy, {
+      mode: 'private',
+      modifiable: true,
+      userType: 'personal',
+    });
+
+    const patchRes = mockRes();
+    await handler(
+      mockReq('POST', DATA_POLICY_PATH, { mode: 'shared' }),
+      patchRes,
+      { principal: { kind: 'owner' } },
+    );
+    assert.equal(patchRes.result().status, 200);
+    assert.deepEqual(patchedBody, { data_sharing_mode: 'shared' });
+    assert.deepEqual(patchRes.result().json.dataPolicy, {
+      mode: 'shared',
+      modifiable: true,
+      userType: 'personal',
+    });
   } finally {
     runtime.dispose();
   }

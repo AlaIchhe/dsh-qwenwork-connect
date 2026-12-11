@@ -18,6 +18,7 @@ export const IDENTITIES_PATH = `${ROUTE_PREFIX}/identities`;
 export const IDENTITIES_SWITCH_PATH = `${ROUTE_PREFIX}/identities/switch`;
 export const MODELS_TOGGLE_PATH = `${ROUTE_PREFIX}/models/toggle`;
 export const SETTINGS_PATH = `${ROUTE_PREFIX}/settings`;
+export const DATA_POLICY_PATH = `${ROUTE_PREFIX}/data-policy`;
 export const PING_PATH = `${ROUTE_PREFIX}/ping`;
 
 export const STATUS_POLL_INTERVAL_MS = 60_000;
@@ -94,9 +95,26 @@ export interface PerfSummary {
   readonly lastCharsPerSec: number;
 }
 
+export type DataPolicyMode = 'private' | 'shared';
+
+export interface DataPolicyState {
+  readonly mode: DataPolicyMode;
+  readonly modifiable: boolean;
+  readonly userType: 'personal' | 'enterprise';
+  readonly reason?: 'team_managed';
+}
+
+export interface DataPolicyResponse {
+  readonly ok: true;
+  readonly siteId: SiteId;
+  readonly dataPolicy: DataPolicyState;
+}
+
 export interface PluginSettingsSnapshot {
   /** 0 = omit output token limit and defer to upstream model default. */
   readonly maxOutputTokens: number;
+  /** 0 = use each model's default context window; otherwise select/cap matching tier (e.g. 200000, 400000, 1000000). */
+  readonly contextWindowTier: number;
   readonly stallGuardEnabled: boolean;
   readonly stallGuardMaxContinues: number;
   readonly headerTimeoutSec: number;
@@ -106,7 +124,10 @@ export interface PluginSettingsSnapshot {
   readonly imageMaxPerImageMiB: number;
   readonly imageMaxCount: number;
   readonly imageMaxPixels: number;
+  readonly vpcCaCertPath: string;
+  readonly vpcInsecureTls: boolean;
   readonly debugTraceEnabled: boolean;
+  readonly debugTraceLogPath: string;
 }
 
 export type PluginSettingsPatch = Partial<PluginSettingsSnapshot>;
@@ -139,6 +160,7 @@ export interface SiteStatusResponse {
   readonly creditBaseline?: number;
   readonly models?: readonly CardModelItem[];
   readonly perf?: PerfSummary;
+  readonly dataPolicy?: DataPolicyState;
   readonly settings?: PluginSettingsSnapshot;
   readonly error?: StatusErrorPayload;
 }

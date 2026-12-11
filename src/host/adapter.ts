@@ -40,6 +40,7 @@ import {
   describeModel,
   formatModelDisplayName,
   normalizeReasoningEffort,
+  resolveModelContextWindow,
   resolveModelReasoningOptions,
   type ModelCatalogEntry,
   type ReasoningEffort,
@@ -218,13 +219,15 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           }
         : undefined;
 
+    const effectiveContextWindow = resolveModelContextWindow(entry, cfg.generation.contextWindowTier);
+
     const resolvedModel: LlmResolvedModelInfo = {
       provider,
       id: requestedModel,
       name: formatModelDisplayName(entry),
-      description: describeModel(entry),
+      description: describeModel(entry, effectiveContextWindow),
       inputModalities: entry.supportsImages ? ['text', 'image'] : ['text'],
-      context: { contextWindow: entry.contextWindow },
+      context: { contextWindow: effectiveContextWindow },
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(defaultMaxTokens !== undefined && defaultMaxTokens > 0 ? { defaultMaxTokens } : {}),
     };
