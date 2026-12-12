@@ -5,6 +5,11 @@
 
 import type { StatusErrorPayload } from '../shared/contracts.js';
 
+/**
+ * How this plugin names an upstream failure. Names are its own and stay stable
+ * across DSH releases; {@link dshFailureCode} maps them onto the codes DSH's
+ * `LlmError` accepts, and the wire never sees these names.
+ */
 export type UpstreamLlmFailureCode =
   | 'AUTH'
   | 'RATE_LIMIT'
@@ -13,6 +18,49 @@ export type UpstreamLlmFailureCode =
   | 'INVALID_REQUEST'
   | 'STREAM_CLOSED'
   | 'SERVER_ERROR';
+
+/**
+ * The codes DSH's `LlmError` accepts. Spelled out here rather than imported:
+ * 0.2.x accepts any string and exports no such type, so importing
+ * `BuiltinLlmFailureCode` would make this file stop compiling on the releases the
+ * plugin still supports. Every entry is also a valid 0.2.x code, so one mapping
+ * serves both lines.
+ */
+type DshFailureCode =
+  | 'AUTH'
+  | 'RATE_LIMIT'
+  | 'SERVER'
+  | 'CONTEXT_WINDOW_EXCEEDED'
+  | 'INVALID_REQUEST'
+  | 'STREAM_CLOSED';
+
+/**
+ * The DSH-side code each {@link UpstreamLlmFailureCode} reports as. DSH 0.3.0
+ * narrowed `LlmError` to its built-in taxonomy and accepts no vendor-specific
+ * code, so an upstream overload becomes `SERVER` — a retryable 5xx, which is how
+ * the built-in providers classify one too — and a provider-side context refusal
+ * becomes `CONTEXT_WINDOW_EXCEEDED`. The plugin's finer distinction is not lost:
+ * it stays in `classifyUpstreamFailure`, which decides the mapping and stays the
+ * place to consult when diagnosing an upstream failure.
+ */
+const DSH_FAILURE_CODE_BY_UPSTREAM: Readonly<Record<UpstreamLlmFailureCode, DshFailureCode>> = {
+  AUTH: 'AUTH',
+  RATE_LIMIT: 'RATE_LIMIT',
+  OVERLOADED: 'SERVER',
+  CONTEXT_OVERFLOW: 'CONTEXT_WINDOW_EXCEEDED',
+  INVALID_REQUEST: 'INVALID_REQUEST',
+  STREAM_CLOSED: 'STREAM_CLOSED',
+  SERVER_ERROR: 'SERVER',
+};
+
+/**
+ * Translate one upstream failure name into the DSH code to report.
+ * @param code - this plugin's own upstream failure name.
+ * @returns the built-in DSH code that carries the same retry and diagnostic meaning.
+ */
+export function dshFailureCode(code: UpstreamLlmFailureCode): DshFailureCode {
+  return DSH_FAILURE_CODE_BY_UPSTREAM[code];
+}
 
 export const QwenErrorCode = Object.freeze({
   CREDENTIALS_MISSING: 'CREDENTIALS_MISSING',

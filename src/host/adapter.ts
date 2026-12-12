@@ -29,10 +29,12 @@ import {
 import type { DriverFinishReason, NormalizedUsage } from '../protocol/drivers/types.js';
 import {
   classifyUpstreamFailure,
+  dshFailureCode,
   isQwenError,
   parseRetryAfterHeader,
   parseUpstreamErrorText,
   redactSecrets,
+  type ClassifiedUpstreamFailure,
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
@@ -68,6 +70,29 @@ const EFFORT_LABELS: Readonly<Record<ReasoningEffort, string>> = Object.freeze({
   xhigh: 'X-High',
   max: 'Max',
 });
+
+/**
+ * Raise one classified upstream failure as the DSH error the adapter must report.
+ *
+ * DSH 0.3.0's `LlmError` accepts only its built-in failure codes, so the plugin's
+ * own finer-grained name is translated here: `code` is what the runtime routes
+ * and retries on, and it is the built-in code carrying the same meaning.
+ * @param failure - the classified upstream failure, already redacted.
+ * @param upstreamRequestId - opaque provider request id, when the response carried one.
+ * @returns the error to throw.
+ */
+function upstreamLlmError(
+  failure: ClassifiedUpstreamFailure,
+  upstreamRequestId: string | undefined,
+): LlmError {
+  return new LlmError(failure.message, dshFailureCode(failure.llmCode), {
+    status: failure.status,
+    ...(failure.retryAfterMs !== undefined
+      ? { providerRetryAfterMs: failure.retryAfterMs }
+      : {}),
+    ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+  });
+}
 
 interface ResolvedCallContext {
   readonly runtime: SiteRuntime;
@@ -138,7 +163,13 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     return ctx.resolvedModel;
   }
 
-  imageRequestTarget(
+  // DSH 0.3.0 promoted `imageRequestTarget` to a base `LlmAdapter` method, and
+  // the repository typechecks with `noImplicitOverride`, so the keyword is
+  // required here. Building against 0.2.x would reject it — that line declares
+  // no such base method — which is why the declared typecheck baseline is
+  // 0.3.0-rc.1 while 0.2.x stays supported at runtime: the keyword is erased at
+  // compile time, and 0.2.x never calls this method from the core.
+  override imageRequestTarget(
     provider: string,
     _model: string,
     image: ImageAttachmentRef,
@@ -353,13 +384,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...parsed,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         });
-        throw new LlmError(failure.message, failure.llmCode, {
-          status: failure.status,
-          ...(failure.retryAfterMs !== undefined
-            ? { providerRetryAfterMs: failure.retryAfterMs }
-            : {}),
-          ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
-        });
+        throw upstreamLlmError(failure, upstreamRequestId);
       }
 
       let nextBlockIndex = 0;
@@ -400,13 +425,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (event.kind === 'error') {
           const afterOutput = outputChars > 0 || thinkingChars > 0 || toolBlocks.size > 0;
           const failure = classifyUpstreamFailure(event.error, { afterOutput });
-          throw new LlmError(failure.message, failure.llmCode, {
-            status: failure.status,
-            ...(failure.retryAfterMs !== undefined
-              ? { providerRetryAfterMs: failure.retryAfterMs }
-              : {}),
-            ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
-          });
+          throw upstreamLlmError(failure, upstreamRequestId);
         }
 
         if (event.kind === 'usage') {

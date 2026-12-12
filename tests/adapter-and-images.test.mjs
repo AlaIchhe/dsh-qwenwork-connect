@@ -179,6 +179,88 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
   }
 });
 
+test('QwenWorkLlmAdapter classes every upstream failure as a DSH built-in code and keeps the provider status', async () => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-codes', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-codes',
+      loginDeviceId: 'dev-codes',
+    },
+    'cn',
+  );
+
+  // DSH 0.3.0 accepts only its own failure codes, so an upstream overload, a
+  // provider-side context refusal, and a 5xx must each arrive as a built-in code
+  // rather than as the plugin's own vocabulary.
+  const upstream = {
+    529: {
+      body: { type: 'overloaded_error', message: 'upstream is busy' },
+      expectCode: 'SERVER',
+    },
+    400: {
+      body: { error: { type: 'invalid_request_error', message: 'prompt is too long' } },
+      expectCode: 'CONTEXT_WINDOW_EXCEEDED',
+    },
+    503: {
+      body: { message: 'service unavailable' },
+      expectCode: 'SERVER',
+    },
+  };
+
+  for (const [status, { body, expectCode }] of Object.entries(upstream)) {
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/desktop/chat-modes')) {
+        return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
+      }
+      if (u.endsWith('/api/desktop-sessions')) {
+        // The broker cross-checks that the minted session answers the id it asked for.
+        const asked = JSON.parse(String(init?.body ?? '{}')).session_id;
+        return new Response(
+          JSON.stringify({
+            access_token: 'maas-key',
+            base_url: 'https://api9.qwenwork.cn',
+            session_id: asked ?? 'sess-codes',
+            ttl_ms: 3_600_000,
+            expires_at_ms: Date.now() + 3_600_000,
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(JSON.stringify(body), { status: Number(status) });
+    };
+
+    const runtime = new SiteRuntime({
+      siteId: 'cn',
+      store: createMemoryStore(cred),
+      rawConfig: {},
+      fetchImpl,
+    });
+    const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+
+    try {
+      await assert.rejects(
+        async () => {
+          for await (const _chunk of adapter.stream({
+            provider: 'qwenwork',
+            model: 'qwen4-max',
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          })) {
+            /* the first chunk never arrives: the request fails before streaming */
+          }
+        },
+        (err) => {
+          assert.equal(err.code, expectCode, `HTTP ${status} should report ${expectCode}`);
+          assert.equal(err.failure?.status, Number(status));
+          return true;
+        },
+      );
+    } finally {
+      runtime.dispose();
+    }
+  }
+});
+
 test('QwenWorkLlmAdapter sends 2.5.1 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
   const cred = normalizeCredential(
     {

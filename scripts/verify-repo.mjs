@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -210,7 +210,11 @@ async function checkLocales() {
 }
 
 function checkNpmPackManifest() {
-  const stdout = execFileSync('npm', ['pack', '--dry-run', '--json', '--silent'], {
+  // `npm` is a shell name, not an executable: Windows installs only `npm.cmd`,
+  // and Node refuses to spawn a `.cmd` without a shell. The command is a fixed
+  // literal with no interpolated input, so going through the shell is safe here
+  // and keeps one code path for both platforms.
+  const stdout = execSync('npm pack --dry-run --json --silent', {
     cwd: rootDir,
     encoding: 'utf8',
   });

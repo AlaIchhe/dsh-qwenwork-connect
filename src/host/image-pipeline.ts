@@ -105,7 +105,12 @@ export async function serializeRequestMessages(params: {
       const mapHostPath = fsService?.processPathFromHostPath
         ? (hostPath: string) => fsService.processPathFromHostPath!(hostPath)
         : () => undefined;
-      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref);
+      // `as never` on both arguments: this plugin carries the attachment seam as
+      // structural interfaces (see `dsh-services.ts`) so an optional peer that a
+      // profile omits never has to be installed to typecheck. DSH brands
+      // `ImageAttachmentRef.attachmentId`, a compile-time-only marker over the
+      // same string, and every call below it is identity at runtime.
+      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref as never);
     } catch {
       return undefined;
     }
