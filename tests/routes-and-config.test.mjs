@@ -46,7 +46,7 @@ function mockRes() {
   };
 }
 
-test('routes strictly require DSH host admission (zero trustedHosts fallback)', async () => {
+test('routes strictly rely on DSH 0.2.3+ WebServer peer authorization (owner only)', async () => {
   const store = {
     async read() { return undefined; },
     async write() {},
@@ -61,21 +61,40 @@ test('routes strictly require DSH host admission (zero trustedHosts fallback)', 
   });
 
   try {
+    let legacyAdmitCalled = false;
     const handler = createPluginRoutesHandler({
-      rootCtx: { get: () => undefined },
+      rootCtx: {
+        get: (name) =>
+          name === 'connection'
+            ? {
+                admit() {
+                  legacyAdmitCalled = true;
+                  return { peer: { principal: { kind: 'owner' } } };
+                },
+              }
+            : undefined,
+      },
       rawConfig: {},
       runtimes: new Map([['cn', runtime]]),
     });
 
-    // Without peer or ctx.connection, returns 503
-    const resDenied = mockRes();
-    await handler(mockReq('GET', STATUS_PATH), resDenied, undefined);
-    assert.equal(resDenied.result().status, 503);
+    // Without WebServer peer, returns 403 forbidden and never falls back to ctx.connection.admit
+    const resMissingPeer = mockRes();
+    await handler(mockReq('GET', STATUS_PATH), resMissingPeer, undefined);
+    assert.equal(resMissingPeer.result().status, 403);
+    assert.deepEqual(resMissingPeer.result().json, { error: 'forbidden' });
+    assert.equal(legacyAdmitCalled, false);
 
-    // Non-owner peer gets 403
+    // Non-owner peer gets 403 forbidden
     const resGuest = mockRes();
     await handler(mockReq('GET', STATUS_PATH), resGuest, { principal: { kind: 'guest' } });
     assert.equal(resGuest.result().status, 403);
+    assert.deepEqual(resGuest.result().json, { error: 'forbidden' });
+
+    // Peer without principal.kind is allowed
+    const resNoPrincipal = mockRes();
+    await handler(mockReq('GET', STATUS_PATH), resNoPrincipal, {});
+    assert.equal(resNoPrincipal.result().status, 200);
 
     // Owner peer succeeds
     const resOk = mockRes();

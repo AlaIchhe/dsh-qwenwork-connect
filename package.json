@@ -48,7 +48,7 @@
     "@deepseek-ai/dsh-attachment": ">=0.2.3-alpha.1 <0.3.0-0",
     "@deepseek-ai/dsh-config-editor": ">=0.2.0-rc.1 <0.3.0-0",
     "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.3-alpha.1 <0.3.0-0",
     "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.3.0-0",
     "@deepseek-ai/dsh-session-projection": ">=0.2.0-rc.1 <0.3.0-0",
     "@deepseek-ai/schemastery": "^3.18.2 || ^4.0.0-0",

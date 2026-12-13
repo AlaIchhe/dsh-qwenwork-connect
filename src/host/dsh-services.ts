@@ -41,19 +41,6 @@ export interface OptionalPeerScope {
   };
 }
 
-export type OptionalPeerAdmission =
-  | { readonly peer: OptionalPeerScope }
-  | { readonly rejection: 401 | 403 | 503 };
-
-export interface OptionalConnectionService {
-  admit(request: {
-    readonly headers: IncomingMessage['headers'];
-    readonly method?: string;
-    readonly url?: string;
-    readonly socket?: unknown;
-  }): OptionalPeerAdmission;
-}
-
 export interface OptionalWebServer {
   readonly host?: string;
   register(route: {
@@ -153,7 +140,6 @@ export interface LoggerLike {
 export type HostContext = Context & {
   logger?: LoggerLike;
   webServer?: OptionalWebServer;
-  connection?: OptionalConnectionService;
   credentials?: OptionalCredentialsService;
   configEditor?: OptionalConfigEditorService;
   attachments?: OptionalAttachmentsService;

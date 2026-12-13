@@ -24,7 +24,8 @@
   - 支持浏览器 PKCE Device Flow 与无头 Personal Access Token（`POST /api/v1/jobToken/exchange`）两种登录方式；
   - `POST /api/v1/deviceToken/refresh` 对齐 `target` / `team_id` / `client_id` / `redirect_uri`；
   - 支持个人/企业多身份查询与热切换（`GET /api/v1/adapter/auth/identities`、`POST /api/v1/adapter/auth/switch`）；
-  - 本机凭据文件读取强制 `lstat` 单链接普通文件校验，防止符号链接/硬链接替换。
+  - 本机凭据文件读取强制 `lstat` 单链接普通文件校验，防止符号链接/硬链接替换；
+  - 插件路由鉴权完全依赖 DSH `0.2.3+` `WebServer` 的 `webserver/authorize` 统一拦截，并仅放行 `owner` peer。
 - **完整账务与可观测性**：基于 `/api/v1/adapter/user/account-context`、`/api/v1/adapter/user/wallets` 与 `/api/v1/adapter/biz/settings/enterprise/quota` 展示总余额、三桶钱包（每日/每月/长期）与企业下次重置时间，内置 `/algo/api/v1/ping` 与 MaaS 连通性探活。
 
 ---

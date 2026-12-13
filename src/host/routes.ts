@@ -1,7 +1,7 @@
 /**
  * Declarative local HTTP routes for the browser settings panel & composer quota pill.
- * Delegates request authorization strictly to the DSH host (`webserver/authorize` peer
- * or `ctx.connection.admit`).
+ * Delegates request authorization strictly to DSH 0.2.3+ WebServer (`webserver/authorize` peer)
+ * and requires an owner peer.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -35,7 +35,6 @@ import type {
   HostContext,
   LoggerLike,
   OptionalConfigEditorService,
-  OptionalConnectionService,
   OptionalPeerScope,
   OptionalWebServer,
 } from './dsh-services.js';
@@ -53,54 +52,16 @@ export interface PluginRoutesDeps {
 
 type RouteAdmission =
   | { readonly ok: true }
-  | { readonly ok: false; readonly status: 401 | 403 | 503; readonly body: Record<string, unknown> };
+  | { readonly ok: false; readonly status: 403; readonly body: { readonly error: 'forbidden' } };
 
-function admitRequest(
-  req: IncomingMessage,
-  peer: OptionalPeerScope | undefined,
-  deps: PluginRoutesDeps,
-): RouteAdmission {
-  if (peer !== undefined) {
-    if (peer.principal?.kind !== undefined && peer.principal.kind !== 'owner') {
-      return { ok: false, status: 403, body: { error: 'forbidden' } };
-    }
-    return { ok: true };
+function admitRequest(peer: OptionalPeerScope | undefined): RouteAdmission {
+  if (peer === undefined) {
+    return { ok: false, status: 403, body: { error: 'forbidden' } };
   }
-
-  const connection = deps.rootCtx.get?.<OptionalConnectionService>('connection');
-  if (connection !== undefined && typeof connection.admit === 'function') {
-    const admission = connection.admit(req);
-    if ('rejection' in admission) {
-      return {
-        ok: false,
-        status: admission.rejection,
-        body: {
-          error:
-            admission.rejection === 401
-              ? 'unauthorized'
-              : admission.rejection === 503
-                ? 'authentication-unavailable'
-                : 'forbidden',
-        },
-      };
-    }
-    if (
-      admission.peer.principal?.kind !== undefined &&
-      admission.peer.principal.kind !== 'owner'
-    ) {
-      return { ok: false, status: 403, body: { error: 'forbidden' } };
-    }
-    return { ok: true };
+  if (peer.principal?.kind !== undefined && peer.principal.kind !== 'owner') {
+    return { ok: false, status: 403, body: { error: 'forbidden' } };
   }
-
-  return {
-    ok: false,
-    status: 503,
-    body: {
-      error: 'host-admission-unavailable',
-      hint: 'DSH 宿主未提供请求鉴权上下文，拒绝未授权访问。',
-    },
-  };
+  return { ok: true };
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -189,7 +150,7 @@ export function createPluginRoutesHandler(
   };
 
   return async (req, res, peer) => {
-    const admission = admitRequest(req, peer, deps);
+    const admission = admitRequest(peer);
     if (!admission.ok) {
       sendJson(res, admission.status, admission.body);
       return;
