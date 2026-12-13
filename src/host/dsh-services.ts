@@ -23,7 +23,6 @@ export interface ImageAttachmentRef {
 export interface ImageRequestTarget {
   readonly width: number;
   readonly height: number;
-  readonly maxBytes: number;
   readonly maxImageBytes: number;
   readonly imageTargetBytes: number;
 }

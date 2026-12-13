@@ -45,7 +45,7 @@
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2 || ^5.0.0-0",
-    "@deepseek-ai/dsh-attachment": ">=0.2.0-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-attachment": ">=0.2.3-alpha.1 <0.3.0-0",
     "@deepseek-ai/dsh-config-editor": ">=0.2.0-rc.1 <0.3.0-0",
     "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.1 <0.3.0-0",
     "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.3.0-0",

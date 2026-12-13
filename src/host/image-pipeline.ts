@@ -64,7 +64,6 @@ export function buildImageRequestTarget(
   return {
     width,
     height,
-    maxBytes: budget.maxPerImageBytes,
     maxImageBytes: budget.maxPerImageBytes,
     imageTargetBytes: budget.maxPerImageBytes,
   };
