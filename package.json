@@ -1,7 +1,7 @@
 {
   "name": "dsh-qwenwork-connect",
   "version": "2.1.0",
-  "description": "千问办公（QwenWork 2.5.1）的 DSH 原生模型提供方：T1/T2 MaaS 四协议直连（Anthropic Messages / OpenAI Chat / Responses / Gemini）、chat-modes-v2 动态目录、Device Flow 与 PAT 登录、多身份切换，支持国内版 .cn 与国际版 .ai 双站点",
+  "description": "千问办公（QwenWork 2.5.2）的 DSH 原生模型提供方：T1/T2 MaaS 四协议直连（Anthropic Messages / OpenAI Chat / Responses / Gemini）、chat-modes-v2 动态目录、Device Flow 与 PAT 登录、多身份切换，支持国内版 .cn 与国际版 .ai 双站点",
   "license": "MIT",
   "author": "AaIchhe",
   "type": "module",
@@ -10,7 +10,8 @@
     "dsh-qwenwork-connect": "dist/cli/login.mjs"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.3-alpha.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "keywords": [
     "dsh-plugin",
@@ -45,18 +46,23 @@
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2 || ^5.0.0-0",
-    "@deepseek-ai/dsh-attachment": ">=0.2.3-alpha.1 <0.3.0-0",
-    "@deepseek-ai/dsh-config-editor": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.3-alpha.1 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-session-projection": ">=0.2.0-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-attachment": ">=0.2.3-alpha.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-commands": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-config-editor": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.3-alpha.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-projection": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-web": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/schemastery": "^3.18.2 || ^4.0.0-0",
-    "react": "^18.2.0",
+    "react": "^18.2.0 || ^19.0.0",
     "zod": "^3.23.0 || ^4.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-attachment": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-commands": {
       "optional": true
     },
     "@deepseek-ai/dsh-config-editor": {
@@ -71,6 +77,9 @@
     "@deepseek-ai/dsh-session-projection": {
       "optional": true
     },
+    "@deepseek-ai/dsh-web": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },
@@ -79,11 +88,15 @@
     }
   },
   "devDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-error": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
     "@types/node": "^24.0.0",
-    "@types/react": "^18.3.0",
-    "dsh-provider-ui": "^0.2.0",
+    "@types/react": "^19.0.0",
+    "dsh-provider-ui": "^0.3.0",
     "esbuild": "^0.28.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "zod": "^4.0.0"
   },
   "dsh": {
     "bundle": {

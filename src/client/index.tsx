@@ -5,7 +5,7 @@
 import {
   registerComposerQuotaSlot,
   registerProviderSettings,
-  setPortalRequire,
+  type SettingsSectionIconProps,
   type SlotsServiceLike,
 } from 'dsh-provider-ui';
 import {
@@ -26,9 +26,18 @@ interface ClientContext {
   slots: SlotsServiceLike;
 }
 
+function QwenWorkSectionIcon({ size }: SettingsSectionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <circle cx="17.5" cy="17.5" r="8" stroke="currentColor" strokeWidth="4.2" />
+      <path d="M22.2 22.2L27.8 27.8" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" />
+      <circle cx="26.5" cy="9.5" r="2.2" fill="currentColor" />
+    </svg>
+  );
+}
+
 export const name = PLUGIN_PACKAGE_NAME;
 export const inject = ['slots', 'locale'] as const;
-export const __setOptionalRequire = setPortalRequire;
 
 export function apply(ctx: ClientContext): void {
   try {
@@ -57,6 +66,7 @@ export function apply(ctx: ClientContext): void {
         order: 44,
         label: () => t('title'),
         locale: namespace,
+        icon: QwenWorkSectionIcon,
         inject: () => ({ t }),
       },
       SettingsPanel,

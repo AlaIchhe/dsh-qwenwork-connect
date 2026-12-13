@@ -1,5 +1,10 @@
 import { useState } from 'react';
-import { ComposerQuotaPill, resolveQuotaTone } from 'dsh-provider-ui';
+import {
+  ComposerQuotaPill,
+  resolveQuotaTone,
+  type DocumentPortalComponent,
+  type DocumentViewport,
+} from 'dsh-provider-ui';
 import type { SiteStatusResponse } from '../../shared/contracts.js';
 import { siteIdOfProvider } from '../../shared/sites.js';
 import { formatNumber, siteLabel, type TranslateFn } from '../i18n.js';
@@ -12,13 +17,26 @@ interface ModelSelectionProjection {
   readonly lastUsed?: { readonly provider?: string };
 }
 
+const useNoopPortal = (): DocumentPortalComponent | undefined => undefined;
+const useNoopViewport = (): DocumentViewport | undefined => undefined;
+
 export function ComposerCredits(props: {
   readonly t: TranslateFn;
   readonly useProjection?: (key: string) => ModelSelectionProjection | undefined;
+  readonly useDocumentPortal?: () => DocumentPortalComponent;
+  readonly useDocumentViewport?: () => DocumentViewport;
   readonly initialState?: SiteStatusResponse | null;
 }) {
-  const { t, useProjection, initialState } = props;
+  const {
+    t,
+    useProjection,
+    useDocumentPortal = useNoopPortal,
+    useDocumentViewport = useNoopViewport,
+    initialState,
+  } = props;
   const projection = useProjection ? useProjection('modelSelection') : undefined;
+  const DocumentPortal = useDocumentPortal();
+  const viewport = useDocumentViewport();
   const provider = (projection?.next ?? projection?.lastUsed)?.provider;
   const activeSite = siteIdOfProvider(provider);
   const mine = activeSite !== undefined;
@@ -77,6 +95,8 @@ export function ComposerCredits(props: {
 
   return (
     <ComposerQuotaPill
+      portal={DocumentPortal}
+      viewport={viewport}
       label={siteText}
       value={value}
       ariaLabel={`${siteText} · ${value}`}

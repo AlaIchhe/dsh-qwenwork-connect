@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -210,7 +210,8 @@ async function checkLocales() {
 }
 
 function checkNpmPackManifest() {
-  const stdout = execFileSync('npm', ['pack', '--dry-run', '--json', '--silent'], {
+  // Resolve `npm` through the shell so Windows (`npm.cmd`) works without ENOENT.
+  const stdout = execSync('npm pack --dry-run --json --silent', {
     cwd: rootDir,
     encoding: 'utf8',
   });
