@@ -249,7 +249,7 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
   }
 });
 
-test('settings align with QwenWork 2.5.1 image limits, context tier, VPC TLS, and trace path', () => {
+test('settings align with QwenWork 2.5.2 image limits, context tier, VPC TLS, and trace path', () => {
   const defaults = defaultSettingsSnapshot();
   assert.equal(defaults.imageMaxPerImageMiB, 4);
   assert.equal(defaults.imageMaxTotalMiB, 12);

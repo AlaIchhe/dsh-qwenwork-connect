@@ -30,7 +30,7 @@ import {
 const PREFS_CONFIG_FIELD = 'disabledModels';
 const DEFAULT_MAX_AUTO_CONTINUES = 2;
 
-/** Aligned with QwenWork 2.5.1 `OPENCODE_NATIVE_IMAGE_LIMITS` (4 MiB/img, 12 MiB total, 10 imgs, <=32MP). */
+/** Aligned with QwenWork 2.5.2 `OPENCODE_NATIVE_IMAGE_LIMITS` (4 MiB/img, 12 MiB total, 10 imgs, <=32MP). */
 export const DEFAULT_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_IMAGE_MAX_COUNT = 10;
@@ -51,7 +51,7 @@ export const SETTINGS_BOUNDS = Object.freeze({
   minImageCount: 1,
   maxImageCount: 64,
   minImagePixels: 262_144, // 512 x 512
-  maxImagePixels: 32_000_000, // QwenWork 2.5.1 native 32MP ceiling
+  maxImagePixels: 32_000_000, // QwenWork 2.5.2 native 32MP ceiling
   maxPathLength: 1024,
 });
 

@@ -51,10 +51,27 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
 
   assert.equal(encoded.path, '/v1/messages');
   assert.equal(encoded.headers['anthropic-version'], '2023-06-01');
-  assert.deepEqual(encoded.body.thinking, { type: 'adaptive' });
+  assert.equal(
+    encoded.headers['anthropic-beta'],
+    'interleaved-thinking-2025-05-14,effort-2025-11-24',
+  );
+  assert.deepEqual(encoded.body.thinking, { type: 'adaptive', display: 'summarized' });
   assert.deepEqual(encoded.body.output_config, { effort: 'high' });
   assert.deepEqual(encoded.body.system[0].cache_control, { type: 'ephemeral' });
   assert.deepEqual(encoded.body.tools[0].cache_control, { type: 'ephemeral' });
+
+  // Claude models with tools also enable fine-grained-tool-streaming beta
+  const claudeEncoded = driver.encodeRequest({
+    model: 'claude-sonnet-4-6',
+    isReasoning: true,
+    reasoningEffort: 'medium',
+    messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    tools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
+  });
+  assert.equal(
+    claudeEncoded.headers['anthropic-beta'],
+    'interleaved-thinking-2025-05-14,effort-2025-11-24,fine-grained-tool-streaming-2025-05-14',
+  );
 
   const disabled = driver.encodeRequest({
     model: 'qwen4-max',
@@ -71,6 +88,7 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
     'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":20,"output_tokens":0}}}\n\n',
     'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
     'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_ant_1"}}\n\n',
     'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
     'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}\n\n',
     'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_9","name":"bash","input":{}}}\n\n',
@@ -94,7 +112,37 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
       cacheWriteTokens: 20,
     },
   });
-  assert.deepEqual(events[5], { kind: 'finish', reason: 'tool-calls' });
+  assert.deepEqual(events[5], {
+    kind: 'finish',
+    reason: 'tool-calls',
+    replayState: {
+      protocol: 'anthropic/messages',
+      blocks: [{ type: 'thinking', thinking: 'step 1', signature: 'sig_ant_1' }],
+    },
+  });
+
+  // Replay thinking + signature back into next turn's assistant message
+  const turn2 = driver.encodeRequest({
+    model: 'claude-sonnet-4-6',
+    isReasoning: true,
+    reasoningEffort: 'high',
+    messages: [
+      { role: 'user', parts: [{ type: 'text', text: 'run ls' }] },
+      {
+        role: 'assistant',
+        text: 'hello',
+        toolCalls: [{ id: 'toolu_9', name: 'bash', arguments: '{"cmd":"ls"}' }],
+        replayState: { response: events[5].replayState },
+      },
+      { role: 'tool', toolCallId: 'toolu_9', parts: [{ type: 'text', text: 'a.txt' }] },
+    ],
+    tools: [],
+  });
+  assert.deepEqual(turn2.body.messages[1].content[0], {
+    type: 'thinking',
+    thinking: 'step 1',
+    signature: 'sig_ant_1',
+  });
 });
 
 test('OpenAI Chat driver merges model_params safely and normalizes disjoint cached usage', () => {
@@ -103,18 +151,30 @@ test('OpenAI Chat driver merges model_params safely and normalizes disjoint cach
     model: 'glm-5.4',
     isReasoning: true,
     reasoningEffort: 'xhigh',
+    sessionId: 'sess-chat-1',
     maxOutputTokens: 8192,
     modelParams: {
       model: 'evil-override',
       thinking: { type: 'enabled', clear_thinking: false },
       reasoning_effort: 'high',
     },
-    messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    messages: [
+      { role: 'user', parts: [{ type: 'text', text: 'hi' }] },
+      {
+        role: 'assistant',
+        text: '',
+        reasoning: 'need tool',
+        toolCalls: [{ id: 'c1', name: 'ping', arguments: '{}' }],
+      },
+      { role: 'tool', toolCallId: 'c1', parts: [{ type: 'text', text: 'pong' }] },
+    ],
     tools: [],
   });
 
   assert.equal(encoded.path, '/v1/chat/completions');
   assert.equal(encoded.body.model, 'glm-5.4');
+  assert.equal(encoded.body.prompt_cache_key, 'sess-chat-1');
+  assert.equal(encoded.body.messages[1].reasoning_content, 'need tool');
   assert.deepEqual(encoded.body.thinking, { type: 'enabled', clear_thinking: false });
   assert.equal(encoded.body.reasoning_effort, 'xhigh');
   assert.deepEqual(encoded.body.stream_options, { include_usage: true });
@@ -150,6 +210,7 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
     model: 'gpt-5',
     isReasoning: true,
     reasoningEffort: 'high',
+    sessionId: 'sess-resp-1',
     maxOutputTokens: 2048,
     messages: [
       { role: 'system', text: 'Be terse' },
@@ -170,10 +231,26 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
 
   assert.equal(encoded.path, '/v1/responses');
   assert.equal(encoded.body.instructions, 'Be terse');
+  assert.equal(encoded.body.store, false);
+  assert.equal(encoded.body.prompt_cache_key, 'sess-resp-1');
+  assert.deepEqual(encoded.body.include, ['reasoning.encrypted_content']);
   assert.deepEqual(encoded.body.reasoning, { effort: 'high', summary: 'auto' });
+
+  // Respect statelessReasoningSummary flag from chat-modes-v2
+  const stateless = driver.encodeRequest({
+    model: 'gpt-5',
+    isReasoning: true,
+    reasoningEffort: 'medium',
+    statelessReasoningSummary: true,
+    messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  });
+  assert.deepEqual(stateless.body.reasoning, { effort: 'medium' });
+  assert.equal(stateless.body.include, undefined);
 
   const ssePayload = [
     'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"checking"}\n\n',
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","encrypted_content":"enc_blob_1","summary":[{"type":"summary_text","text":"checking"}]}}\n\n',
     'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"done"}\n\n',
     'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"item_1","call_id":"call_42","name":"read"}}\n\n',
     'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"item_1","delta":"{\\"f\\":1}"}\n\n',
@@ -181,6 +258,46 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
   ].join('');
 
   const events = parseSseWithDriver('openai/responses', ssePayload);
+  const finishEvt = events.find((e) => e.kind === 'finish');
+  assert.deepEqual(finishEvt, {
+    kind: 'finish',
+    reason: 'tool-calls',
+    replayState: {
+      protocol: 'openai/responses',
+      reasoningItems: [
+        {
+          type: 'reasoning',
+          id: 'rs_1',
+          encrypted_content: 'enc_blob_1',
+          summary: [{ type: 'summary_text', text: 'checking' }],
+        },
+      ],
+    },
+  });
+
+  // Replay reasoning item (preserving id + encrypted_content) on next turn
+  const replayed = driver.encodeRequest({
+    model: 'gpt-5',
+    isReasoning: true,
+    reasoningEffort: 'high',
+    messages: [
+      { role: 'user', parts: [{ type: 'text', text: 'read file' }] },
+      {
+        role: 'assistant',
+        text: 'done',
+        toolCalls: [{ id: 'call_42', name: 'read', arguments: '{"f":1}' }],
+        replayState: { response: finishEvt.replayState },
+      },
+      { role: 'tool', toolCallId: 'call_42', parts: [{ type: 'text', text: 'content' }] },
+    ],
+    tools: [],
+  });
+  assert.deepEqual(replayed.body.input[1], {
+    type: 'reasoning',
+    id: 'rs_1',
+    encrypted_content: 'enc_blob_1',
+    summary: [{ type: 'summary_text', text: 'checking' }],
+  });
   assert.deepEqual(events, [
     { kind: 'reasoning-delta', text: 'checking' },
     { kind: 'text-delta', text: 'done' },
@@ -196,7 +313,7 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
         reasoningTokens: 5,
       },
     },
-    { kind: 'finish', reason: 'tool-calls' },
+    finishEvt,
   ]);
 });
 

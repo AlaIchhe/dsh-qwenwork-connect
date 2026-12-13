@@ -181,7 +181,7 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
   }
 });
 
-test('QwenWorkLlmAdapter sends 2.5.1 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
+test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u2', exp: Math.floor(Date.now() / 1000) + 7200 }),
@@ -262,9 +262,9 @@ test('QwenWorkLlmAdapter sends 2.5.1 fingerprint headers, streams Gemini /v1/con
     const models = await adapter.listModels('qwenwork');
     assert.equal(models.length, 1);
     assert.match(models[0].description ?? '', /Gemini/);
-    assert.equal(seenCatalogHeaders['X-QwenWork-Version'], '2.5.1');
-    assert.equal(seenCatalogHeaders['X-QwenWork-Release-Version'], '2.5.1-26120807');
-    assert.equal(seenCatalogHeaders['X-QwenWork-Build'], '26120807');
+    assert.equal(seenCatalogHeaders['X-QwenWork-Version'], '2.5.2');
+    assert.equal(seenCatalogHeaders['X-QwenWork-Release-Version'], '2.5.2-26120904');
+    assert.equal(seenCatalogHeaders['X-QwenWork-Build'], '26120904');
 
     // Turn 1: emits tool call + ReplayEnvelope containing thoughtSignature
     const turn1 = [];
@@ -319,6 +319,225 @@ test('QwenWorkLlmAdapter sends 2.5.1 fingerprint headers, streams Gemini /v1/con
     assert.equal(geminiBodies[1].contents[1].parts[1].thoughtSignature, 'sig_fc1');
     assert.equal(geminiBodies[1].contents[2].parts[0].functionResponse.name, 'ping');
     assert.ok(turn2.some((c) => c.type === 'text-delta' && c.text === 'pong!'));
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('QwenWorkLlmAdapter maps upstream failures to DSH built-in codes (including QUOTA) and preserves status', async () => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-codes', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-codes',
+      loginDeviceId: 'dev-codes',
+    },
+    'cn',
+  );
+
+  const cases = [
+    { status: 529, body: { type: 'overloaded_error', message: 'upstream is busy' }, expectCode: 'SERVER' },
+    { status: 400, body: { error: { type: 'invalid_request_error', message: 'prompt is too long' } }, expectCode: 'CONTEXT_WINDOW_EXCEEDED' },
+    { status: 503, body: { message: 'service unavailable' }, expectCode: 'SERVER' },
+    { status: 402, body: { error: { code: 'insufficient_quota', message: '账户额度不足' } }, expectCode: 'QUOTA' },
+    { status: 429, body: { error: { type: 'rate_limit_error', message: 'too many requests' } }, expectCode: 'RATE_LIMIT' },
+  ];
+
+  for (const { status, body, expectCode } of cases) {
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/desktop/chat-modes')) {
+        return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
+      }
+      if (u.endsWith('/api/desktop-sessions')) {
+        const asked = JSON.parse(String(init?.body ?? '{}')).session_id;
+        return new Response(
+          JSON.stringify({
+            access_token: 'maas-key',
+            base_url: 'https://api9.qwenwork.cn',
+            session_id: asked ?? 'sess-codes',
+            ttl_ms: 3_600_000,
+            expires_at_ms: Date.now() + 3_600_000,
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(JSON.stringify(body), { status });
+    };
+
+    const runtime = new SiteRuntime({
+      siteId: 'cn',
+      store: createMemoryStore(cred),
+      rawConfig: {},
+      fetchImpl,
+    });
+    const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+
+    try {
+      await assert.rejects(
+        async () => {
+          for await (const _chunk of adapter.stream({
+            provider: 'qwenwork',
+            model: 'qwen4-max',
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          })) {
+            /* fails before streaming */
+          }
+        },
+        (err) => {
+          assert.equal(err.code, expectCode, `HTTP ${status} should report ${expectCode}`);
+          assert.equal(err.failure?.status, status);
+          return true;
+        },
+      );
+    } finally {
+      runtime.dispose();
+    }
+  }
+});
+
+test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and session-title subtask_routing', async () => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-p1', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-p1',
+      loginDeviceId: 'dev-p1',
+    },
+    'cn',
+  );
+
+  let seenTitleRequest = null;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/desktop/chat-modes')) {
+      return new Response(
+        JSON.stringify({
+          schema_version: 2,
+          catalog: [
+            {
+              key: 'qwen4-max',
+              i18n: { display_name: { zh: 'Qwen4 Max' } },
+              enable: true,
+              format: 'anthropic/messages',
+              is_vl: true,
+              is_reasoning: true,
+              price_factor: 0.5,
+              promotion: { active: true, badge: { zh: '闲时半价' } },
+            },
+            {
+              key: 'text-only-new',
+              i18n: { display_name: { zh: 'Text New' } },
+              enable: true,
+              format: 'openai/chat-completions',
+              is_vl: false,
+              is_reasoning: false,
+              is_new: true,
+              price_factor: 0.2,
+            },
+          ],
+          subtask_routing: {
+            title_generation: {
+              key: 'qwen-flash-title',
+              format: 'openai/chat-completions',
+              request_overrides: { temperature: 0.1 },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith('/api/desktop-sessions')) {
+      const asked = JSON.parse(String(init?.body ?? '{}')).session_id;
+      return new Response(
+        JSON.stringify({
+          access_token: 't2-p1',
+          base_url: 'https://api9.qwenwork.cn',
+          session_id: asked ?? 'sess-p1',
+          ttl_ms: 3_600_000,
+          expires_at_ms: Date.now() + 3_600_000,
+        }),
+        { status: 201 },
+      );
+    }
+    if (u === 'https://api9.qwenwork.cn/v1/chat/completions') {
+      seenTitleRequest = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        'data: {"choices":[{"index":0,"delta":{"content":"Short Title"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(cred),
+    rawConfig: {},
+    fetchImpl,
+  });
+  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+
+  try {
+    const models = await adapter.listModels('qwenwork');
+    assert.deepEqual(models[0].badge, { text: '闲时半价', tone: 'success' });
+    assert.deepEqual(models[1].badge, { text: 'New', tone: 'info' });
+
+    // Synchronous imageRequestPricing for VL vs text-only vs offloaded
+    const vlPricing = adapter.imageRequestPricing('qwenwork', 'qwen4-max');
+    assert.ok(vlPricing !== undefined);
+    const prices = vlPricing.priceImages([
+      {
+        type: 'image',
+        attachment: {
+          attachmentId: 'img-1',
+          mediaType: 'image/png',
+          bytes: 50_000,
+          width: 1500,
+          height: 1000,
+        },
+      },
+      {
+        type: 'image',
+        offloaded: true,
+        attachment: {
+          attachmentId: 'img-2',
+          mediaType: 'image/png',
+          bytes: 50_000,
+          width: 1500,
+          height: 1000,
+        },
+      },
+    ]);
+    assert.equal(prices[0].visualTokens, 2000);
+    assert.equal(prices[1].visualTokens, 0);
+
+    const textOnlyPricing = adapter.imageRequestPricing('qwenwork', 'text-only-new');
+    const textPrices = textOnlyPricing.priceImages([
+      {
+        type: 'image',
+        attachment: {
+          attachmentId: 'img-3',
+          mediaType: 'image/png',
+          bytes: 10_000,
+          width: 800,
+          height: 600,
+        },
+      },
+    ]);
+    assert.equal(textPrices[0].visualTokens, 0);
+
+    // session-title purpose routes via subtask_routing.title_generation
+    const chunks = [];
+    for await (const chunk of adapter.stream({
+      provider: 'qwenwork',
+      model: 'qwen4-max',
+      purpose: 'session-title',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Summarize title' }] }],
+    })) {
+      chunks.push(chunk);
+    }
+    assert.equal(seenTitleRequest?.model, 'qwen-flash-title');
+    assert.equal(seenTitleRequest?.temperature, 0.1);
+    assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'Short Title'));
   } finally {
     runtime.dispose();
   }

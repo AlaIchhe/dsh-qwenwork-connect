@@ -128,7 +128,7 @@ test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown f
   );
 });
 
-test('parseChatModesV2Payload recognizes Gemini protocol fields (2.5.1) and excludes Gemini from subtask_routing', () => {
+test('parseChatModesV2Payload recognizes Gemini protocol fields (2.5.x) and excludes Gemini from subtask_routing', () => {
   const snapshot = parseChatModesV2Payload({
     schema_version: 2,
     catalog: [
