@@ -87,11 +87,16 @@ function parseThinkingPolicy(raw: unknown): ThinkingPolicy | undefined {
 }
 
 function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefined {
-  const promo = isRecord(item.promotion) ? item.promotion : null;
+  const promo =
+    (isRecord(item.promotion) ? item.promotion : null) ??
+    (isRecord(item.off_peak_discount) ? item.off_peak_discount : null) ??
+    (isRecord(item.idle_discount) ? item.idle_discount : null) ??
+    (isRecord(item.discount) ? item.discount : null);
   if (promo === null) return undefined;
 
   const badge =
     pickLocalizedText(promo.badge) ??
+    pickLocalizedText(promo.label) ??
     asNonEmptyString(promo.badge) ??
     asNonEmptyString(promo.label) ??
     undefined;
@@ -100,7 +105,7 @@ function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefine
   );
 
   return {
-    active: promo.active === true,
+    active: promo.active === true || promo.enabled === true,
     ...(badge !== undefined ? { badge } : {}),
     ...(asNonEmptyString(promo.ruleId ?? promo.rule_id)
       ? { ruleId: asNonEmptyString(promo.ruleId ?? promo.rule_id)! }
@@ -205,6 +210,14 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     ...(raw.is_default === true || raw.isDefault === true ? { isDefault: true } : {}),
     ...(raw.frontier === true ? { isFrontier: true } : {}),
     ...(raw.is_new === true || raw.isNew === true ? { isNew: true } : {}),
+    ...(raw.stateless_reasoning_summary === true || raw.statelessReasoningSummary === true
+      ? { statelessReasoningSummary: true }
+      : {}),
+    ...(typeof raw.show_zero_price_factor === 'boolean'
+      ? { showZeroPriceFactor: raw.show_zero_price_factor }
+      : typeof raw.showZeroPriceFactor === 'boolean'
+        ? { showZeroPriceFactor: raw.showZeroPriceFactor }
+        : {}),
     tags,
   };
 }

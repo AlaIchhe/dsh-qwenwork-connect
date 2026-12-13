@@ -130,6 +130,61 @@ export interface AgentLike {
   steer(message: Message): void;
 }
 
+export interface OptionalWebSearchRequest {
+  readonly query: string;
+  readonly maxResults?: number;
+  readonly llmProvider?: string;
+}
+
+export interface OptionalWebSearchSource {
+  readonly url: string;
+  readonly title?: string;
+  readonly snippet?: string;
+  readonly summary?: string;
+  readonly publishedAt?: string;
+}
+
+export interface OptionalWebSearchResult {
+  readonly content?: string;
+  readonly sources: readonly OptionalWebSearchSource[];
+  readonly truncated: boolean;
+}
+
+export interface OptionalWebSearchProvider {
+  readonly id: string;
+  readonly title?: string;
+  readonly description?: string | Readonly<{ readonly en: string; readonly [locale: string]: string }>;
+  available(): boolean;
+  ready?(llmProvider: string | undefined): Promise<boolean>;
+  search(request: OptionalWebSearchRequest, signal?: AbortSignal): Promise<OptionalWebSearchResult>;
+}
+
+export interface OptionalWebRuntime {
+  registerSearchProvider(provider: OptionalWebSearchProvider): () => void;
+}
+
+export interface OptionalCommandInvocation {
+  readonly rawInput: string;
+  readonly signal: AbortSignal;
+}
+
+export type OptionalCommandResult =
+  | { readonly kind: 'success'; readonly text?: string }
+  | { readonly kind: 'error'; readonly text: string };
+
+export interface OptionalCommandDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly input?: { readonly hint: string; readonly attachments?: boolean };
+  readonly handler: (
+    invocation: OptionalCommandInvocation,
+  ) => OptionalCommandResult | Promise<OptionalCommandResult>;
+}
+
+export interface OptionalCommandsService {
+  register(definition: OptionalCommandDefinition): () => void;
+}
+
 export interface LoggerLike {
   debug?(...args: unknown[]): void;
   info?(...args: unknown[]): void;
@@ -145,6 +200,8 @@ export type HostContext = Context & {
   attachments?: OptionalAttachmentsService;
   fs?: OptionalFsService;
   sessionProjections?: OptionalSessionProjectionRegistry;
+  web?: OptionalWebRuntime;
+  commands?: OptionalCommandsService;
   get<T = unknown>(name: string): T | undefined;
   effect(fn: () => (() => void) | void, label?: string): () => void;
   on(event: string, listener: (...args: any[]) => unknown): () => void;

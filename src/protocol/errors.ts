@@ -5,14 +5,47 @@
 
 import type { StatusErrorPayload } from '../shared/contracts.js';
 
+/**
+ * How this plugin names an upstream failure. Names stay stable across DSH
+ * releases; {@link dshFailureCode} maps them onto DSH's built-in `LlmError`
+ * codes.
+ */
 export type UpstreamLlmFailureCode =
   | 'AUTH'
+  | 'QUOTA'
   | 'RATE_LIMIT'
   | 'OVERLOADED'
   | 'CONTEXT_OVERFLOW'
   | 'INVALID_REQUEST'
   | 'STREAM_CLOSED'
   | 'SERVER_ERROR';
+
+/**
+ * Built-in DSH `LlmError` codes accepted by both DSH 0.2.x and 0.3.0+.
+ */
+export type DshFailureCode =
+  | 'AUTH'
+  | 'QUOTA'
+  | 'RATE_LIMIT'
+  | 'SERVER'
+  | 'CONTEXT_WINDOW_EXCEEDED'
+  | 'INVALID_REQUEST'
+  | 'STREAM_CLOSED';
+
+const DSH_FAILURE_CODE_BY_UPSTREAM: Readonly<Record<UpstreamLlmFailureCode, DshFailureCode>> = {
+  AUTH: 'AUTH',
+  QUOTA: 'QUOTA',
+  RATE_LIMIT: 'RATE_LIMIT',
+  OVERLOADED: 'SERVER',
+  CONTEXT_OVERFLOW: 'CONTEXT_WINDOW_EXCEEDED',
+  INVALID_REQUEST: 'INVALID_REQUEST',
+  STREAM_CLOSED: 'STREAM_CLOSED',
+  SERVER_ERROR: 'SERVER',
+};
+
+export function dshFailureCode(code: UpstreamLlmFailureCode): DshFailureCode {
+  return DSH_FAILURE_CODE_BY_UPSTREAM[code];
+}
 
 export const QwenErrorCode = Object.freeze({
   CREDENTIALS_MISSING: 'CREDENTIALS_MISSING',
@@ -244,9 +277,19 @@ export function classifyUpstreamFailure(
   }
 
   if (
-    status === 429 ||
-    /rate_limit|too_many_requests|quota_exceeded|insufficient_quota|额度|频繁/.test(combined)
+    status === 402 ||
+    /quota_exceeded|insufficient_quota|insufficient_balance|balance_insufficient|credit.*exhaust|额度不足|余额不足|点数不足|配额不足/.test(
+      combined,
+    )
   ) {
+    return {
+      llmCode: 'QUOTA',
+      message: failure.message,
+      status,
+    };
+  }
+
+  if (status === 429 || /rate_limit|too_many_requests|频繁/.test(combined)) {
     return {
       llmCode: 'RATE_LIMIT',
       message: failure.message,

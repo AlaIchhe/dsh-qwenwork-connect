@@ -41,7 +41,12 @@ const PROTECTED_KEYS = new Set([
   'output_config',
 ]);
 
+type AnthropicThinkingReplayBlock =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string };
+
 type AnthropicContentBlock =
+  | AnthropicThinkingReplayBlock
   | { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }
   | { type: 'image'; source: { type: 'base64'; media_type: string; data: string }; cache_control?: { type: 'ephemeral' } }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
@@ -55,6 +60,40 @@ type AnthropicContentBlock =
       is_error?: boolean;
       cache_control?: { type: 'ephemeral' };
     };
+
+interface AnthropicReplayPayload {
+  readonly protocol: 'anthropic/messages';
+  readonly blocks: readonly AnthropicThinkingReplayBlock[];
+}
+
+function extractAnthropicThinkingBlocks(
+  replayState: unknown,
+): readonly AnthropicThinkingReplayBlock[] {
+  if (!isRecord(replayState)) return [];
+  const payload = isRecord(replayState.response) ? replayState.response : replayState;
+  if (payload.protocol !== 'anthropic/messages' || !Array.isArray(payload.blocks)) {
+    return [];
+  }
+  const out: AnthropicThinkingReplayBlock[] = [];
+  for (const item of payload.blocks) {
+    if (!isRecord(item)) continue;
+    if (
+      item.type === 'thinking' &&
+      typeof item.thinking === 'string' &&
+      typeof item.signature === 'string' &&
+      item.signature !== ''
+    ) {
+      out.push({ type: 'thinking', thinking: item.thinking, signature: item.signature });
+    } else if (
+      item.type === 'redacted_thinking' &&
+      typeof item.data === 'string' &&
+      item.data !== ''
+    ) {
+      out.push({ type: 'redacted_thinking', data: item.data });
+    }
+  }
+  return out;
+}
 
 interface AnthropicMessage {
   role: 'user' | 'assistant';
@@ -122,6 +161,10 @@ function encodeMessages(messages: readonly DriverMessage[]): {
 
     if (msg.role === 'assistant') {
       const blocks: AnthropicContentBlock[] = [];
+      const thinkingBlocks = extractAnthropicThinkingBlocks(msg.replayState);
+      if (thinkingBlocks.length > 0) {
+        blocks.push(...thinkingBlocks);
+      }
       if (msg.text !== '') {
         blocks.push({ type: 'text', text: msg.text });
       }
@@ -166,20 +209,25 @@ function encodeMessages(messages: readonly DriverMessage[]): {
     }
   }
 
-  // Place ephemeral prompt cache breakpoints:
+  // Place ephemeral prompt cache breakpoints (<= 4 total including last tool):
   // 1) Last system block
   if (systemBlocks.length > 0) {
     systemBlocks[systemBlocks.length - 1]!.cache_control = { type: 'ephemeral' };
   }
-  // 2) Latest user turn's last block
-  for (let i = anthropicMessages.length - 1; i >= 0; i -= 1) {
+  // 2) Up to the last 2 user turns' last eligible blocks (sliding-window cache hits)
+  let userBreakpoints = 0;
+  for (let i = anthropicMessages.length - 1; i >= 0 && userBreakpoints < 2; i -= 1) {
     const msg = anthropicMessages[i]!;
     if (msg.role === 'user' && msg.content.length > 0) {
       const lastBlock = msg.content[msg.content.length - 1]!;
-      if (lastBlock.type !== 'tool_use') {
+      if (
+        lastBlock.type === 'text' ||
+        lastBlock.type === 'image' ||
+        lastBlock.type === 'tool_result'
+      ) {
         lastBlock.cache_control = { type: 'ephemeral' };
+        userBreakpoints += 1;
       }
-      break;
     }
   }
 
@@ -200,11 +248,24 @@ function toNonNegInt(value: unknown): number | undefined {
 
 class AnthropicStreamParser implements DriverStreamParser {
   private readonly toolSlots = new Map<number, number>();
+  private readonly thinkingBlocks = new Map<number, AnthropicThinkingReplayBlock>();
   private nextToolSlot = 0;
   private startInputTokens = 0;
   private startCacheRead = 0;
   private startCacheWrite = 0;
   private sawToolUse = false;
+
+  private buildReplayState(): AnthropicReplayPayload | undefined {
+    const blocks: AnthropicThinkingReplayBlock[] = [];
+    for (const [, block] of [...this.thinkingBlocks.entries()].sort((a, b) => a[0] - b[0])) {
+      if (block.type === 'thinking' && block.signature !== '') {
+        blocks.push({ ...block });
+      } else if (block.type === 'redacted_thinking' && block.data !== '') {
+        blocks.push({ ...block });
+      }
+    }
+    return blocks.length > 0 ? { protocol: 'anthropic/messages', blocks } : undefined;
+  }
 
   push(event: SseEvent): DriverStreamEvent[] {
     let parsed: unknown;
@@ -239,22 +300,36 @@ class AnthropicStreamParser implements DriverStreamParser {
     if (type === 'content_block_start') {
       const block = isRecord(parsed.content_block) ? parsed.content_block : null;
       const index = toNonNegInt(parsed.index);
-      if (block !== null && block.type === 'tool_use' && index !== undefined) {
-        const slotIndex = this.nextToolSlot;
-        this.nextToolSlot += 1;
-        this.toolSlots.set(index, slotIndex);
-        this.sawToolUse = true;
-        const id = asNonEmptyString(block.id) ?? undefined;
-        const name = asNonEmptyString(block.name) ?? undefined;
-        return [
-          {
-            kind: 'tool-call-delta',
-            slotIndex,
-            ...(id !== undefined ? { id } : {}),
-            ...(name !== undefined ? { name } : {}),
-            argumentsDelta: '',
-          },
-        ];
+      if (block !== null && index !== undefined) {
+        if (block.type === 'thinking') {
+          this.thinkingBlocks.set(index, {
+            type: 'thinking',
+            thinking: typeof block.thinking === 'string' ? block.thinking : '',
+            signature: typeof block.signature === 'string' ? block.signature : '',
+          });
+          return [];
+        }
+        if (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data !== '') {
+          this.thinkingBlocks.set(index, { type: 'redacted_thinking', data: block.data });
+          return [];
+        }
+        if (block.type === 'tool_use') {
+          const slotIndex = this.nextToolSlot;
+          this.nextToolSlot += 1;
+          this.toolSlots.set(index, slotIndex);
+          this.sawToolUse = true;
+          const id = asNonEmptyString(block.id) ?? undefined;
+          const name = asNonEmptyString(block.name) ?? undefined;
+          return [
+            {
+              kind: 'tool-call-delta',
+              slotIndex,
+              ...(id !== undefined ? { id } : {}),
+              ...(name !== undefined ? { name } : {}),
+              argumentsDelta: '',
+            },
+          ];
+        }
       }
       return [];
     }
@@ -263,15 +338,34 @@ class AnthropicStreamParser implements DriverStreamParser {
       const delta = isRecord(parsed.delta) ? parsed.delta : null;
       if (delta === null) return [];
       const deltaType = asNonEmptyString(delta.type);
+      const index = toNonNegInt(parsed.index);
 
       if (deltaType === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking !== '') {
+        if (index !== undefined) {
+          const existing = this.thinkingBlocks.get(index);
+          if (existing?.type === 'thinking') {
+            existing.thinking += delta.thinking;
+          } else {
+            this.thinkingBlocks.set(index, {
+              type: 'thinking',
+              thinking: delta.thinking,
+              signature: '',
+            });
+          }
+        }
         return [{ kind: 'reasoning-delta', text: delta.thinking }];
+      }
+      if (deltaType === 'signature_delta' && typeof delta.signature === 'string' && index !== undefined) {
+        const existing = this.thinkingBlocks.get(index);
+        if (existing?.type === 'thinking') {
+          existing.signature += delta.signature;
+        }
+        return [];
       }
       if (deltaType === 'text_delta' && typeof delta.text === 'string' && delta.text !== '') {
         return [{ kind: 'text-delta', text: delta.text }];
       }
       if (deltaType === 'input_json_delta' && typeof delta.partial_json === 'string') {
-        const index = toNonNegInt(parsed.index);
         const slotIndex = index !== undefined ? this.toolSlots.get(index) : undefined;
         if (slotIndex !== undefined) {
           return [
@@ -308,7 +402,12 @@ class AnthropicStreamParser implements DriverStreamParser {
       const delta = isRecord(parsed.delta) ? parsed.delta : null;
       const stopReason = asNonEmptyString(delta?.stop_reason);
       if (stopReason !== null) {
-        out.push({ kind: 'finish', reason: mapStopReason(stopReason, this.sawToolUse) });
+        const replayState = this.buildReplayState();
+        out.push({
+          kind: 'finish',
+          reason: mapStopReason(stopReason, this.sawToolUse),
+          ...(replayState !== undefined ? { replayState } : {}),
+        });
       }
       return out;
     }
@@ -362,21 +461,30 @@ export const anthropicMessagesDriver: ProtocolDriver = {
       body.stop_sequences = [...input.stop];
     }
 
+    const betas: string[] = [];
     if (input.isReasoning) {
       if (input.reasoningEffort === 'none') {
         body.thinking = { type: 'disabled' };
       } else {
-        body.thinking = { type: 'adaptive' };
+        body.thinking = { type: 'adaptive', display: 'summarized' };
+        betas.push('interleaved-thinking-2025-05-14');
         if (input.reasoningEffort !== undefined) {
           body.output_config = { effort: input.reasoningEffort };
+          betas.push('effort-2025-11-24');
         }
       }
+    }
+    // QwenWork 2.5.2 enables fine-grained tool streaming for Claude models only
+    // (non-Claude models on Anthropic format such as qwen3.6-plus/3.7/3.8-max omit it).
+    if (input.model.toLowerCase().includes('claude') && input.tools.length > 0) {
+      betas.push('fine-grained-tool-streaming-2025-05-14');
     }
 
     return {
       path: ANTHROPIC_MESSAGES_PATH,
       headers: {
         'anthropic-version': ANTHROPIC_VERSION,
+        ...(betas.length > 0 ? { 'anthropic-beta': betas.join(',') } : {}),
       },
       body,
     };

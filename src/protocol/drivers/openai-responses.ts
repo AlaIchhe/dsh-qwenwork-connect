@@ -28,8 +28,53 @@ const PROTECTED_KEYS = new Set([
   'input',
   'tools',
   'stream',
+  'store',
   'max_output_tokens',
 ]);
+
+interface OpenAiResponsesReasoningItem {
+  readonly type: 'reasoning';
+  readonly id?: string;
+  readonly encrypted_content?: string;
+  readonly summary: readonly Record<string, unknown>[];
+}
+
+interface OpenAiResponsesReplayPayload {
+  readonly protocol: 'openai/responses';
+  readonly reasoningItems: readonly OpenAiResponsesReasoningItem[];
+}
+
+function normalizeReasoningItem(raw: unknown): OpenAiResponsesReasoningItem | null {
+  if (!isRecord(raw) || raw.type !== 'reasoning') return null;
+  const id = asNonEmptyString(raw.id) ?? undefined;
+  const encrypted = asNonEmptyString(raw.encrypted_content) ?? undefined;
+  const rawSummary = Array.isArray(raw.summary)
+    ? raw.summary.filter((entry): entry is Record<string, unknown> => isRecord(entry))
+    : [];
+  if (id === undefined && encrypted === undefined && rawSummary.length === 0) return null;
+  return {
+    type: 'reasoning',
+    ...(id !== undefined ? { id } : {}),
+    ...(encrypted !== undefined ? { encrypted_content: encrypted } : {}),
+    summary: rawSummary.map((entry) => ({ ...entry })),
+  };
+}
+
+function extractResponsesReasoningItems(
+  replayState: unknown,
+): readonly OpenAiResponsesReasoningItem[] {
+  if (!isRecord(replayState)) return [];
+  const payload = isRecord(replayState.response) ? replayState.response : replayState;
+  if (payload.protocol !== 'openai/responses' || !Array.isArray(payload.reasoningItems)) {
+    return [];
+  }
+  const out: OpenAiResponsesReasoningItem[] = [];
+  for (const item of payload.reasoningItems) {
+    const normalized = normalizeReasoningItem(item);
+    if (normalized !== null) out.push(normalized);
+  }
+  return out;
+}
 
 function encodeInputParts(parts: readonly DriverContentPart[]): Array<
   | { type: 'input_text'; text: string }
@@ -52,7 +97,10 @@ function encodeInputParts(parts: readonly DriverContentPart[]): Array<
   return out;
 }
 
-function encodeMessages(messages: readonly DriverMessage[]): {
+function encodeMessages(
+  messages: readonly DriverMessage[],
+  statelessReasoningSummary = false,
+): {
   readonly instructions: string;
   readonly input: unknown[];
 } {
@@ -74,6 +122,18 @@ function encodeMessages(messages: readonly DriverMessage[]): {
     }
 
     if (msg.role === 'assistant') {
+      if (!statelessReasoningSummary) {
+        for (const reasoningItem of extractResponsesReasoningItems(msg.replayState)) {
+          input.push({
+            type: 'reasoning',
+            ...(reasoningItem.id !== undefined ? { id: reasoningItem.id } : {}),
+            ...(reasoningItem.encrypted_content !== undefined
+              ? { encrypted_content: reasoningItem.encrypted_content }
+              : {}),
+            summary: reasoningItem.summary,
+          });
+        }
+      }
       if (msg.text !== '') {
         input.push({
           type: 'message',
@@ -147,8 +207,29 @@ function parseResponsesUsage(raw: unknown): NormalizedUsage | null {
 class OpenAiResponsesStreamParser implements DriverStreamParser {
   private readonly slotByOutputIndex = new Map<number, number>();
   private readonly slotByItemId = new Map<string, number>();
+  private readonly reasoningItems: OpenAiResponsesReasoningItem[] = [];
+  private readonly seenReasoningIds = new Set<string>();
   private nextSlot = 0;
   private sawFunctionCall = false;
+
+  private recordReasoningItem(raw: unknown): void {
+    const normalized = normalizeReasoningItem(raw);
+    if (normalized === null) return;
+    if (normalized.id !== undefined) {
+      if (this.seenReasoningIds.has(normalized.id)) return;
+      this.seenReasoningIds.add(normalized.id);
+    }
+    this.reasoningItems.push(normalized);
+  }
+
+  private buildReplayState(): OpenAiResponsesReplayPayload | undefined {
+    const useful = this.reasoningItems.filter(
+      (item) => item.encrypted_content !== undefined || item.id !== undefined,
+    );
+    return useful.length > 0
+      ? { protocol: 'openai/responses', reasoningItems: useful }
+      : undefined;
+  }
 
   push(event: SseEvent): DriverStreamEvent[] {
     let parsed: unknown;
@@ -217,8 +298,18 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
       return [];
     }
 
+    if (type === 'response.output_item.done') {
+      this.recordReasoningItem(parsed.item);
+      return [];
+    }
+
     if (type === 'response.completed' || type === 'response.incomplete') {
       const responseRec = isRecord(parsed.response) ? parsed.response : null;
+      if (Array.isArray(responseRec?.output)) {
+        for (const outItem of responseRec.output) {
+          this.recordReasoningItem(outItem);
+        }
+      }
       const out: DriverStreamEvent[] = [];
       const usage = parseResponsesUsage(responseRec?.usage);
       if (usage !== null) {
@@ -234,7 +325,12 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
           : this.sawFunctionCall
             ? 'tool-calls'
             : 'stop';
-      out.push({ kind: 'finish', reason });
+      const replayState = this.buildReplayState();
+      out.push({
+        kind: 'finish',
+        reason,
+        ...(replayState !== undefined ? { replayState } : {}),
+      });
       return out;
     }
 
@@ -250,7 +346,8 @@ export const openAiResponsesDriver: ProtocolDriver = {
   protocol: 'openai/responses',
 
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
-    const { instructions, input: wireInput } = encodeMessages(input.messages);
+    const statelessSummary = input.statelessReasoningSummary === true;
+    const { instructions, input: wireInput } = encodeMessages(input.messages, statelessSummary);
     const body: Record<string, unknown> = {};
 
     if (input.modelParams !== undefined) {
@@ -264,6 +361,11 @@ export const openAiResponsesDriver: ProtocolDriver = {
     body.model = input.model;
     body.input = wireInput;
     body.stream = true;
+    body.store = false;
+
+    if (input.sessionId !== undefined && input.sessionId !== '' && body.prompt_cache_key === undefined) {
+      body.prompt_cache_key = input.sessionId;
+    }
 
     if (instructions !== '') {
       body.instructions = instructions;
@@ -285,8 +387,21 @@ export const openAiResponsesDriver: ProtocolDriver = {
       body.temperature = input.temperature;
     }
 
-    if (input.isReasoning && input.reasoningEffort !== undefined) {
-      body.reasoning = { effort: input.reasoningEffort, summary: 'auto' };
+    if (input.isReasoning) {
+      if (statelessSummary) {
+        if (input.reasoningEffort !== undefined) {
+          body.reasoning = { effort: input.reasoningEffort };
+        }
+      } else {
+        if (input.reasoningEffort !== undefined) {
+          body.reasoning = { effort: input.reasoningEffort, summary: 'auto' };
+        }
+        const existingInclude = Array.isArray(body.include) ? [...body.include] : [];
+        if (!existingInclude.includes('reasoning.encrypted_content')) {
+          existingInclude.push('reasoning.encrypted_content');
+        }
+        body.include = existingInclude;
+      }
     }
 
     return {

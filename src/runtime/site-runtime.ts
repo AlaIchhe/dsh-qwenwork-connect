@@ -262,6 +262,10 @@ export class SiteRuntime {
     return this.allModels().find((m) => m.id === modelId);
   }
 
+  subtaskRoute(purpose: string) {
+    return this.catalogSnapshot?.subtaskRouting[purpose];
+  }
+
   hasCatalogLoaded(): boolean {
     return this.catalogSnapshot !== null;
   }

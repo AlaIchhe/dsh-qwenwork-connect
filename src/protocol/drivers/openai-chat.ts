@@ -36,6 +36,7 @@ type OpenAiContentPart =
 interface OpenAiWireMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | OpenAiContentPart[];
+  reasoning_content?: string;
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
@@ -74,6 +75,9 @@ function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[]
         out.push({
           role: 'assistant',
           content: msg.text,
+          ...(msg.reasoning !== undefined && msg.reasoning !== ''
+            ? { reasoning_content: msg.reasoning }
+            : {}),
           tool_calls: msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
@@ -271,6 +275,9 @@ export const openAiChatDriver: ProtocolDriver = {
     body.messages = encodeMessages(input.messages);
     body.stream = true;
     body.stream_options = { include_usage: true };
+    if (input.sessionId !== undefined && input.sessionId !== '' && body.prompt_cache_key === undefined) {
+      body.prompt_cache_key = input.sessionId;
+    }
 
     if (input.tools.length > 0) {
       body.tools = input.tools.map((tool) => ({

@@ -14,6 +14,7 @@ import { SiteRuntime } from '../runtime/site-runtime.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
 import { QwenWorkLlmAdapter } from './adapter.js';
+import { registerQwenWorkCommand } from './commands.js';
 import { Config, readPluginConfig } from './config.js';
 import { DshCredentialStore } from './dsh-credential-store.js';
 import type {
@@ -25,6 +26,7 @@ import type {
 import { registerPluginRoutes } from './routes.js';
 import { installStallGuard } from './stall-guard.js';
 import { DebugTracer } from './trace.js';
+import { registerQwenWorkWebSearch } from './web-search-provider.js';
 
 export const name = PLUGIN_CORDIS_NAME;
 export const inject = ['llm'] as const;
@@ -156,6 +158,19 @@ export function apply(ctx: HostContext, config?: unknown): void {
     });
   });
 
+  if (runtimes.size > 0) {
+    ctx.inject(['web'], (webCtx) => {
+      registerQwenWorkWebSearch(webCtx, runtimes, ctx.logger);
+    });
+    ctx.inject(['commands'], (cmdCtx) => {
+      registerQwenWorkCommand(cmdCtx, {
+        runtimes,
+        onModelsChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
+        logger: ctx.logger,
+      });
+    });
+  }
+
   if (providers.length > 0) {
     try {
       const disposeGuard = installStallGuard(ctx, {
@@ -177,6 +192,14 @@ export {
   installStallGuard,
 };
 export { createPluginRoutesHandler } from './routes.js';
+export {
+  QWENWORK_WEB_SEARCH_PROVIDER_ID,
+  createQwenWorkWebSearchProvider,
+} from './web-search-provider.js';
+export {
+  QWENWORK_COMMAND_NAME,
+  createQwenWorkCommand,
+} from './commands.js';
 export {
   SETTINGS_BOUNDS,
   defaultSettingsSnapshot,

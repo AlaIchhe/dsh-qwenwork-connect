@@ -76,6 +76,8 @@ export interface ModelCatalogEntry {
   readonly isDefault?: boolean;
   readonly isFrontier?: boolean;
   readonly isNew?: boolean;
+  readonly statelessReasoningSummary?: boolean;
+  readonly showZeroPriceFactor?: boolean;
   readonly tags: readonly string[];
 }
 
@@ -200,6 +202,24 @@ export function formatModelDisplayName(entry: ModelCatalogEntry): string {
   if (entry.isDefault === true) parts.push('默认');
   if (entry.isNew === true) parts.push('新');
   return parts.join(' · ');
+}
+
+export interface ResolvedModelBadge {
+  readonly text: string;
+  readonly tone: 'neutral' | 'info' | 'success' | 'warning';
+}
+
+export function resolveModelBadge(entry: ModelCatalogEntry): ResolvedModelBadge | undefined {
+  if (entry.promotion?.active && entry.promotion.badge) {
+    return { text: entry.promotion.badge, tone: 'success' };
+  }
+  if (entry.billingRate === 0 && entry.showZeroPriceFactor !== false) {
+    return { text: '免费', tone: 'success' };
+  }
+  if (entry.isNew === true) {
+    return { text: 'New', tone: 'info' };
+  }
+  return undefined;
 }
 
 export function describeModel(entry: ModelCatalogEntry, contextWindowOverride?: number): string {

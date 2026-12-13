@@ -17,6 +17,8 @@ import {
   type ContentBlock,
   type GenerateOptions,
   type ImageBlock,
+  type LlmImageRequestPrice,
+  type LlmImageRequestPricing,
   type RequestMessage,
   type ToolSchema,
 } from '@deepseek-ai/dsh-llm';
@@ -69,6 +71,69 @@ export function buildImageRequestTarget(
   };
 }
 
+/**
+ * Estimate provider visual tokens for a retained image at its request-target dimensions
+ * (~750 pixels/token, matching Anthropic / Qwen-VL / Gemini patch budgets).
+ */
+export function estimateImageVisualTokens(width: number, height: number): number {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  return Math.max(85, Math.ceil((w * h) / 750));
+}
+
+/**
+ * Synchronous request-image pricing consumed by DSH `TokenMeter` via
+ * `LlmAdapter.imageRequestPricing()`. Performs zero I/O.
+ */
+export function createImageRequestPricing(params: {
+  readonly isVl: boolean;
+  readonly budget: ImageBudgetConfig;
+  readonly attachments?: OptionalAttachmentsService;
+  readonly fsService?: OptionalFsService;
+}): LlmImageRequestPricing {
+  const { isVl, budget, attachments, fsService } = params;
+
+  const resolveAccess = (ref: ImageAttachmentRef) => {
+    if (attachments === undefined) return undefined;
+    try {
+      const mapHostPath = fsService?.processPathFromHostPath
+        ? (hostPath: string) => fsService.processPathFromHostPath!(hostPath)
+        : () => undefined;
+      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref as never);
+    } catch {
+      return undefined;
+    }
+  };
+
+  return {
+    priceImages(images: readonly ImageBlock[]): readonly LlmImageRequestPrice[] {
+      return images.map((block) => {
+        if (block.offloaded === true) {
+          return {
+            visualTokens: 0,
+            text: offloadedImageText(block.attachment, resolveAccess(block.attachment)),
+          };
+        }
+        if (!isVl) {
+          return {
+            visualTokens: 0,
+            text: textOnlyImageText(block.attachment),
+          };
+        }
+        const target = buildImageRequestTarget(block.attachment, budget);
+        return {
+          visualTokens: estimateImageVisualTokens(target.width, target.height),
+          text: requestImageHandleText(
+            block.attachment,
+            { width: target.width, height: target.height },
+            resolveAccess(block.attachment),
+          ),
+        };
+      });
+    },
+  };
+}
+
 function attachmentKey(ref: ImageAttachmentRef): string {
   return String(ref.attachmentId);
 }
@@ -104,7 +169,9 @@ export async function serializeRequestMessages(params: {
       const mapHostPath = fsService?.processPathFromHostPath
         ? (hostPath: string) => fsService.processPathFromHostPath!(hostPath)
         : () => undefined;
-      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref);
+      // `as never` on both arguments: structural optional-peer seam vs DSH 0.3.0
+      // branded `ImageAttachmentRef.attachmentId` (identity string at runtime).
+      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref as never);
     } catch {
       return undefined;
     }
@@ -174,9 +241,11 @@ export async function serializeRequestMessages(params: {
 
     if (message.role === 'assistant') {
       const textParts: string[] = [];
+      const reasoningParts: string[] = [];
       const toolCalls: DriverToolCall[] = [];
       for (const block of message.content) {
         if (block.type === 'text') textParts.push(block.text);
+        else if (block.type === 'reasoning') reasoningParts.push(block.text);
         else if (block.type === 'tool-call') {
           toolCalls.push({
             id: String(block.id),
@@ -186,6 +255,7 @@ export async function serializeRequestMessages(params: {
         }
       }
       const text = textParts.join('');
+      const reasoning = reasoningParts.join('');
       const replayState =
         message.source !== undefined && 'replayState' in message.source
           ? message.source.replayState
@@ -194,6 +264,7 @@ export async function serializeRequestMessages(params: {
         out.push({
           role: 'assistant',
           text,
+          ...(reasoning !== '' ? { reasoning } : {}),
           toolCalls,
           ...(replayState !== undefined ? { replayState } : {}),
         });

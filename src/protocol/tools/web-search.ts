@@ -11,11 +11,11 @@ export const MAAS_WEB_SEARCH_PATH = '/v1/tools/web-search';
 
 export type WebSearchTimeRange = 'day' | 'week' | 'month' | 'year';
 
-const RECENCY_BY_RANGE: Readonly<Record<WebSearchTimeRange, string>> = Object.freeze({
+// QwenWork 2.5.2 MaaS `/v1/tools/web-search` accepts oneDay | oneWeek | oneMonth.
+const RECENCY_BY_RANGE: Readonly<Partial<Record<WebSearchTimeRange, string>>> = Object.freeze({
   day: 'oneDay',
   week: 'oneWeek',
   month: 'oneMonth',
-  year: 'oneYear',
 });
 
 export interface WebSearchResultItem {
@@ -25,6 +25,7 @@ export interface WebSearchResultItem {
   readonly snippet?: string;
   readonly publishedAt?: string;
   readonly siteName?: string;
+  readonly score?: number;
   readonly rank: number;
 }
 
@@ -75,7 +76,9 @@ export async function runMaasWebSearch(options: {
       body: JSON.stringify({
         query,
         count,
-        ...(options.timeRange ? { recency: RECENCY_BY_RANGE[options.timeRange] } : {}),
+        ...(options.timeRange && RECENCY_BY_RANGE[options.timeRange] !== undefined
+          ? { recency: RECENCY_BY_RANGE[options.timeRange] }
+          : {}),
       }),
       signal,
     });
@@ -122,17 +125,19 @@ export async function runMaasWebSearch(options: {
     if (!isRecord(item)) continue;
     const itemUrl = asNonEmptyString(item.url);
     if (itemUrl === null) continue;
+    const content = asNonEmptyString(item.content) ?? asNonEmptyString(item.mainBody);
+    const snippet = asNonEmptyString(item.snippet);
+    const publishedAt = asNonEmptyString(item.published_at);
+    const siteName = asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name);
+    const score = typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : undefined;
     results.push({
       title: asNonEmptyString(item.title) ?? itemUrl,
       url: itemUrl,
-      ...(asNonEmptyString(item.content) ? { content: asNonEmptyString(item.content)! } : {}),
-      ...(asNonEmptyString(item.snippet) ? { snippet: asNonEmptyString(item.snippet)! } : {}),
-      ...(asNonEmptyString(item.published_at)
-        ? { publishedAt: asNonEmptyString(item.published_at)! }
-        : {}),
-      ...(asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name)
-        ? { siteName: (asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name))! }
-        : {}),
+      ...(content !== null ? { content } : {}),
+      ...(snippet !== null ? { snippet } : {}),
+      ...(publishedAt !== null ? { publishedAt } : {}),
+      ...(siteName !== null ? { siteName } : {}),
+      ...(score !== undefined ? { score } : {}),
       rank: results.length,
     });
     if (results.length >= maxResults) break;

@@ -17,6 +17,7 @@ import {
   resolveRetryPolicy,
   type FinishReason,
   type GenerateOptions,
+  type LlmImageRequestPricing,
   type LlmModelInfo,
   type LlmModelReasoningInfo,
   type LlmProviderInfo,
@@ -29,10 +30,12 @@ import {
 import type { DriverFinishReason, NormalizedUsage } from '../protocol/drivers/types.js';
 import {
   classifyUpstreamFailure,
+  dshFailureCode,
   isQwenError,
   parseRetryAfterHeader,
   parseUpstreamErrorText,
   redactSecrets,
+  type ClassifiedUpstreamFailure,
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
@@ -40,6 +43,7 @@ import {
   describeModel,
   formatModelDisplayName,
   normalizeReasoningEffort,
+  resolveModelBadge,
   resolveModelContextWindow,
   resolveModelReasoningOptions,
   type ModelCatalogEntry,
@@ -54,6 +58,7 @@ import type {
 } from './dsh-services.js';
 import {
   buildImageRequestTarget,
+  createImageRequestPricing,
   serializeRequestMessages,
   serializeToolSchemas,
 } from './image-pipeline.js';
@@ -68,6 +73,19 @@ const EFFORT_LABELS: Readonly<Record<ReasoningEffort, string>> = Object.freeze({
   xhigh: 'X-High',
   max: 'Max',
 });
+
+function upstreamLlmError(
+  failure: ClassifiedUpstreamFailure,
+  upstreamRequestId: string | undefined,
+): LlmError {
+  return new LlmError(failure.message, dshFailureCode(failure.llmCode), {
+    status: failure.status,
+    ...(failure.retryAfterMs !== undefined
+      ? { providerRetryAfterMs: failure.retryAfterMs }
+      : {}),
+    ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+  });
+}
 
 interface ResolvedCallContext {
   readonly runtime: SiteRuntime;
@@ -120,13 +138,17 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     if (!runtime.hasCatalogLoaded()) {
       await runtime.refreshCatalog(false);
     }
-    return runtime.visibleModels().map((entry) => ({
-      provider,
-      id: entry.id,
-      name: formatModelDisplayName(entry),
-      description: describeModel(entry),
-      inputModalities: entry.supportsImages ? ['text', 'image'] : ['text'],
-    }));
+    return runtime.visibleModels().map((entry) => {
+      const badge = resolveModelBadge(entry);
+      return {
+        provider,
+        id: entry.id,
+        name: formatModelDisplayName(entry),
+        description: describeModel(entry),
+        inputModalities: entry.supportsImages ? ['text', 'image'] : ['text'],
+        ...(badge !== undefined ? { badge } : {}),
+      };
+    });
   }
 
   override async resolveModel(
@@ -138,7 +160,24 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     return ctx.resolvedModel;
   }
 
-  imageRequestTarget(
+  override imageRequestPricing(
+    provider: string,
+    model: string,
+  ): LlmImageRequestPricing | undefined {
+    const siteId = siteIdOfProvider(provider);
+    const runtime = siteId !== undefined ? this.runtimes.get(siteId) : undefined;
+    if (runtime === undefined) return undefined;
+    const entry = runtime.findModel(model);
+    if (entry === undefined) return undefined;
+    return createImageRequestPricing({
+      isVl: entry.supportsImages,
+      budget: runtime.config().images,
+      attachments: this.getAttachments?.(),
+      fsService: this.getFs?.(),
+    });
+  }
+
+  override imageRequestTarget(
     provider: string,
     _model: string,
     image: ImageAttachmentRef,
@@ -304,19 +343,33 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     let thinkingChars = 0;
     let upstreamRequestId: string | undefined;
 
+    const titleSubtask =
+      options.purpose === 'session-title' ? runtime.subtaskRoute('title_generation') : undefined;
+    const effectiveProtocol = titleSubtask?.format ?? entry.format;
+    const effectiveModel = titleSubtask?.key ?? entry.id;
+    const effectiveIsReasoning = titleSubtask !== undefined ? false : entry.isReasoning;
+    const effectiveModelParams =
+      titleSubtask !== undefined
+        ? titleSubtask.requestOverrides
+        : entry.modelParams;
+
     try {
       const { response, requestId, events } = await runtime.openModelStream({
-        protocol: entry.format,
+        protocol: effectiveProtocol,
         input: {
-          model: entry.id,
+          model: effectiveModel,
           messages,
           tools,
-          isReasoning: entry.isReasoning,
-          reasoningEffort,
+          isReasoning: effectiveIsReasoning,
+          ...(effectiveIsReasoning && reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          sessionId,
+          ...(entry.statelessReasoningSummary === true && titleSubtask === undefined
+            ? { statelessReasoningSummary: true }
+            : {}),
           ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
           ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
           ...(options.stop !== undefined ? { stop: options.stop } : {}),
-          ...(entry.modelParams !== undefined ? { modelParams: entry.modelParams } : {}),
+          ...(effectiveModelParams !== undefined ? { modelParams: effectiveModelParams } : {}),
         },
         sessionId,
         taskType: options.purpose,
@@ -328,8 +381,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         onHeaders: (info) => {
           this.tracer?.record('upstream-headers', {
             siteId: runtime.siteId,
-            model: entry.id,
-            protocol: entry.format,
+            model: effectiveModel,
+            protocol: effectiveProtocol,
             maasBaseUrl: info.maasBaseUrl,
             path: info.path,
             status: info.status,
@@ -353,13 +406,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...parsed,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         });
-        throw new LlmError(failure.message, failure.llmCode, {
-          status: failure.status,
-          ...(failure.retryAfterMs !== undefined
-            ? { providerRetryAfterMs: failure.retryAfterMs }
-            : {}),
-          ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
-        });
+        throw upstreamLlmError(failure, upstreamRequestId);
       }
 
       let nextBlockIndex = 0;
@@ -400,13 +447,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (event.kind === 'error') {
           const afterOutput = outputChars > 0 || thinkingChars > 0 || toolBlocks.size > 0;
           const failure = classifyUpstreamFailure(event.error, { afterOutput });
-          throw new LlmError(failure.message, failure.llmCode, {
-            status: failure.status,
-            ...(failure.retryAfterMs !== undefined
-              ? { providerRetryAfterMs: failure.retryAfterMs }
-              : {}),
-            ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
-          });
+          throw upstreamLlmError(failure, upstreamRequestId);
         }
 
         if (event.kind === 'usage') {
