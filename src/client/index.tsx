@@ -28,10 +28,12 @@ interface ClientContext {
 
 function QwenWorkSectionIcon({ size }: SettingsSectionIconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true">
-      <circle cx="17.5" cy="17.5" r="8" stroke="currentColor" strokeWidth="4.2" />
-      <path d="M22.2 22.2L27.8 27.8" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" />
-      <circle cx="26.5" cy="9.5" r="2.2" fill="currentColor" />
+    <svg
+      width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true"
+      stroke="currentColor" strokeWidth="5.2" strokeLinecap="round"
+    >
+      <path d="M26.5 16C26.5 10.4 22.8 7 16.8 7S7 10.8 7 16.8S10.4 26.5 16 26.5" />
+      <path d="M17 17L28 28" />
     </svg>
   );
 }

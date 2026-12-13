@@ -41,6 +41,11 @@
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
+    "docs/*.md",
+    "docs/assets/login.webp",
+    "docs/assets/models.webp",
+    "docs/assets/preferences.webp",
     "LICENSE",
     "THIRD-PARTY-NOTICES.md"
   ],

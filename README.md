@@ -1,130 +1,161 @@
-# dsh-qwenwork-connect (v2.2.0)
+<p align="center">
+  <img src="./icon.svg" width="104" height="104" alt="">
+</p>
+<h1 align="center">QwenWork Connect</h1>
+<p align="center"><strong>在 DeepSeek Harness 中使用你的千问办公账号</strong></p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/dsh-qwenwork-connect"><img alt="npm 版本" src="https://img.shields.io/npm/v/dsh-qwenwork-connect?color=665BD6"></a>
+  <a href="./package.json"><img alt="Node.js 版本要求" src="https://img.shields.io/node/v/dsh-qwenwork-connect"></a>
+  <a href="https://github.com/AlaIchhe/dsh-qwenwork-connect/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AlaIchhe/dsh-qwenwork-connect/actions/workflows/ci.yml/badge.svg?branch=master"></a>
+  <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-278A82"></a>
+</p>
+<p align="center">
+  <a href="#快速开始">快速开始</a> · <a href="#界面预览">界面预览</a> · <a href="#日常使用">日常使用</a> · <a href="#常见问题">常见问题</a> · <a href="./docs/configuration.md">配置参考</a> · <a href="./CHANGELOG.md">更新日志</a>
+</p>
 
-将千问办公（**QwenWork 2.5.2**）以**原生 DSH `LlmAdapter`** 方式接入 DeepSeek Harness（DSH `0.2.3+` / `0.3.0+`）的模型提供方插件。
-
-完整采用 QwenWork 2.5.2 官方协议栈，**彻底移除 1.x COSY 签名、变体编码与历史兼容回退代码**，原生直连 MaaS 四协议网关（Anthropic Messages / OpenAI Chat Completions / OpenAI Responses / Gemini GenerateContent）。
-
-| 站点 | 网关 | provider id | 模型选择器分组 |
-| --- | --- | --- | --- |
-| 国内版 `.cn` | `gateway.qwenwork.cn` | `qwenwork` | QwenWork |
-| 国际版 `.ai` | `gateway.qwenwork.ai` | `qwenwork-intl` | QwenWork Global |
-
----
-
-## v2.2.0 变更摘要
-
-v2.2.0 是对齐 **DSH `0.3.0-rc.1` / React 19** 与 **QwenWork `2.5.2-26120904`** 的适配版本，无破坏性配置变更，升级后原有站点登录态、凭据与设置项全部沿用。
-
-- **DSH 0.3.0 / React 19**：`dsh-provider-ui` 升级至 `^0.3.0`（移除 `setPortalRequire` / `__setOptionalRequire` 垫片，改用 `useDocumentPortal()` / `useDocumentViewport()`）；`peerDependencies` 统一放宽为 `>=0.2.x <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`，并新增 `engines.dsh` 声明与可选 peer `dsh-web` / `dsh-commands`。
-- **路由准入**：移除 0.2.2 时代 `ctx.connection.admit` 兜底，完全依赖 DSH `0.2.3+` `WebServer` 的 `webserver/authorize`（仅放行 `owner` peer）。
-- **思考回放保真**：Anthropic 侧新增 `thinking` / `signature` / `redacted_thinking` 与按模型的 `anthropic-beta` 声明、滑窗双缓存断点；Responses 侧新增 `reasoning.encrypted_content` 与条目 ID 保真回放、`store: false` + `prompt_cache_key`；Chat 侧补齐多轮 `reasoning_content` 回放。
-- **错误码细分**：新增 DSH 内置码映射（`SERVER` / `CONTEXT_WINDOW_EXCEEDED`），并把 HTTP `402` 与额度类错误从 `RATE_LIMIT` 拆分为独立的 `QUOTA`，避免无意义重试。
-- **原生生态接入**：`ctx.web.registerSearchProvider`（`qwenwork-web-search`）、`/qwenwork` 斜杠命令、`LlmModelInfo.badge` 促销徽标、同步视觉 token 计量（`imageRequestPricing`）与 `session-title` 的 `subtask_routing` 轻量模型路由。
-- **客户端指纹**：请求头指纹同步至 QwenWork `2.5.2-26120904`。
-
----
-
-## v2.0.0 架构特性
-
-- **T1 → T2 两级令牌体系（`MaasSessionBroker`）**：使用宿主 OAuth `device_token`（T1）通过 `POST /api/desktop-sessions` 签发会话级 MaaS Bearer 令牌（T2），在 `ttl_ms / 2` 自动通过 `POST {maasBase}/v1/access-tokens/exchange` 续签，遇到 401 按 `credentialId` 精准失效重签。
-- **`chat-modes-v2` 严格动态目录**：通过 `GET /api/desktop/chat-modes` 直接获取全量模型列表及其协议（`format`）、思考策略（`thinking_policy` / `thinking_config`）、上下文窗口配置（`context_config`）、闲时促销徽标与 `subtask_routing`，移除所有硬编码静态模型表。
-- **原生四协议驱动（零 COSY、零本地回环代理）**：
-  - `anthropic/messages` → `/v1/messages`（+ `/v1/messages/count_tokens`）：支持原生 `cache_control: { type: "ephemeral" }` 滑动窗口双缓存断点、`anthropic-beta` 按模型能力声明（交错思考 / effort / Claude 细粒度工具流）、自适应思考（`display: "summarized"`）+ `ReplayEnvelope` 思考签名与 `redacted_thinking` 无损回放、原生多模态图片块。
-  - `openai/chat-completions` → `/v1/chat/completions`：支持 `prompt_cache_key`、工具调用多轮 `reasoning_content` 回放、`reasoning_effort`、`stream_options.include_usage` 与模型 `model_params` 透传。
-  - `openai/responses` → `/v1/responses`（+ `/v1/responses/compact`）：支持 `store: false`、`prompt_cache_key`、`reasoning.encrypted_content` + `ReplayEnvelope` 思考项 ID 保真回放与 `statelessReasoningSummary` 开关。
-  - `gemini` → `/v1/contents`：支持 Gemini GenerateContent 原生流式输出、OpenAPI 工具 Schema 转换、`thinkingConfig`（2.5 `thinkingBudget` / 3+ `thinkingLevel`）与基于 DSH `ReplayEnvelope` 的 `thoughtSignature` 多轮无损回放。
-- **DSH 0.3.0 原生生态集成**：
-  - 支持 DSH `0.3.0` 与 React 19 客户端（`dsh-provider-ui@0.3.0`、`useDocumentPortal` / `useDocumentViewport` 与 `settings.section.icon`）；
-  - 接入 DSH 原生联网搜索注册表（`ctx.web.registerSearchProvider` → `qwenwork-web-search`，复用已登录站点 T2 令牌调用 `/v1/tools/web-search`）；
-  - 接入 `/qwenwork` 斜杠命令（`status` / `refresh` / `ping` / `help`）、模型选择器原生 `LlmModelInfo.badge`、同步视觉 token 计量（`imageRequestPricing`）、`session-title` 的 `subtask_routing` 轻量模型路由，以及细粒度 `QUOTA` / `SERVER` / `CONTEXT_WINDOW_EXCEEDED` 内置错误码映射。
-- **鉴权与身份能力**：
-  - 支持浏览器 PKCE Device Flow 与无头 Personal Access Token（`POST /api/v1/jobToken/exchange`）两种登录方式；
-  - `POST /api/v1/deviceToken/refresh` 对齐 `target` / `team_id` / `client_id` / `redirect_uri`；
-  - 支持个人/企业多身份查询与热切换（`GET /api/v1/adapter/auth/identities`、`POST /api/v1/adapter/auth/switch`）；
-  - 本机凭据文件读取强制 `lstat` 单链接普通文件校验，防止符号链接/硬链接替换；
-  - 插件路由鉴权完全依赖 DSH `0.2.3+` `WebServer` 的 `webserver/authorize` 统一拦截，并仅放行 `owner` peer。
-- **完整账务与可观测性**：基于 `/api/v1/adapter/user/account-context`、`/api/v1/adapter/user/wallets` 与 `/api/v1/adapter/biz/settings/enterprise/quota` 展示总余额、三桶钱包（每日/每月/长期）与企业下次重置时间，内置 `/algo/api/v1/ping` 与 MaaS 连通性探活。
-
----
+QwenWork Connect 是 DeepSeek Harness（DSH）的第三方模型插件。登录千问办公国内版或国际版后，直接在 DSH 的模型选择器里选模型，在输入框旁查看剩余积分。无需手填模型 ID，也不用另起本地代理。
 
 ## 快速开始
 
-### 1. 安装
+### 1. 准备环境
 
-```bash
+准备一个有可用模型和额度的千问办公账号。以下步骤以 DSH Web 为例。
+
+| 环境 | 插件支持范围 |
+| --- | --- |
+| DSH | 0.2.x 从 `0.2.3-alpha.1` 起，或 0.3.x 从 `0.3.0-rc.1` 起，详见 [版本声明](./package.json) |
+| Node.js | 22.x 从 `22.19.0` 起，或 `24.0.0` 及以上（不含 23.x） |
+
+> **从其他插件迁移？** 如果已经启用了注册 `qwenwork` 或 `qwenwork-intl` 的插件（如 `dsh-qwenwork-connector`），请先停用，避免重复注册。
+
+### 2. 安装插件
+
+在运行 DSH 的机器上，安装到 `web` 配置中：
+
+```sh
 dsh plugin --profile web add dsh-qwenwork-connect
 ```
 
-### 2. 登录与 CLI 管理
+按命令输出的提示完成加载，再打开 DSH Web。如果你使用其他 profile，请把 `web` 换成实际名称。
 
-```bash
-# 浏览器 Device Flow 登录
-npx dsh-qwenwork-connect login
-npx dsh-qwenwork-connect login --site intl
+### 3. 在 DSH 中登录
 
-# 无头 Personal Access Token (PAT) 登录
-npx dsh-qwenwork-connect login --pat <your-pat>
+打开 **设置 → 千问办公 → 账号与额度**，选择账号所在的站点，点击 **浏览器登录**。在新页面完成授权后，回到 DSH 确认面板显示「已登录」和账号名称。
 
-# 查看账号、三桶钱包与 chat-modes-v2 模型数
-npx dsh-qwenwork-connect status
+如果浏览器拦截了弹窗，点击面板中显示的授权链接。已有个人访问令牌（PAT）？也可以将它粘贴到面板的专用输入框，再点击 **PAT 登录**。两种方式任选一种，无需运行 CLI。
 
-# 查看 / 切换个人与企业团队身份
-npx dsh-qwenwork-connect identities
-npx dsh-qwenwork-connect switch --target c
-npx dsh-qwenwork-connect switch --target biz --team <team-id>
+### 4. 选择模型，发送第一条消息
 
-# 网关与 MaaS 连通性探测
-npx dsh-qwenwork-connect ping
+打开 **千问办公 → 模型**，确认至少有一个模型已启用。回到对话，在模型选择器中找到对应分组：
 
-# 退出登录
-npx dsh-qwenwork-connect logout
+| 登录站点 | 模型选择器分组 | 命令中的站点参数 |
+| --- | --- | --- |
+| 国内版 `.cn` | **QwenWork** | `cn` |
+| 国际版 `.ai` | **QwenWork Global** | `intl` |
+
+选中一个模型，发送「请用一句话介绍你能做什么」。收到回复即表示这次对话已接通。模型和额度由千问办公提供，实际可用范围取决于站点、账号和当前身份。
+
+## 界面预览
+
+在 **账号与额度** 右上角选择站点。下图以国际版为例，国内版的登录步骤相同。
+
+![千问办公国际版：浏览器登录和 PAT 登录入口](./docs/assets/login.webp)
+
+<details>
+<summary>模型管理：搜索模型、查看能力标签和调整开关</summary>
+
+![国内版模型列表，显示上下文窗口、图片支持、计费倍率和启用状态](./docs/assets/models.webp)
+
+截图中的模型、倍率和促销标记仅为示例，以当前账号刷新后的列表为准。
+
+</details>
+
+<details>
+<summary>高级设置：选择上下文窗口档位和管理自动续跑</summary>
+
+![对话偏好中的上下文窗口档位和自动续跑开关](./docs/assets/preferences.webp)
+
+对话偏好由两个站点共用，修改后点击 **保存设置**。
+
+</details>
+
+## 日常使用
+
+两个站点可以分别登录。**面板顶部的站点决定你正在管理哪个账号，对话使用的站点则由所选模型决定。**
+
+| 想做什么 | 在哪里操作 |
+| --- | --- |
+| 查看积分与消耗 | 选中千问办公模型后，在输入框旁查看余额。**账号与额度** 会按上游返回的内容列出每日、每月、长期积分和下次重置时间。 |
+| 切换个人或企业身份 | 在 **账号与额度 → 切换身份** 点击 **加载身份列表**，选择可用身份。切换后再确认当前额度和模型。 |
+| 只保留常用模型 | 在 **模型** 中按名称或 ID 搜索，停用后该模型会从选择器中隐藏。面板会保留至少一个已启用的模型。 |
+| 发送图片 | 选择标有 `VL` 的模型。图片大小、数量及像素限制见 [配置参考](./docs/configuration.md)。 |
+| 比较响应速度 | 有对话样本后，在 **账号与额度 → 上游速度** 查看首 token 延迟和输出速率。 |
+| 调整长对话开销 | 在 **高级设置** 调低上下文窗口档位，仅对支持多档窗口的模型生效。 |
+| 管理自动续跑 | 在 **高级设置** 中开启或关闭「只说不做」自动续跑。模型表示要执行下一步、却未调用工具时，插件可自动提醒它继续。 |
+
+**联网搜索**：当 DSH 提供联网搜索服务时，插件会注册 `QwenWork Web Search`。搜索优先使用当前模型对应的已登录站点；如果没有匹配的登录记录，可能使用另一个已登录站点。对数据归属有要求时，请先确认登录的账号。
+
+## 快捷命令
+
+在提供命令服务的 DSH 会话中，可以直接输入以下命令。省略站点会查询所有已启用的站点。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/qwenwork status` | 查看登录状态、额度和已启用模型数 / 模型总数 |
+| `/qwenwork refresh cn` | 刷新国内版模型列表和账号信息 |
+| `/qwenwork ping intl` | 分别检查国际版网关延迟和模型服务（MaaS）是否就绪 |
+| `/qwenwork help` | 查看命令格式和选项 |
+
+在服务器终端管理账号？请看 [独立 CLI 与快捷命令](./docs/cli.md)。**CLI 用本地文件保存凭据；DSH 提供原生凭据服务时，两者不共享登录状态。**
+
+## 常见问题
+
+### 登录成功，为什么找不到模型？
+
+先确认登录站点和选择器分组对应，再到 **模型** 点击 **刷新**。如果列表有模型但选择器里没有，检查模型开关；如果列表为空，确认当前个人或企业身份有使用权限。列表由服务端动态下发，不存在所有账号通用的固定清单。
+
+### 终端显示已登录，DSH 仍提示登录？
+
+请在 DSH 的 **账号与额度** 中直接登录对应站点。独立 CLI 默认使用国内版；只有宿主没有提供凭据服务，并且双方使用同一份凭据文件时，文件登录状态才会共用。
+
+### 网关正常，为什么还不能对话？
+
+在 **账号与额度** 点击 **连通性探测**。如果显示「网关正常」但同时标有 `MaaS N/A`，说明这次探测没有取得可用的模型服务地址。用 `/qwenwork ping cn`（国际版用 `intl`）检查会话是否就绪，再核对当前身份和额度。探测本身不会让模型生成回复。
+
+### 为什么没有快捷命令或联网搜索？
+
+这两项分别依赖 DSH 的 `commands` 和 `web` 服务。未加载对应服务时，仍可用设置面板刷新模型和探测连通性。
+
+### 如何退出登录或调整数据共享？
+
+在 **账号与额度** 选中站点，点击 **退出登录** 并确认。该操作清除当前存储中该站点的凭据，不会同时清除另一套独立 CLI 凭据。
+
+模型请求会发送到千问办公服务。若账号提供数据共享选项，可在 **高级设置 → 账号隐私** 查看或修改。修改会立即同步到千问办公账号；由企业统一管理时只能查看。关闭共享不等于本地推理。
+
+仍有问题？请[提交 Issue](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues)，附上 DSH、Node.js 和插件版本、站点、复现步骤及脱敏后的报错。**请勿粘贴 PAT、授权链接、凭据文件或完整请求日志。**
+
+## 技术文档
+
+插件通过 DSH 原生 `LlmAdapter` 对接千问办公 MaaS。模型目录决定使用 Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 或 Gemini GenerateContent，无需手动选择协议。
+
+- [架构与请求流程](./docs/architecture.md) — 站点隔离、鉴权、模型目录、流式响应和多轮工具调用。
+- [配置参考](./docs/configuration.md) — 界面设置、底层配置、图片预算、超时与诊断。
+- [命令参考](./docs/cli.md) — 浏览器与 PAT 登录、身份切换、凭据位置及连通性检查。
+- [更新日志](./CHANGELOG.md) — 各版本变更与升级注意事项。
+
+## 开发与贡献
+
+克隆仓库后，在项目根目录运行：
+
+```sh
+npm ci
+npm run check
 ```
 
----
+检查依次执行 TypeScript 类型检查、构建、发布包校验和离线测试。欢迎提交 PR；涉及界面时请附脱敏截图，涉及协议或错误处理时请补充离线测试。
 
-## 插件配置（`cordis.patch.yml` / DSH 参数设置面板）
+## 致谢与许可
 
-所有运行参数均为 DSH `volatile` 字段，可在「插件 → 千问办公 → 高级设置」中热更新生效：
+感谢 `dsh-qwen-connect`、`dsh-qwenwork-connector`、`dsh-magpie-connect`、`magpie` 和 `@magpie-community/opencode-qoder-auth` 的作者与贡献者。代码来源和版权声明见 [第三方声明](./THIRD-PARTY-NOTICES.md) 和 [MIT 许可证](./LICENSE)。
 
-```yaml
-- id: llm-qwenwork
-  name: dsh-qwenwork-connect
-  config:
-    enabledSites: [cn, intl]
-    disabledModels:
-      cn: []
-      intl: []
-    generation:
-      maxOutputTokens: 131072 # 0 = 不传上限由上游默认决定
-    images:
-      maxTotalBytes: 6291456
-      maxPerImageBytes: 1048576
-      maxImages: 32
-      pixelBudget: 4194304
-    timeouts:
-      headerMs: 180000
-      firstContentMs: 90000
-      idleMs: 300000
-    vpc:
-      caCertPath: ""
-      insecureTls: false
-    stallGuard:
-      enabled: true
-      maxContinues: 2
-    debugTrace:
-      enabled: false
-      logPath: ""
-```
-
----
-
-## 本地开发与验证
-
-```bash
-npm install
-npm run check   # tsc --noEmit && node scripts/build.mjs && node scripts/verify-repo.mjs && node --test tests/*.test.mjs
-```
-
-## License
-
-MIT
+本项目由社区独立维护，并非千问办公或 DeepSeek 官方产品。请遵守所用服务的条款和组织的数据使用要求。

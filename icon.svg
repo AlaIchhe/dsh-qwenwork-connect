@@ -1,15 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <title>QwenWork Connect</title>
   <defs>
-    <linearGradient id="qw-ring-grad" x1="7" y1="6" x2="29" y2="30" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4F6EF7" />
-      <stop offset="100%" stop-color="#7B52EC" />
+    <linearGradient id="qwc-loop" x1="8" y1="25" x2="23" y2="7" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8057DB" />
+      <stop offset="1" stop-color="#547BEB" />
     </linearGradient>
-    <mask id="qw-cutout">
-      <rect width="36" height="36" fill="#FFFFFF" />
-      <circle cx="17.5" cy="17.5" r="5.5" fill="#000000" />
-    </mask>
+    <linearGradient id="qwc-link" x1="17" y1="17" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#35C6C0" />
+      <stop offset="1" stop-color="#298DDB" />
+    </linearGradient>
   </defs>
-  <circle cx="17.5" cy="17.5" r="10.5" fill="url(#qw-ring-grad)" mask="url(#qw-cutout)" />
-  <path d="M22.2 22.2L27.8 27.8" stroke="#7B52EC" stroke-width="3.2" stroke-linecap="round" />
-  <circle cx="26.5" cy="9.5" r="2.2" fill="#4F6EF7" />
+  <g stroke-width="5.2" stroke-linecap="round">
+    <path d="M26.5 16C26.5 10.4 22.8 7 16.8 7S7 10.8 7 16.8S10.4 26.5 16 26.5" stroke="url(#qwc-loop)" />
+    <path d="M17 17L28 28" stroke="url(#qwc-link)" />
+  </g>
 </svg>
