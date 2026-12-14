@@ -33,7 +33,9 @@ export function isVpcEndpoint(origin: string): boolean {
 
 export function createSiteTransport(
   getTlsOptions: () => VpcTlsOptions,
-  baseFetch: typeof fetch = globalThis.fetch,
+  // Defaulted to a live lookup: a reference to globalThis.fetch taken here would be frozen at
+  // module-load time and would ignore any wrapper the host installs later.
+  baseFetch: typeof fetch = (...args) => globalThis.fetch(...args),
 ): SiteTransport {
   let cachedKey = '';
   let cachedDispatcher: UndiciAgentLike | null = null;

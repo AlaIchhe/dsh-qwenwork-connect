@@ -219,7 +219,9 @@ export class SiteRuntime {
 
     this.transport = createSiteTransport(
       (): VpcTlsOptions => this.config().vpc,
-      options.fetchImpl ?? globalThis.fetch,
+      // Looked up on every call: the host or another plugin may install a fetch wrapper after
+      // this runtime is constructed, and a reference captured here would bypass it permanently.
+      options.fetchImpl ?? ((...args) => globalThis.fetch(...args)),
     );
 
     this.sessionBroker = new MaasSessionBroker({

@@ -368,3 +368,50 @@ test('SiteRuntime falls back to still-valid token with cooldown on proactive ref
     runtime.dispose();
   }
 });
+
+test('SiteRuntime resolves globalThis.fetch per request, so a wrapper installed after construction still applies', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const token = fakeJwt({ user_id: 'u-1', iat: nowSec - 60, exp: nowSec + 12 * 3600 });
+  const store = createMemoryStore(
+    normalizeCredential({ token, refreshToken: 'rt-1', loginDeviceId: 'dev-1' }, 'cn'),
+  );
+  const seen = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    seen.push('construction-time');
+    return new Response('{}', { status: 500 });
+  };
+
+  let runtime;
+  try {
+    runtime = new SiteRuntime({
+      siteId: 'cn',
+      store,
+      rawConfig: () => ({}),
+      requestTimeoutMs: 5_000,
+    });
+    // Hosts may install their fetch wrapper after the plugin runtime already exists.
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.includes('/api/desktop/chat-modes')) {
+        return new Response(JSON.stringify({ schema_version: 2, catalog: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ errorCode: 'UNEXPECTED' }), { status: 404 });
+    };
+
+    await runtime.refreshCatalog(true);
+
+    assert.ok(
+      seen.some((entry) => entry.includes('/api/desktop/chat-modes')),
+      'expected the post-construction fetch wrapper to serve the catalog request',
+    );
+    assert.ok(
+      !seen.includes('construction-time'),
+      'expected no request to bypass the current globalThis.fetch',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime?.dispose();
+  }
+});
