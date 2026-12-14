@@ -1,9 +1,11 @@
 /**
- * Configurable auto-continue guard backed strictly by DSH `ctx.sessionProjections`.
+ * Auto-continue at the DSH 0.3 `agent/turn-stopping` boundary, using only
+ * committed session events folded through `ctx.sessionProjections`.
  */
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { z } from 'zod';
+import { isRecord } from '../protocol/http.js';
 import { readPluginConfig } from './config.js';
 import type {
   AgentLike,
@@ -17,45 +19,38 @@ import { detectStall } from './stall-detector.js';
 const STALL_PROJECTION_KEY = 'qwenwork.stallGuard';
 const STALL_STEER_SOURCE_KIND = 'qwenwork-stall-continue';
 
-export interface StallProjectionState {
-  readonly stopped: boolean;
-  readonly currentTurn: number | null;
-  readonly sessionContinues: number;
-  readonly lastTurn: number | null;
-  readonly lastTurnContinues: number;
-  readonly lastAssistant: {
-    readonly turn: number | null;
-    readonly provider: string | null;
-    readonly text: string;
-    readonly toolCallCount: number;
-  } | null;
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    [STALL_STEER_SOURCE_KIND]: { kind: typeof STALL_STEER_SOURCE_KIND };
+  }
 }
 
+// Keep just the candidate provider, not the assistant transcript, in checkpoints.
 const StallProjectionStateSchema = z.object({
-  stopped: z.boolean(),
-  currentTurn: z.number().nullable(),
-  sessionContinues: z.number(),
-  lastTurn: z.number().nullable(),
-  lastTurnContinues: z.number(),
-  lastAssistant: z
-    .object({
-      turn: z.number().nullable(),
-      provider: z.string().nullable(),
-      text: z.string(),
-      toolCallCount: z.number(),
-    })
-    .nullable(),
+  turn: z.number().nullable(),
+  continues: z.number(),
+  stalledProvider: z.string().nullable(),
 });
 
+export type StallProjectionState = Readonly<z.infer<typeof StallProjectionStateSchema>>;
+
 function initStallProjection(): StallProjectionState {
-  return {
-    stopped: false,
-    currentTurn: null,
-    sessionContinues: 0,
-    lastTurn: null,
-    lastTurnContinues: 0,
-    lastAssistant: null,
-  };
+  return { turn: null, continues: 0, stalledProvider: null };
+}
+
+function stalledProviderOf(message: unknown): string | null {
+  if (!isRecord(message) || !Array.isArray(message.content)) return null;
+  const source = message.source;
+  const provider = isRecord(source) ? source.provider : undefined;
+  if (typeof provider !== 'string') return null;
+  const parts: string[] = [];
+  let toolCalls = 0;
+  for (const block of message.content) {
+    if (!isRecord(block)) continue;
+    if (block.type === 'tool-call') toolCalls += 1;
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+  }
+  return detectStall(parts.join(''), toolCalls).stalled ? provider : null;
 }
 
 function foldStallEvent(
@@ -66,63 +61,51 @@ function foldStallEvent(
   if (!data) return state;
 
   if (event.type === 'turn/start') {
-    if (typeof data.turn !== 'number' || data.turn === state.currentTurn) return state;
-    return {
-      ...state,
-      stopped: false,
-      currentTurn: data.turn,
-    };
+    if (typeof data.turn !== 'number' || data.turn === state.turn) return state;
+    return { ...state, turn: data.turn, stalledProvider: null };
   }
 
-  if (event.type === 'message/user') {
-    const source =
-      typeof data.source === 'object' && data.source !== null
-        ? (data.source as Record<string, unknown>)
-        : null;
-    if (source?.kind === STALL_STEER_SOURCE_KIND) {
-      const sameTurn = state.lastTurn === state.currentTurn;
-      return {
-        ...state,
-        sessionContinues: state.sessionContinues + 1,
-        lastTurn: state.currentTurn,
-        lastTurnContinues: sameTurn ? state.lastTurnContinues + 1 : 1,
-      };
-    }
-    return {
-      ...state,
-      stopped: false,
-      lastTurnContinues: 0,
-    };
+  if (event.type === 'user/message') {
+    // Only real user input resets the chain; synthetic reminders do not replenish budget.
+    const kind = isRecord(data.source) ? data.source.kind : undefined;
+    const continues =
+      kind === 'user'
+        ? 0
+        : kind === STALL_STEER_SOURCE_KIND
+          ? state.continues + 1
+          : state.continues;
+    return state.stalledProvider === null && continues === state.continues
+      ? state
+      : { ...state, continues, stalledProvider: null };
   }
 
-  if (event.type === 'message/assistant') {
-    const content = Array.isArray(data.content) ? data.content : [];
-    const textParts: string[] = [];
-    let toolCallCount = 0;
-    for (const block of content) {
-      if (typeof block !== 'object' || block === null) continue;
-      const rec = block as Record<string, unknown>;
-      if (rec.type === 'text' && typeof rec.text === 'string') textParts.push(rec.text);
-      else if (rec.type === 'tool-call') toolCallCount += 1;
-    }
-    const provider = typeof data.provider === 'string' ? data.provider : null;
-    return {
-      ...state,
-      lastAssistant: {
-        turn: state.currentTurn,
-        provider,
-        text: textParts.join(''),
-        toolCallCount,
-      },
-    };
+  if (state.turn === null || (data.turn !== undefined && data.turn !== state.turn)) {
+    return state;
   }
 
-  if (event.type === 'turn/abort' || event.type === 'turn/error') {
-    if (state.stopped) return state;
-    return { ...state, stopped: true };
+  if (event.type === 'turn/end' || event.type === 'turn/abort' || event.type === 'turn/error') {
+    return { ...state, turn: null, stalledProvider: null };
+  }
+
+  if (event.type === 'assistant/message') {
+    const provider = data.interrupted === true ? null : stalledProviderOf(data.message);
+    return provider === state.stalledProvider ? state : { ...state, stalledProvider: provider };
+  }
+
+  if (
+    state.stalledProvider !== null &&
+    (event.type === 'step/start' || event.type === 'assistant/attempt')
+  ) {
+    return { ...state, stalledProvider: null };
   }
 
   return state;
+}
+
+interface TurnStoppingPayload {
+  readonly agent: AgentLike;
+  readonly turn?: number;
+  readonly signal?: AbortSignal;
 }
 
 export function installStallGuard(
@@ -134,69 +117,58 @@ export function installStallGuard(
   },
 ): () => void {
   const registry = ctx.get?.<NonNullable<HostContext['sessionProjections']>>('sessionProjections');
-  if (registry === undefined) {
-    return () => undefined;
-  }
+  if (registry === undefined) return () => undefined;
 
   const ownedProviders = new Set(options.providers);
   let disposed = false;
   let handle: OptionalSessionProjectionHandle<StallProjectionState> | null = null;
-
   void Promise.resolve(
     registry.register<StallProjectionState>({
       key: STALL_PROJECTION_KEY,
-      stateVersion: 1,
+      stateVersion: 2,
       stateSchema: StallProjectionStateSchema,
       init: initStallProjection,
       apply: foldStallEvent,
     }),
   )
     .then((registered) => {
-      if (disposed) {
-        void registered.dispose().catch(() => undefined);
-      } else {
-        handle = registered;
-      }
+      if (disposed) return registered.dispose();
+      handle = registered;
     })
     .catch((error) => {
       options.logger?.warn?.('dsh-qwenwork-connect: stall-guard projection 注册失败', error);
     });
 
-  const off = ctx.on('agent/turn-end', (agent: AgentLike) => {
-    if (disposed || handle === null || agent?.session === undefined) return;
-    const cfg = readPluginConfig(options.rawConfig).stallGuard;
-    if (!cfg.enabled || cfg.maxContinues <= 0) return;
-
-    const inbox = agent.inbox;
-    if ((inbox?.nextTurn?.length ?? 0) > 0 || (inbox?.nextStep?.length ?? 0) > 0) return;
-
+  const off = ctx.on('agent/turn-stopping', ({ agent, turn, signal }: TurnStoppingPayload) => {
+    if (disposed || !handle || agent?.session === undefined) return;
     const state = handle.stateOf(agent.session);
-    if (state.stopped || state.lastAssistant === null) return;
-    if (state.lastAssistant.provider === null || !ownedProviders.has(state.lastAssistant.provider)) {
+    if (state.turn === null || (turn !== undefined && state.turn !== turn)) return;
+    if (!state.stalledProvider || !ownedProviders.has(state.stalledProvider)) return;
+    const inbox = agent.inbox;
+    if (
+      signal?.aborted ||
+      (inbox?.nextTurn?.length ?? 0) > 0 ||
+      (inbox?.nextStep?.length ?? 0) > 0
+    ) {
       return;
     }
-
-    const turnContinues = state.lastTurn === state.currentTurn ? state.lastTurnContinues : 0;
-    if (turnContinues >= cfg.maxContinues) return;
-
-    const result = detectStall(state.lastAssistant.text, state.lastAssistant.toolCallCount);
-    if (!result.stalled) return;
-
+    const cfg = readPluginConfig(options.rawConfig).stallGuard;
+    if (!cfg.enabled || state.continues >= cfg.maxContinues) return;
     agent.steer(
       createUserMessage({
-        content: [{ type: 'text', text: '请直接执行你刚才提到的下一步操作，不要只停留在口头说明。' }],
-        source: { kind: STALL_STEER_SOURCE_KIND } as never,
+        content: [
+          { type: 'text', text: '请直接执行你刚才提到的下一步操作，不要只停留在口头说明。' },
+        ],
+        source: { kind: STALL_STEER_SOURCE_KIND },
       }),
     );
   });
 
   return () => {
+    if (disposed) return;
     disposed = true;
     off();
-    if (handle !== null) {
-      const h = handle;
-      handle = null;
-      void h.dispose().catch(() => undefined);
-    }
+    void handle?.dispose().catch(() => undefined);
+    handle = null;
   };
 }

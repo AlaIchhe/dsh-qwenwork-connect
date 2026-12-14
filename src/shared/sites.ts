@@ -28,6 +28,15 @@ export interface SitePreset {
   readonly envCredentialFile: string;
 }
 
+const appVersion = '2.5.2';
+const appBuild = '26120904';
+const appDefaults = {
+  appVersion,
+  appBuild,
+  appReleaseVersion: `${appVersion}-${appBuild}`,
+  appMode: 'general',
+} as const;
+
 export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
   [SITE_CN]: Object.freeze({
     id: SITE_CN,
@@ -36,10 +45,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     gateway: 'https://gateway.qwenwork.cn',
     clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
     redirectUri: 'qwenwork-cn://',
-    appVersion: '2.5.2',
-    appReleaseVersion: '2.5.2-26120904',
-    appBuild: '26120904',
-    appMode: 'general',
+    ...appDefaults,
     credentialFile: 'qwenwork-desktop.json',
     envCredentialFile: 'QWENWORK_CREDENTIAL_FILE',
   }),
@@ -50,10 +56,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     gateway: 'https://gateway.qwenwork.ai',
     clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
     redirectUri: 'qwenwork://',
-    appVersion: '2.5.2',
-    appReleaseVersion: '2.5.2-26120904',
-    appBuild: '26120904',
-    appMode: 'general',
+    ...appDefaults,
     credentialFile: 'qwenwork-global.json',
     envCredentialFile: 'QWENWORK_INTL_CREDENTIAL_FILE',
   }),
@@ -75,7 +78,7 @@ const SITE_ALIASES: Readonly<Record<string, SiteId>> = Object.freeze({
 export function parseSiteId(value: unknown): SiteId | undefined {
   if (typeof value !== 'string') return undefined;
   const raw = value.trim().toLowerCase();
-  return raw === '' ? undefined : SITE_ALIASES[raw];
+  return Object.hasOwn(SITE_ALIASES, raw) ? SITE_ALIASES[raw] : undefined;
 }
 
 export function normalizeSiteId(value: unknown, fallback: SiteId = SITE_CN): SiteId {

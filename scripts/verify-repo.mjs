@@ -1,10 +1,12 @@
 import { execSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import pkg from '../package.json' with { type: 'json' };
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const rootDir = path.resolve(import.meta.dirname, '..');
 const failures = [];
 
 function fail(message) {
@@ -13,12 +15,7 @@ function fail(message) {
 
 async function walkFiles(dir, exts) {
   const out = [];
-  let entries;
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
+  const entries = await fs.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -89,10 +86,17 @@ async function checkNoPrivateAccessInTests() {
     privateMethodDecls.delete(name);
   }
 
-  const testFiles = await walkFiles(path.join(rootDir, 'tests'), ['.js', '.mjs', '.cjs', '.ts', '.mts']);
+  const testFiles = await walkFiles(path.join(rootDir, 'tests'), [
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.ts',
+    '.mts',
+  ]);
   for (const file of testFiles) {
     const text = await fs.readFile(file, 'utf8');
-    const kind = file.endsWith('.ts') || file.endsWith('.mts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+    const kind =
+      file.endsWith('.ts') || file.endsWith('.mts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
 
     const visit = (node) => {
@@ -128,11 +132,9 @@ async function checkNoPrivateAccessInTests() {
 }
 
 async function checkBuildExportsAndBin() {
-  const pkgRaw = await fs.readFile(path.join(rootDir, 'package.json'), 'utf8');
-  const pkg = JSON.parse(pkgRaw);
-
   const targets = new Set();
   if (typeof pkg.main === 'string') targets.add(pkg.main);
+  if (typeof pkg.types === 'string') targets.add(pkg.types);
   if (typeof pkg.bin === 'string') {
     targets.add(pkg.bin);
   } else if (pkg.bin && typeof pkg.bin === 'object') {
@@ -141,11 +143,14 @@ async function checkBuildExportsAndBin() {
     }
   }
   if (pkg.exports && typeof pkg.exports === 'object') {
-    for (const val of Object.values(pkg.exports)) {
-      if (typeof val === 'string' && !val.includes('*')) {
-        targets.add(val);
+    const collect = (node) => {
+      if (typeof node === 'string' && !node.includes('*')) {
+        targets.add(node);
+      } else if (node && typeof node === 'object') {
+        for (const child of Object.values(node)) collect(child);
       }
-    }
+    };
+    collect(pkg.exports);
   }
 
   for (const rel of targets) {
@@ -160,12 +165,9 @@ async function checkBuildExportsAndBin() {
     }
   }
 
-  const cliPath = path.join(rootDir, 'dist/cli/login.mjs');
+  const cliPath = path.join(rootDir, pkg.bin[pkg.name]);
   try {
-    const [stat, head] = await Promise.all([
-      fs.stat(cliPath),
-      fs.readFile(cliPath, 'utf8'),
-    ]);
+    const [stat, head] = await Promise.all([fs.stat(cliPath), fs.readFile(cliPath, 'utf8')]);
     if (!head.startsWith('#!/usr/bin/env node\n')) {
       fail('[cli-bin] dist/cli/login.mjs must start with #!/usr/bin/env node');
     }
@@ -174,6 +176,33 @@ async function checkBuildExportsAndBin() {
     }
   } catch {
     fail('[cli-bin] dist/cli/login.mjs not found');
+  }
+}
+
+async function checkClientEnvelope() {
+  const filename = path.resolve(rootDir, pkg.exports['./client']);
+  const source = await fs.readFile(filename, 'utf8');
+  const modules = [];
+  const window = { __ModuleLoader__: { load: (entry) => modules.push(entry) } };
+  runInNewContext(source, { window }, { filename });
+  if (modules.length !== 1 || modules[0].id !== pkg.name) {
+    fail('[client] Expected one loader entry matching the package name.');
+    return;
+  }
+  const require = createRequire(import.meta.url);
+  const client = modules[0].factory((name) => {
+    if (name !== 'react' && name !== 'react/jsx-runtime') {
+      throw new Error(`[client] Unexpected external: ${name}`);
+    }
+    return require(name);
+  });
+  if (
+    client.name !== pkg.name ||
+    typeof client.apply !== 'function' ||
+    !Array.isArray(client.inject) ||
+    !['slots', 'locale'].every((key) => client.inject.includes(key))
+  ) {
+    fail('[client] Invalid plugin factory exports.');
   }
 }
 
@@ -211,7 +240,7 @@ async function checkLocales() {
 
 function checkNpmPackManifest() {
   // Resolve `npm` through the shell so Windows (`npm.cmd`) works without ENOENT.
-  const stdout = execSync('npm pack --dry-run --json --silent', {
+  const stdout = execSync('npm pack --dry-run --json --silent --ignore-scripts', {
     cwd: rootDir,
     encoding: 'utf8',
   });
@@ -222,6 +251,7 @@ function checkNpmPackManifest() {
     'package.json',
     'README.md',
     'CHANGELOG.md',
+    'docs/DETAIL.md',
     'docs/architecture.md',
     'docs/cli.md',
     'docs/configuration.md',
@@ -229,7 +259,6 @@ function checkNpmPackManifest() {
     'docs/assets/models.webp',
     'docs/assets/preferences.webp',
     'LICENSE',
-    'THIRD-PARTY-NOTICES.md',
     'cordis.patch.yml',
     'icon.svg',
     'locale/en.json',
@@ -238,6 +267,8 @@ function checkNpmPackManifest() {
     'dist/client/index.js',
     'dist/core/index.js',
     'dist/cli/login.mjs',
+    'dist/types/host/index.d.ts',
+    'dist/types/core/index.d.ts',
   ];
   for (const req of required) {
     if (!files.has(req)) {
@@ -250,6 +281,8 @@ function checkNpmPackManifest() {
     /^\.env(\.|$)/,
     /^tests\//,
     /^src\//,
+    /^AGENTS\.md$/,
+    /^biome\.json$/,
     /\.(pem|key|p12)$/i,
     /qwenwork-(desktop|global)\.json$/i,
   ];
@@ -264,6 +297,7 @@ async function main() {
   await Promise.all([
     checkNoPrivateAccessInTests(),
     checkBuildExportsAndBin(),
+    checkClientEnvelope(),
     checkLocales(),
   ]);
   checkNpmPackManifest();
@@ -277,7 +311,9 @@ async function main() {
     return;
   }
 
-  console.log('Repository verification passed (private-access, package-exports, locales, npm-pack).');
+  console.log(
+    'Repository verification passed (private-access, package-exports, client-loader, locales, npm-pack).',
+  );
 }
 
 main().catch((error) => {

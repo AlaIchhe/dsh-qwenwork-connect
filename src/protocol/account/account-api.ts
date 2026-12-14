@@ -1,21 +1,16 @@
 /**
- * QwenWork 2.0.2 account context, 3-bucket wallets, and enterprise quota reset API:
+ * QwenWork account context, 3-bucket wallets, and enterprise quota reset API:
  * - GET /api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing
  * - GET /api/v1/adapter/user/wallets
  * - GET /api/v1/adapter/biz/settings/enterprise/quota (enterprise accounts only)
  */
 
 import type { DataPolicyMode, DataPolicyState, WalletBreakdown } from '../../shared/contracts.js';
-import { siteOf, type SiteId } from '../../shared/sites.js';
-import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { type SiteId, siteOf } from '../../shared/sites.js';
+import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
-import {
-  asFiniteNumber,
-  asNonEmptyString,
-  isRecord,
-  readResponseText,
-  unwrapAdapterData,
-} from '../http.js';
+import { asFiniteNumber, asNonEmptyString, isRecord, unwrapAdapterData } from '../http.js';
+import { type FetchLike, requestJson } from '../request.js';
 
 export const ACCOUNT_CONTEXT_PATH =
   '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing';
@@ -65,85 +60,45 @@ function parseDataPolicyMode(value: unknown): DataPolicyMode | undefined {
   return value === 'private' || value === 'shared' ? value : undefined;
 }
 
-async function adapterRequest(options: {
+interface AccountRequestOptions {
   readonly siteId: SiteId;
   readonly endpoint: string;
-  readonly pathname: string;
-  readonly method: 'GET' | 'PATCH';
   readonly token: string;
-  readonly body?: unknown;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly fetchImpl: FetchLike;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
-}): Promise<unknown> {
-  const { siteId, endpoint, pathname, method, token, body, fetchImpl, timeoutMs = 15_000 } = options;
-  const site = siteOf(siteId);
-  const ac = new AbortController();
-  const timer = setTimeout(
-    () => ac.abort(new DOMException(`${method} ${pathname} timeout after ${timeoutMs}ms`, 'TimeoutError')),
-    timeoutMs,
-  );
-  const signal = options.signal ? AbortSignal.any([options.signal, ac.signal]) : ac.signal;
-
-  let response: Response;
-  let text: string;
-  try {
-    const headers: Record<string, string> = {
-      ...buildGatewayClientHeaders(site, { token }),
-      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    };
-    response = await fetchImpl(endpoint, `${endpoint}${pathname}`, {
-      method,
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal,
-    });
-    text = await readResponseText(response, { signal });
-  } catch (error) {
-    if (error instanceof QwenError) throw error;
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `请求 ${pathname} 失败（网络错误）：${redactSecrets(error)}`,
-      { cause: error, retryable: true },
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (response.status === 401 || response.status === 403) {
-    throw new QwenError(
-      QwenErrorCode.API_UNAUTHORIZED,
-      `请求 ${pathname} 鉴权失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status, retryable: false },
-    );
-  }
-  if (!response.ok) {
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `请求 ${pathname} 失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-    );
-  }
-
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, `响应 ${pathname} 不是合法 JSON。`, {
-      cause: error,
-    });
-  }
 }
 
-async function adapterGet(options: {
-  readonly siteId: SiteId;
-  readonly endpoint: string;
-  readonly pathname: string;
-  readonly token: string;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}): Promise<unknown> {
-  return adapterRequest({ ...options, method: 'GET' });
+async function adapterRequest(
+  options: AccountRequestOptions & {
+    readonly pathname: string;
+    readonly method: 'GET' | 'PATCH';
+    readonly body?: unknown;
+  },
+): Promise<unknown> {
+  const { siteId, endpoint, pathname, method, token, body, fetchImpl, timeoutMs, signal } = options;
+  const site = siteOf(siteId);
+  const { data } = await requestJson({
+    label: `${method} ${pathname}`,
+    operation: `请求 ${pathname}`,
+    url: `${endpoint}${pathname}`,
+    init: {
+      method,
+      headers: {
+        ...buildGatewayClientHeaders(site, { token }),
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    },
+    fetchImpl,
+    timeoutMs,
+    signal,
+  });
+  return data;
+}
+
+function adapterGet(options: AccountRequestOptions, pathname: string): Promise<unknown> {
+  return adapterRequest({ ...options, pathname, method: 'GET' });
 }
 
 export function parseWalletsPayload(payload: unknown): WalletBreakdown {
@@ -160,7 +115,7 @@ export function parseWalletsPayload(payload: unknown): WalletBreakdown {
   };
 }
 
-export function parseAccountIdentityPayload(contextPayload: unknown): AccountIdentitySnapshot {
+function readAccountContext(contextPayload: unknown) {
   const data = unwrapAdapterData(contextPayload, 'account.context');
   const userRec = isRecord(data.user) ? data.user : {};
   const orgRec = isRecord(userRec.organization)
@@ -174,12 +129,13 @@ export function parseAccountIdentityPayload(contextPayload: unknown): AccountIde
   const teamId =
     asNonEmptyString(orgRec?.team_id ?? orgRec?.teamId) ??
     asNonEmptyString(userRec.team_id ?? userRec.teamId);
-  const isBiz =
-    userRec.is_biz === true ||
-    userRec.isBiz === true ||
-    organizationId !== null ||
-    teamId !== null;
-  return { isBiz, organizationId, teamId };
+  const isBiz = userRec.is_biz === true || userRec.isBiz === true;
+  return { data, userRec, orgRec, organizationId, teamId, isBiz };
+}
+
+export function parseAccountIdentityPayload(contextPayload: unknown): AccountIdentitySnapshot {
+  const { isBiz, organizationId, teamId } = readAccountContext(contextPayload);
+  return { isBiz: isBiz || organizationId !== null || teamId !== null, organizationId, teamId };
 }
 
 export function parseAccountContextPayload(
@@ -187,19 +143,12 @@ export function parseAccountContextPayload(
   wallets: WalletBreakdown,
   nextResetAt: string | null = null,
 ): AccountOverview {
-  const data = unwrapAdapterData(contextPayload, 'account.context');
-  const userRec = isRecord(data.user) ? data.user : {};
-  const orgRec = isRecord(userRec.organization)
-    ? userRec.organization
-    : isRecord(userRec.biz)
-      ? userRec.biz
-      : null;
+  const { data, userRec, orgRec, organizationId, teamId, isBiz } =
+    readAccountContext(contextPayload);
   const planRec = isRecord(data.plan) ? data.plan : {};
   const quotaRec = isRecord(data.quota) ? data.quota : {};
 
   const pid = asNonEmptyString(planRec.pid ?? planRec.id);
-  const identity = parseAccountIdentityPayload(contextPayload);
-  const isBiz = userRec.is_biz === true || userRec.isBiz === true;
   const isPersonalVersion =
     typeof planRec.is_personal_version === 'boolean'
       ? planRec.is_personal_version
@@ -215,9 +164,7 @@ export function parseAccountContextPayload(
 
   if (remaining === null) {
     const bucketTotal =
-      (wallets.dailyBalance ?? 0) +
-      (wallets.monthlyBalance ?? 0) +
-      (wallets.longtermBalance ?? 0);
+      (wallets.dailyBalance ?? 0) + (wallets.monthlyBalance ?? 0) + (wallets.longtermBalance ?? 0);
     if (
       wallets.dailyBalance !== null ||
       wallets.monthlyBalance !== null ||
@@ -227,9 +174,7 @@ export function parseAccountContextPayload(
     }
   }
 
-  let usedPercentage = asFiniteNumber(
-    quotaRec.used_percentage ?? quotaRec.usedPercentage,
-  );
+  let usedPercentage = asFiniteNumber(quotaRec.used_percentage ?? quotaRec.usedPercentage);
   if (usedPercentage === null && total !== null && total > 0 && used !== null) {
     usedPercentage = Number(((used / total) * 100).toFixed(2));
   }
@@ -244,9 +189,9 @@ export function parseAccountContextPayload(
       username: asNonEmptyString(userRec.username),
       email: asNonEmptyString(userRec.email),
       isBiz,
-      organizationId: identity.organizationId,
+      organizationId,
       organizationName: asNonEmptyString(orgRec?.name),
-      teamId: identity.teamId,
+      teamId,
     },
     plan: {
       pid,
@@ -266,18 +211,13 @@ export function parseAccountContextPayload(
   };
 }
 
-export async function fetchEnterpriseDataPolicy(options: {
-  readonly siteId: SiteId;
-  readonly endpoint: string;
-  readonly token: string;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}): Promise<DataPolicyState | null> {
-  const payload = await adapterGet({
-    ...options,
-    pathname: `${ENTERPRISE_SETTINGS_PATH}?include=${encodeURIComponent(ENTERPRISE_DATA_SHARING_MODULE)}`,
-  });
+export async function fetchEnterpriseDataPolicy(
+  options: AccountRequestOptions,
+): Promise<DataPolicyState | null> {
+  const payload = await adapterGet(
+    options,
+    `${ENTERPRISE_SETTINGS_PATH}?include=${encodeURIComponent(ENTERPRISE_DATA_SHARING_MODULE)}`,
+  );
   const data = unwrapAdapterData(payload, 'account.enterpriseDataPolicy');
   const mod = isRecord(data[ENTERPRISE_DATA_SHARING_MODULE])
     ? data[ENTERPRISE_DATA_SHARING_MODULE]
@@ -292,15 +232,9 @@ export async function fetchEnterpriseDataPolicy(options: {
   };
 }
 
-export async function updateDataPolicySetting(options: {
-  readonly siteId: SiteId;
-  readonly endpoint: string;
-  readonly token: string;
-  readonly mode: DataPolicyMode;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}): Promise<DataPolicyState> {
+export async function updateDataPolicySetting(
+  options: AccountRequestOptions & { readonly mode: DataPolicyMode },
+): Promise<DataPolicyState> {
   const payload = await adapterRequest({
     ...options,
     method: 'PATCH',
@@ -319,29 +253,19 @@ export async function updateDataPolicySetting(options: {
   };
 }
 
-export async function fetchAccountIdentity(options: {
-  readonly siteId: SiteId;
-  readonly endpoint: string;
-  readonly token: string;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}): Promise<AccountIdentitySnapshot> {
-  const contextPayload = await adapterGet({ ...options, pathname: ACCOUNT_CONTEXT_PATH });
+export async function fetchAccountIdentity(
+  options: AccountRequestOptions,
+): Promise<AccountIdentitySnapshot> {
+  const contextPayload = await adapterGet(options, ACCOUNT_CONTEXT_PATH);
   return parseAccountIdentityPayload(contextPayload);
 }
 
-export async function fetchAccountOverview(options: {
-  readonly siteId: SiteId;
-  readonly endpoint: string;
-  readonly token: string;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}): Promise<AccountOverview> {
+export async function fetchAccountOverview(
+  options: AccountRequestOptions,
+): Promise<AccountOverview> {
   const [contextPayload, walletsPayload] = await Promise.all([
-    adapterGet({ ...options, pathname: ACCOUNT_CONTEXT_PATH }),
-    adapterGet({ ...options, pathname: USER_WALLETS_PATH }),
+    adapterGet(options, ACCOUNT_CONTEXT_PATH),
+    adapterGet(options, USER_WALLETS_PATH),
   ]);
 
   const wallets = parseWalletsPayload(walletsPayload);
@@ -351,7 +275,7 @@ export async function fetchAccountOverview(options: {
     return base;
   }
 
-  const enterprisePayload = await adapterGet({ ...options, pathname: ENTERPRISE_QUOTA_PATH });
+  const enterprisePayload = await adapterGet(options, ENTERPRISE_QUOTA_PATH);
   const enterpriseData = unwrapAdapterData(enterprisePayload, 'account.enterpriseQuota');
   const nextResetAt = asNonEmptyString(
     enterpriseData.next_used_reset_at ?? enterpriseData.nextUsedResetAt,

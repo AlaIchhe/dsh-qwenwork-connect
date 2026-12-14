@@ -1,28 +1,11 @@
 /**
- * Structured QwenWork v2 error taxonomy, secret redaction, and upstream
- * Anthropic / OpenAI error classification mapped to DSH LlmFailureCode.
+ * Structured QwenWork error taxonomy, secret redaction, and upstream
+ * multi-protocol error classification mapped directly to DSH 0.3 LlmFailure codes.
  */
 
 import type { StatusErrorPayload } from '../shared/contracts.js';
 
-/**
- * How this plugin names an upstream failure. Names stay stable across DSH
- * releases; {@link dshFailureCode} maps them onto DSH's built-in `LlmError`
- * codes.
- */
-export type UpstreamLlmFailureCode =
-  | 'AUTH'
-  | 'QUOTA'
-  | 'RATE_LIMIT'
-  | 'OVERLOADED'
-  | 'CONTEXT_OVERFLOW'
-  | 'INVALID_REQUEST'
-  | 'STREAM_CLOSED'
-  | 'SERVER_ERROR';
-
-/**
- * Built-in DSH `LlmError` codes accepted by both DSH 0.2.x and 0.3.0+.
- */
+/** Canonical DSH 0.3 built-in `LlmError` failure codes emitted by this plugin. */
 export type DshFailureCode =
   | 'AUTH'
   | 'QUOTA'
@@ -30,22 +13,8 @@ export type DshFailureCode =
   | 'SERVER'
   | 'CONTEXT_WINDOW_EXCEEDED'
   | 'INVALID_REQUEST'
+  | 'CONTENT_REFUSED'
   | 'STREAM_CLOSED';
-
-const DSH_FAILURE_CODE_BY_UPSTREAM: Readonly<Record<UpstreamLlmFailureCode, DshFailureCode>> = {
-  AUTH: 'AUTH',
-  QUOTA: 'QUOTA',
-  RATE_LIMIT: 'RATE_LIMIT',
-  OVERLOADED: 'SERVER',
-  CONTEXT_OVERFLOW: 'CONTEXT_WINDOW_EXCEEDED',
-  INVALID_REQUEST: 'INVALID_REQUEST',
-  STREAM_CLOSED: 'STREAM_CLOSED',
-  SERVER_ERROR: 'SERVER',
-};
-
-export function dshFailureCode(code: UpstreamLlmFailureCode): DshFailureCode {
-  return DSH_FAILURE_CODE_BY_UPSTREAM[code];
-}
 
 export const QwenErrorCode = Object.freeze({
   CREDENTIALS_MISSING: 'CREDENTIALS_MISSING',
@@ -62,6 +31,7 @@ export const QwenErrorCode = Object.freeze({
   TLS_CERTIFICATE: 'TLS_CERTIFICATE',
   SSE_OVERFLOW: 'SSE_OVERFLOW',
   CREDENTIAL_UNSAFE_FILE: 'CREDENTIAL_UNSAFE_FILE',
+  LOGIN_TIMEOUT: 'LOGIN_TIMEOUT',
 } as const);
 
 export type QwenErrorCodeValue = (typeof QwenErrorCode)[keyof typeof QwenErrorCode];
@@ -101,7 +71,7 @@ export class QwenError extends Error {
 function defaultRecovery(code: QwenErrorCodeValue): string {
   switch (code) {
     case QwenErrorCode.CREDENTIALS_MISSING:
-      return '请在 DSH「插件 → 千问办公」卡片中点击登录，或使用 PAT / CLI 登录。';
+      return '请在 DSH「设置 → 千问办公」中点击登录，或使用 PAT / CLI 登录。';
     case QwenErrorCode.TOKEN_EXPIRED_NO_REFRESH:
     case QwenErrorCode.REFRESH_REJECTED:
     case QwenErrorCode.API_UNAUTHORIZED:
@@ -122,6 +92,8 @@ function defaultRecovery(code: QwenErrorCodeValue): string {
       return '上游单个 SSE 事件超过 8 MiB 上限，请减少单次图片体积或拆分请求。';
     case QwenErrorCode.CREDENTIAL_UNSAFE_FILE:
       return '凭据文件不得为符号链接或硬链接，请移除后重新登录。';
+    case QwenErrorCode.LOGIN_TIMEOUT:
+      return '浏览器授权已超时，请重新发起登录。';
     default:
       return '请稍后重试；若持续出现，请检查网络或重新登录。';
   }
@@ -166,19 +138,55 @@ export function isTlsCertError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Unwrap an Error's `.cause` chain (and AggregateError members) so wrappers like
+ * undici's `TypeError: fetch failed` preserve their root cause in diagnostics.
+ */
+export function formatErrorChain(input: unknown, maxDepth = 6): string {
+  if (typeof input === 'string') return input;
+  if (!(input instanceof Error)) return String(input ?? '');
+
+  const parts: string[] = [];
+  let current: unknown = input;
+  for (let depth = 0; depth < maxDepth && current !== undefined && current !== null; depth += 1) {
+    if (current instanceof Error) {
+      const label = current.message || current.name;
+      if (label !== '' && parts[parts.length - 1] !== label) {
+        parts.push(label);
+      }
+      if (current instanceof AggregateError && current.errors.length > 0) {
+        const inner = current.errors
+          .map((item) => formatErrorChain(item, maxDepth - depth - 1))
+          .filter(Boolean);
+        if (inner.length > 0) {
+          parts.push(`[${inner.join('; ')}]`);
+        }
+        break;
+      }
+      current = current.cause;
+    } else {
+      const text = String(current);
+      if (text !== '' && parts[parts.length - 1] !== text) {
+        parts.push(text);
+      }
+      break;
+    }
+  }
+  return parts.join(': ');
+}
+
 export function redactSecrets(input: unknown, maxLength?: number): string {
-  const raw =
-    input instanceof Error
-      ? input.message || input.name
-      : typeof input === 'string'
-        ? input
-        : String(input ?? '');
+  const raw = formatErrorChain(input);
   let clean = raw
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<REDACTED>')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<REDACTED_JWT>')
     .replace(
-      /("(?:access_token|refresh_token|device_token|personal_token|token|api_key|apiKey|authorization)"\s*:\s*")[^"]*"/gi,
+      /("(?:access_token|refresh_token|device_token|personal_token|token|api_key|apiKey|authorization|x-api-key)"\s*:\s*")[^"]*"/gi,
       '$1<REDACTED>"',
+    )
+    .replace(
+      /([?&](?:access_token|refresh_token|personal_token|token|verifier|nonce|api_key)=)[^&\s]+/gi,
+      '$1<REDACTED>',
     )
     .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, '<REDACTED_KEY>');
 
@@ -197,7 +205,7 @@ export interface ParsedUpstreamFailure {
 }
 
 export interface ClassifiedUpstreamFailure {
-  readonly llmCode: UpstreamLlmFailureCode;
+  readonly llmCode: DshFailureCode;
   readonly message: string;
   readonly status?: number;
   readonly retryAfterMs?: number;
@@ -208,17 +216,19 @@ export function parseRetryAfterHeader(value: string | null): number | undefined 
   const trimmed = value.trim();
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
     const sec = Number(trimmed);
-    return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined;
+    const ms = Number.isFinite(sec) ? Math.round(sec * 1000) : 0;
+    return ms > 0 ? ms : undefined;
   }
   const dateMs = Date.parse(trimmed);
   if (!Number.isNaN(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
+    const deltaMs = dateMs - Date.now();
+    return deltaMs > 0 ? deltaMs : undefined;
   }
   return undefined;
 }
 
 /**
- * Parse standard OpenAI or Anthropic JSON error envelopes.
+ * Parse standard OpenAI, Anthropic, or Gemini JSON error envelopes.
  */
 export function parseUpstreamErrorText(text: string): ParsedUpstreamFailure {
   const trimmed = text.trim();
@@ -240,16 +250,23 @@ export function parseUpstreamErrorText(text: string): ParsedUpstreamFailure {
       const code =
         typeof nested.code === 'string' && nested.code !== ''
           ? nested.code
-          : typeof rec.code === 'string' && rec.code !== ''
-            ? rec.code
-            : undefined;
+          : typeof nested.status === 'string' && nested.status !== ''
+            ? nested.status
+            : typeof rec.code === 'string' && rec.code !== ''
+              ? rec.code
+              : undefined;
       const type =
         typeof nested.type === 'string' && nested.type !== ''
           ? nested.type
           : typeof rec.type === 'string' && rec.type !== ''
             ? rec.type
             : undefined;
+      const status =
+        typeof nested.code === 'number' && Number.isInteger(nested.code) && nested.code >= 400
+          ? nested.code
+          : undefined;
       return {
+        ...(status !== undefined ? { status } : {}),
         ...(code !== undefined ? { code } : {}),
         ...(type !== undefined ? { type } : {}),
         message: redactSecrets(message, 400),
@@ -261,6 +278,19 @@ export function parseUpstreamErrorText(text: string): ParsedUpstreamFailure {
   return { message: redactSecrets(trimmed, 400) };
 }
 
+const AUTH_PATTERN =
+  /authentication_error|permission_error|unauthorized|invalid_api_key|unauthenticated|permission_denied/;
+const RATE_LIMIT_PATTERN =
+  /requests_per_minute|requests_per_second|tokens_per_minute|tokens_per_second|per_minute|per_second|\brpm\b|\brps\b|\btpm\b|rpm_limit_exceeded|tpm_limit_exceeded|concurrent_limit_exceeded|rate_limit|too_many_requests|速率|每分钟|频繁/;
+const QUOTA_PATTERN =
+  /insufficient_quota|insufficient_balance|balance_insufficient|billing_error|monthly_limit_exceeded|credit.*exhaust|quota.*exhaust|please recharge|额度不足|余额不足|点数不足/;
+const CONTENT_REFUSED_PATTERN =
+  /content_filter|content_policy|prohibited_content|safety_violation|data_inspection_failed|inappropriate content/;
+const OVERLOADED_PATTERN =
+  /overloaded_error|overloaded|capacity|busy|unavailable|deadline_exceeded|服务繁忙/;
+const CONTEXT_OVERFLOW_PATTERN =
+  /context_length_exceeded|prompt is too long|maximum context length|too many tokens|input length.*exceed|request entity too large|payload too large/;
+
 export function classifyUpstreamFailure(
   failure: ParsedUpstreamFailure,
   opts: { readonly afterOutput?: boolean } = {},
@@ -268,28 +298,14 @@ export function classifyUpstreamFailure(
   const status = failure.status;
   const combined = `${failure.type ?? ''} ${failure.code ?? ''} ${failure.message}`.toLowerCase();
 
-  if (status === 401 || status === 403 || /authentication_error|permission_error|unauthorized|invalid_api_key/.test(combined)) {
-    return {
-      llmCode: 'AUTH',
-      message: failure.message,
-      status,
-    };
+  if (status === 401 || status === 403 || AUTH_PATTERN.test(combined)) {
+    return { llmCode: 'AUTH', message: failure.message, status };
   }
 
-  if (
-    status === 402 ||
-    /quota_exceeded|insufficient_quota|insufficient_balance|balance_insufficient|credit.*exhaust|额度不足|余额不足|点数不足|配额不足/.test(
-      combined,
-    )
-  ) {
-    return {
-      llmCode: 'QUOTA',
-      message: failure.message,
-      status,
-    };
-  }
-
-  if (status === 429 || /rate_limit|too_many_requests|频繁/.test(combined)) {
+  // Check explicit rate-limit / throttling semantics before quota matching:
+  // MaaS gateways may emit HTTP 429 (or SSE error events) with a generic
+  // `quota_exceeded` / `insufficient_quota` code for per-minute/second/concurrency limits.
+  if (status !== 402 && RATE_LIMIT_PATTERN.test(combined)) {
     return {
       llmCode: 'RATE_LIMIT',
       message: failure.message,
@@ -298,36 +314,41 @@ export function classifyUpstreamFailure(
     };
   }
 
-  if (
-    status === 529 ||
-    /overloaded_error|overloaded|capacity|busy|服务繁忙/.test(combined)
-  ) {
+  if (status === 402 || QUOTA_PATTERN.test(combined)) {
+    return { llmCode: 'QUOTA', message: failure.message, status };
+  }
+
+  if (status === 429 || /\bresource_exhausted\b/.test(combined)) {
     return {
-      llmCode: 'OVERLOADED',
+      llmCode: 'RATE_LIMIT',
       message: failure.message,
       status,
       retryAfterMs: failure.retryAfterMs,
     };
   }
 
-  if (
-    /context_length_exceeded|prompt is too long|maximum context length|too many tokens|input length.*exceed/.test(
-      combined,
-    )
-  ) {
+  if (status === 529 || status === 503 || OVERLOADED_PATTERN.test(combined)) {
     return {
-      llmCode: 'CONTEXT_OVERFLOW',
+      llmCode: 'SERVER',
       message: failure.message,
       status,
+      retryAfterMs: failure.retryAfterMs,
     };
   }
 
-  if (status !== undefined && status >= 400 && status < 500) {
-    return {
-      llmCode: 'INVALID_REQUEST',
-      message: failure.message,
-      status,
-    };
+  if (status === 413 || CONTEXT_OVERFLOW_PATTERN.test(combined)) {
+    return { llmCode: 'CONTEXT_WINDOW_EXCEEDED', message: failure.message, status };
+  }
+
+  if (CONTENT_REFUSED_PATTERN.test(combined)) {
+    return { llmCode: 'CONTENT_REFUSED', message: failure.message, status };
+  }
+
+  if (
+    (status !== undefined && status >= 400 && status < 500) ||
+    /\binvalid_argument\b/.test(combined)
+  ) {
+    return { llmCode: 'INVALID_REQUEST', message: failure.message, status };
   }
 
   if (opts.afterOutput) {
@@ -340,7 +361,7 @@ export function classifyUpstreamFailure(
   }
 
   return {
-    llmCode: 'SERVER_ERROR',
+    llmCode: 'SERVER',
     message: failure.message,
     status,
     retryAfterMs: failure.retryAfterMs,

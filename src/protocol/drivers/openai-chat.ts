@@ -1,11 +1,13 @@
 /**
  * Native OpenAI Chat Completions driver (`/v1/chat/completions`)
- * for QwenWork 2.0.2 MaaS models whose `chat-modes-v2` format is `openai/chat-completions`.
+ * for QwenWork MaaS models whose `chat-modes-v2` format is `openai/chat-completions`.
  */
 
 import { parseUpstreamErrorText } from '../errors.js';
-import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
+import { asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
+import { joinText, modelDefaults, parseJsonRecord, toNonNegInt } from './common.js';
+import { imageDataUrl, parseOpenAiUsage } from './openai-common.js';
 import type {
   DriverContentPart,
   DriverEncodedRequest,
@@ -14,7 +16,6 @@ import type {
   DriverRequestInput,
   DriverStreamEvent,
   DriverStreamParser,
-  NormalizedUsage,
   ProtocolDriver,
 } from './types.js';
 
@@ -30,8 +31,7 @@ const PROTECTED_KEYS = new Set([
 ]);
 
 type OpenAiContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'image_url'; image_url: { url: string } };
+  { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 
 interface OpenAiWireMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -53,7 +53,7 @@ function toOpenAiParts(parts: readonly DriverContentPart[]): OpenAiContentPart[]
     } else {
       out.push({
         type: 'image_url',
-        image_url: { url: `data:${part.mediaType};base64,${part.base64Data}` },
+        image_url: { url: imageDataUrl(part) },
       });
     }
   }
@@ -94,22 +94,19 @@ function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[]
       // Group consecutive tool turns and surface any tool-result images in a trailing user message.
       const trailingImages: OpenAiContentPart[] = [];
       let j = i;
-      while (j < messages.length && messages[j]!.role === 'tool') {
-        const toolMsg = messages[j] as Extract<DriverMessage, { readonly role: 'tool' }>;
-        const textOnly = toolMsg.parts
-          .filter((p): p is { readonly type: 'text'; readonly text: string } => p.type === 'text')
-          .map((p) => p.text)
-          .join('');
+      while (j < messages.length) {
+        const toolMsg = messages[j];
+        if (toolMsg?.role !== 'tool') break;
         out.push({
           role: 'tool',
           tool_call_id: toolMsg.toolCallId,
-          content: textOnly,
+          content: joinText(toolMsg.parts),
         });
         for (const p of toolMsg.parts) {
           if (p.type === 'image') {
             trailingImages.push({
               type: 'image_url',
-              image_url: { url: `data:${p.mediaType};base64,${p.base64Data}` },
+              image_url: { url: imageDataUrl(p) },
             });
           }
         }
@@ -119,7 +116,10 @@ function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[]
       if (trailingImages.length > 0) {
         out.push({
           role: 'user',
-          content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, ...trailingImages],
+          content: [
+            { type: 'text', text: 'Attached image(s) from tool result:' },
+            ...trailingImages,
+          ],
         });
       }
       continue;
@@ -130,48 +130,12 @@ function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[]
     if (hasImage) {
       out.push({ role: 'user', content: toOpenAiParts(msg.parts) });
     } else {
-      const text = msg.parts
-        .filter((p): p is { readonly type: 'text'; readonly text: string } => p.type === 'text')
-        .map((p) => p.text)
-        .join('');
+      const text = joinText(msg.parts);
       if (text !== '') out.push({ role: 'user', content: text });
     }
   }
 
   return out;
-}
-
-function toNonNegInt(value: unknown): number | undefined {
-  const n = asFiniteNumber(value);
-  return n !== null && n >= 0 ? Math.round(n) : undefined;
-}
-
-function parseOpenAiUsage(raw: unknown): NormalizedUsage | null {
-  if (!isRecord(raw)) return null;
-  const prompt = toNonNegInt(raw.prompt_tokens);
-  const completion = toNonNegInt(raw.completion_tokens);
-  const total = toNonNegInt(raw.total_tokens);
-  if (prompt === undefined && completion === undefined && total === undefined) return null;
-
-  const promptDetails = isRecord(raw.prompt_tokens_details) ? raw.prompt_tokens_details : undefined;
-  const completionDetails = isRecord(raw.completion_tokens_details)
-    ? raw.completion_tokens_details
-    : undefined;
-  const cached = toNonNegInt(promptDetails?.cached_tokens) ?? 0;
-  const reasoning = toNonNegInt(completionDetails?.reasoning_tokens);
-  const rawPrompt = prompt ?? 0;
-  const cacheRead = Math.min(cached, rawPrompt);
-  const inputTokens = Math.max(0, rawPrompt - cacheRead);
-  const outputTokens = completion ?? 0;
-  const totalTokens = total ?? rawPrompt + outputTokens;
-
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
-    ...(reasoning !== undefined && reasoning > 0 ? { reasoningTokens: reasoning } : {}),
-  };
 }
 
 function mapFinishReason(raw: string, hadToolCalls: boolean): DriverFinishReason {
@@ -185,13 +149,8 @@ class OpenAiChatStreamParser implements DriverStreamParser {
   private sawToolCalls = false;
 
   push(event: SseEvent): DriverStreamEvent[] {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(event.data);
-    } catch {
-      return [];
-    }
-    if (!isRecord(parsed)) return [];
+    const parsed = parseJsonRecord(event.data);
+    if (parsed === null) return [];
 
     if (parsed.error !== undefined && parsed.error !== null) {
       return [{ kind: 'error', error: parseUpstreamErrorText(event.data) }];
@@ -199,7 +158,7 @@ class OpenAiChatStreamParser implements DriverStreamParser {
 
     const out: DriverStreamEvent[] = [];
 
-    const usage = parseOpenAiUsage(parsed.usage);
+    const usage = parseOpenAiUsage(parsed.usage, 'chat');
     if (usage !== null) {
       out.push({ kind: 'usage', usage });
     }
@@ -261,21 +220,17 @@ export const openAiChatDriver: ProtocolDriver = {
   protocol: 'openai/chat-completions',
 
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
-    const body: Record<string, unknown> = {};
-
-    if (input.modelParams !== undefined) {
-      for (const [key, value] of Object.entries(input.modelParams)) {
-        if (!PROTECTED_KEYS.has(key)) {
-          body[key] = value;
-        }
-      }
-    }
+    const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
 
     body.model = input.model;
     body.messages = encodeMessages(input.messages);
     body.stream = true;
     body.stream_options = { include_usage: true };
-    if (input.sessionId !== undefined && input.sessionId !== '' && body.prompt_cache_key === undefined) {
+    if (
+      input.sessionId !== undefined &&
+      input.sessionId !== '' &&
+      body.prompt_cache_key === undefined
+    ) {
       body.prompt_cache_key = input.sessionId;
     }
 

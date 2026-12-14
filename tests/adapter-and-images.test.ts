@@ -1,38 +1,13 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  QwenWorkLlmAdapter,
-  SiteRuntime,
-} from '../dist/host/index.js';
-import { normalizeCredential } from '../dist/core/index.js';
+import test from 'node:test';
+import type { LlmAdapter, ReasoningEffortId, StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm';
+import { QwenWorkLlmAdapter, SiteRuntime } from 'dsh-qwenwork-connect';
+import { normalizeCredential } from 'dsh-qwenwork-connect/core';
+import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
-function createMemoryStore(initial) {
-  let cred = initial;
-  return {
-    async read() {
-      return cred;
-    },
-    async write(_site, next) {
-      cred = next;
-    },
-    async update(_site, mutate) {
-      const next = await mutate(cred);
-      if (next !== undefined) cred = next;
-      return cred;
-    },
-    async clear() {
-      const had = cred !== undefined;
-      cred = undefined;
-      return had;
-    },
-  };
-}
-
-function fakeJwt(payload) {
-  const h = Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url');
-  const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  return `${h}.${p}.sig`;
-}
+type StreamOpts = Parameters<LlmAdapter['stream']>[0];
+type AttachmentId = Parameters<QwenWorkLlmAdapter['imageRequestTarget']>[2]['attachmentId'];
+type SessionId = NonNullable<StreamOpts['sessionId']>;
 
 const CATALOG_RESPONSE = {
   schema_version: 2,
@@ -77,14 +52,14 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
 
   let mintCount = 0;
   let anthropicCalls = 0;
-  const fetchImpl = async (url, init) => {
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     if (u.endsWith('/api/desktop/chat-modes')) {
       return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
     }
     if (u.endsWith('/api/desktop-sessions')) {
       mintCount += 1;
-      const body = JSON.parse(String(init?.body ?? '{}'));
+      const body = JSON.parse(String(init?.body ?? '{}')) as { session_id?: string };
       return new Response(
         JSON.stringify({
           access_token: `t2-key-${mintCount}`,
@@ -99,7 +74,9 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
     if (u === 'https://api9.qwenwork.cn/v1/messages') {
       anthropicCalls += 1;
       if (anthropicCalls === 1) {
-        return new Response('{"error":{"type":"authentication_error","message":"expired"}}', { status: 401 });
+        return new Response('{"error":{"type":"authentication_error","message":"expired"}}', {
+          status: 401,
+        });
       }
       const sse = [
         'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":10,"output_tokens":0}}}\n\n',
@@ -138,19 +115,33 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
     );
     assert.equal(resolved.reasoning?.defaultEffort, 'high');
 
-    // Unknown model throws strictly (no fallback)
     await assert.rejects(
       () => adapter.resolveModel('qwenwork', 'nonexistent-model'),
-      (err) => err.code === 'INVALID_REQUEST',
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_REQUEST',
     );
 
-    const chunks = [];
+    const chunks: StreamChunk[] = [];
     for await (const chunk of adapter.stream({
       provider: 'qwenwork',
       model: 'qwen4-max',
-      reasoningEffort: 'max',
-      sessionId: 'sess-e2e',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      reasoningEffort: 'max' as ReasoningEffortId,
+      sessionId: 'sess-e2e' as SessionId,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'hi' },
+            {
+              type: 'file',
+              attachment: {
+                attachmentId: 'f1' as AttachmentId,
+                bytes: 2048,
+                name: 'report.pdf',
+              },
+            },
+          ],
+        },
+      ],
     })) {
       chunks.push(chunk);
     }
@@ -159,23 +150,27 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
     assert.equal(anthropicCalls, 2);
     assert.ok(chunks.some((c) => c.type === 'reasoning-delta' && c.text === 'plan'));
     assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'OK'));
-    const usageChunk = chunks.find((c) => c.type === 'usage');
+    const usageChunk = chunks.find(
+      (c): c is Extract<StreamChunk, { type: 'usage' }> => c.type === 'usage',
+    );
     assert.equal(usageChunk?.usage.cacheReadTokens, 10);
-    const finishChunk = chunks.find((c) => c.type === 'finish');
+    const finishChunk = chunks.find(
+      (c): c is Extract<StreamChunk, { type: 'finish' }> => c.type === 'finish',
+    );
     assert.deepEqual(finishChunk?.reason, { kind: 'stop' });
 
     const imgTarget = adapter.imageRequestTarget('qwenwork', 'qwen4-max', {
-      attachmentId: 'a1',
+      attachmentId: 'a1' as AttachmentId,
       mediaType: 'image/png',
       bytes: 500_000,
       width: 4000,
       height: 4000,
     });
-    assert.equal(imgTarget.width, 2048);
-    assert.equal(imgTarget.height, 2048);
-    assert.equal(imgTarget.maxImageBytes, 4 * 1024 * 1024);
-    assert.equal(imgTarget.imageTargetBytes, 4 * 1024 * 1024);
-    assert.equal('maxBytes' in imgTarget, false);
+    assert.equal(imgTarget?.width, 2048);
+    assert.equal(imgTarget?.height, 2048);
+    assert.equal(imgTarget?.maxImageBytes, 4 * 1024 * 1024);
+    assert.equal(imgTarget?.imageTargetBytes, 4 * 1024 * 1024);
+    assert.equal(imgTarget !== undefined && 'maxBytes' in imgTarget, false);
   } finally {
     runtime.dispose();
   }
@@ -191,12 +186,21 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
     'cn',
   );
 
-  let seenCatalogHeaders = null;
-  const geminiBodies = [];
-  const fetchImpl = async (url, init) => {
+  let seenCatalogHeaders: Headers | null = null;
+  const geminiBodies: Array<{
+    contents: Array<{
+      role: string;
+      parts: Array<{
+        thoughtSignature?: string;
+        functionResponse?: { name: string };
+      }>;
+    }>;
+  }> = [];
+
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     if (u.endsWith('/api/desktop/chat-modes')) {
-      seenCatalogHeaders = init?.headers ?? {};
+      seenCatalogHeaders = new Headers(init?.headers);
       return new Response(
         JSON.stringify({
           schema_version: 2,
@@ -217,7 +221,7 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
       );
     }
     if (u.endsWith('/api/desktop-sessions')) {
-      const body = JSON.parse(String(init?.body ?? '{}'));
+      const body = JSON.parse(String(init?.body ?? '{}')) as { session_id?: string };
       return new Response(
         JSON.stringify({
           access_token: 't2-gemini-key',
@@ -230,10 +234,11 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
       );
     }
     if (u === 'https://api9.qwenwork.cn/v1/contents') {
-      const reqBody = JSON.parse(String(init?.body ?? '{}'));
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as (typeof geminiBodies)[number];
       geminiBodies.push(reqBody);
-      assert.equal(init?.headers?.Authorization, 'Bearer t2-gemini-key');
-      assert.equal(init?.headers?.['x-goog-api-key'], undefined);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get('authorization'), 'Bearer t2-gemini-key');
+      assert.equal(headers.get('x-goog-api-key'), null);
       const sse =
         geminiBodies.length === 1
           ? [
@@ -261,52 +266,63 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
   try {
     const models = await adapter.listModels('qwenwork');
     assert.equal(models.length, 1);
-    assert.match(models[0].description ?? '', /Gemini/);
-    assert.equal(seenCatalogHeaders['X-QwenWork-Version'], '2.5.2');
-    assert.equal(seenCatalogHeaders['X-QwenWork-Release-Version'], '2.5.2-26120904');
-    assert.equal(seenCatalogHeaders['X-QwenWork-Build'], '26120904');
+    assert.match(models[0]?.description ?? '', /Gemini/);
+    const catalogHeaders = seenCatalogHeaders as Headers | null;
+    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.5.2');
+    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.5.2-26120904');
+    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26120904');
 
-    // Turn 1: emits tool call + ReplayEnvelope containing thoughtSignature
-    const turn1 = [];
+    const turn1: StreamChunk[] = [];
     for await (const chunk of adapter.stream({
       provider: 'qwenwork',
       model: 'gemini-3-pro',
-      reasoningEffort: 'high',
-      sessionId: 'sess-gemini-1',
+      reasoningEffort: 'high' as ReasoningEffortId,
+      sessionId: 'sess-gemini-1' as SessionId,
       messages: [{ role: 'user', content: [{ type: 'text', text: 'call ping' }] }],
-      tools: [{ name: 'ping', description: 'Ping', parameters: { type: 'object', properties: {} } }],
+      tools: [
+        { name: 'ping', description: 'Ping', parameters: { type: 'object', properties: {} } },
+      ],
     })) {
       turn1.push(chunk);
     }
 
-    const finish1 = turn1.find((c) => c.type === 'finish');
+    const finish1 = turn1.find(
+      (c): c is Extract<StreamChunk, { type: 'finish' }> => c.type === 'finish',
+    );
     assert.deepEqual(finish1?.reason, { kind: 'tool-calls' });
-    assert.equal(finish1?.replayState?.response?.protocol, 'gemini');
-    assert.equal(finish1?.replayState?.response?.parts?.[0]?.thoughtSignature, 'sig_turn1');
+    const replayResp = finish1?.replayState?.response as
+      | { protocol?: string; parts?: Array<{ thoughtSignature?: string }> }
+      | undefined;
+    assert.equal(replayResp?.protocol, 'gemini');
+    assert.equal(replayResp?.parts?.[0]?.thoughtSignature, 'sig_turn1');
 
-    // Turn 2: passes ReplayEnvelope back on assistant message; driver preserves thoughtSignature
-    const turn2 = [];
+    const turn2: StreamChunk[] = [];
     for await (const chunk of adapter.stream({
       provider: 'qwenwork',
       model: 'gemini-3-pro',
-      reasoningEffort: 'high',
-      sessionId: 'sess-gemini-1',
+      reasoningEffort: 'high' as ReasoningEffortId,
+      sessionId: 'sess-gemini-1' as SessionId,
       messages: [
         { role: 'user', content: [{ type: 'text', text: 'call ping' }] },
         {
+          id: 'msg-a1' as never,
           role: 'assistant',
-          content: [{ type: 'tool-call', id: 'g_call_1', name: 'ping', arguments: '{}' }],
+          content: [
+            { type: 'tool-call', id: 'g_call_1' as ToolCallId, name: 'ping', arguments: '{}' },
+          ],
           source: {
             kind: 'model',
             provider: 'qwenwork',
             model: 'gemini-3-pro',
-            replayState: finish1.replayState,
+            replayState: finish1?.replayState,
           },
         },
         {
+          id: 'msg-t1' as never,
           role: 'tool',
-          toolCallId: 'g_call_1',
+          toolCallId: 'g_call_1' as ToolCallId,
           content: [{ type: 'text', text: 'ok' }],
+          source: { kind: 'tool' } as never,
         },
       ],
     })) {
@@ -314,10 +330,10 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
     }
 
     assert.equal(geminiBodies.length, 2);
-    assert.equal(geminiBodies[1].contents[1].role, 'model');
-    assert.equal(geminiBodies[1].contents[1].parts[0].thoughtSignature, 'sig_turn1');
-    assert.equal(geminiBodies[1].contents[1].parts[1].thoughtSignature, 'sig_fc1');
-    assert.equal(geminiBodies[1].contents[2].parts[0].functionResponse.name, 'ping');
+    assert.equal(geminiBodies[1]?.contents[1]?.role, 'model');
+    assert.equal(geminiBodies[1]?.contents[1]?.parts[0]?.thoughtSignature, 'sig_turn1');
+    assert.equal(geminiBodies[1]?.contents[1]?.parts[1]?.thoughtSignature, 'sig_fc1');
+    assert.equal(geminiBodies[1]?.contents[2]?.parts[0]?.functionResponse?.name, 'ping');
     assert.ok(turn2.some((c) => c.type === 'text-delta' && c.text === 'pong!'));
   } finally {
     runtime.dispose();
@@ -335,21 +351,38 @@ test('QwenWorkLlmAdapter maps upstream failures to DSH built-in codes (including
   );
 
   const cases = [
-    { status: 529, body: { type: 'overloaded_error', message: 'upstream is busy' }, expectCode: 'SERVER' },
-    { status: 400, body: { error: { type: 'invalid_request_error', message: 'prompt is too long' } }, expectCode: 'CONTEXT_WINDOW_EXCEEDED' },
+    {
+      status: 529,
+      body: { type: 'overloaded_error', message: 'upstream is busy' },
+      expectCode: 'SERVER',
+    },
+    {
+      status: 400,
+      body: { error: { type: 'invalid_request_error', message: 'prompt is too long' } },
+      expectCode: 'CONTEXT_WINDOW_EXCEEDED',
+    },
     { status: 503, body: { message: 'service unavailable' }, expectCode: 'SERVER' },
-    { status: 402, body: { error: { code: 'insufficient_quota', message: '账户额度不足' } }, expectCode: 'QUOTA' },
-    { status: 429, body: { error: { type: 'rate_limit_error', message: 'too many requests' } }, expectCode: 'RATE_LIMIT' },
+    {
+      status: 402,
+      body: { error: { code: 'insufficient_quota', message: '账户额度不足' } },
+      expectCode: 'QUOTA',
+    },
+    {
+      status: 429,
+      body: { error: { type: 'rate_limit_error', message: 'too many requests' } },
+      expectCode: 'RATE_LIMIT',
+    },
   ];
 
   for (const { status, body, expectCode } of cases) {
-    const fetchImpl = async (url, init) => {
+    const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
       const u = String(url);
       if (u.endsWith('/api/desktop/chat-modes')) {
         return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
       }
       if (u.endsWith('/api/desktop-sessions')) {
-        const asked = JSON.parse(String(init?.body ?? '{}')).session_id;
+        const asked = (JSON.parse(String(init?.body ?? '{}')) as { session_id?: string })
+          .session_id;
         return new Response(
           JSON.stringify({
             access_token: 'maas-key',
@@ -383,9 +416,10 @@ test('QwenWorkLlmAdapter maps upstream failures to DSH built-in codes (including
             /* fails before streaming */
           }
         },
-        (err) => {
-          assert.equal(err.code, expectCode, `HTTP ${status} should report ${expectCode}`);
-          assert.equal(err.failure?.status, status);
+        (err: unknown) => {
+          const e = err as { code?: string; failure?: { status?: number } };
+          assert.equal(e.code, expectCode, `HTTP ${status} should report ${expectCode}`);
+          assert.equal(e.failure?.status, status);
           return true;
         },
       );
@@ -405,8 +439,8 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
     'cn',
   );
 
-  let seenTitleRequest = null;
-  const fetchImpl = async (url, init) => {
+  let seenTitleRequest: { model?: string; temperature?: number } | null = null;
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     if (u.endsWith('/api/desktop/chat-modes')) {
       return new Response(
@@ -446,7 +480,7 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
       );
     }
     if (u.endsWith('/api/desktop-sessions')) {
-      const asked = JSON.parse(String(init?.body ?? '{}')).session_id;
+      const asked = (JSON.parse(String(init?.body ?? '{}')) as { session_id?: string }).session_id;
       return new Response(
         JSON.stringify({
           access_token: 't2-p1',
@@ -459,7 +493,10 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
       );
     }
     if (u === 'https://api9.qwenwork.cn/v1/chat/completions') {
-      seenTitleRequest = JSON.parse(String(init?.body ?? '{}'));
+      seenTitleRequest = JSON.parse(String(init?.body ?? '{}')) as {
+        model?: string;
+        temperature?: number;
+      };
       return new Response(
         'data: {"choices":[{"index":0,"delta":{"content":"Short Title"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
         { status: 200, headers: { 'content-type': 'text/event-stream' } },
@@ -478,17 +515,16 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
 
   try {
     const models = await adapter.listModels('qwenwork');
-    assert.deepEqual(models[0].badge, { text: '闲时半价', tone: 'success' });
-    assert.deepEqual(models[1].badge, { text: 'New', tone: 'info' });
+    assert.deepEqual(models[0]?.badge, { text: '闲时半价', tone: 'success' });
+    assert.deepEqual(models[1]?.badge, { text: { en: 'New', zh: '新' }, tone: 'info' });
 
-    // Synchronous imageRequestPricing for VL vs text-only vs offloaded
     const vlPricing = adapter.imageRequestPricing('qwenwork', 'qwen4-max');
     assert.ok(vlPricing !== undefined);
     const prices = vlPricing.priceImages([
       {
         type: 'image',
         attachment: {
-          attachmentId: 'img-1',
+          attachmentId: 'img-1' as AttachmentId,
           mediaType: 'image/png',
           bytes: 50_000,
           width: 1500,
@@ -499,7 +535,7 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
         type: 'image',
         offloaded: true,
         attachment: {
-          attachmentId: 'img-2',
+          attachmentId: 'img-2' as AttachmentId,
           mediaType: 'image/png',
           bytes: 50_000,
           width: 1500,
@@ -507,15 +543,16 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
         },
       },
     ]);
-    assert.equal(prices[0].visualTokens, 2000);
-    assert.equal(prices[1].visualTokens, 0);
+    assert.equal(prices[0]?.visualTokens, 2000);
+    assert.equal(prices[1]?.visualTokens, 0);
 
     const textOnlyPricing = adapter.imageRequestPricing('qwenwork', 'text-only-new');
+    assert.ok(textOnlyPricing !== undefined);
     const textPrices = textOnlyPricing.priceImages([
       {
         type: 'image',
         attachment: {
-          attachmentId: 'img-3',
+          attachmentId: 'img-3' as AttachmentId,
           mediaType: 'image/png',
           bytes: 10_000,
           width: 800,
@@ -523,20 +560,20 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
         },
       },
     ]);
-    assert.equal(textPrices[0].visualTokens, 0);
+    assert.equal(textPrices[0]?.visualTokens, 0);
 
-    // session-title purpose routes via subtask_routing.title_generation
-    const chunks = [];
+    const chunks: StreamChunk[] = [];
     for await (const chunk of adapter.stream({
       provider: 'qwenwork',
       model: 'qwen4-max',
-      purpose: 'session-title',
+      purpose: 'session-title' as never,
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Summarize title' }] }],
     })) {
       chunks.push(chunk);
     }
-    assert.equal(seenTitleRequest?.model, 'qwen-flash-title');
-    assert.equal(seenTitleRequest?.temperature, 0.1);
+    const titleReq = seenTitleRequest as { model?: string; temperature?: number } | null;
+    assert.equal(titleReq?.model, 'qwen-flash-title');
+    assert.equal(titleReq?.temperature, 0.1);
     assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'Short Title'));
   } finally {
     runtime.dispose();

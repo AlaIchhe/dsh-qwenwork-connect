@@ -1,23 +1,24 @@
 /**
- * QwenWork 2.0.2 `chat-modes-v2` model catalog client and strict parser:
+ * QwenWork `chat-modes-v2` model catalog client and strict parser:
  * GET {gateway}/api/desktop/chat-modes
  */
 
 import {
-  isApiProtocol,
-  normalizeReasoningEffort,
   type ApiProtocol,
+  isApiProtocol,
   type ModelCatalogEntry,
   type ModelCatalogSnapshot,
+  normalizeReasoningEffort,
   type PromotionMeta,
   type ReasoningEffort,
   type SubtaskRouteEntry,
   type ThinkingPolicy,
 } from '../../shared/catalog.js';
-import { DEFAULT_CONTEXT_WINDOW, siteOf, type SiteId } from '../../shared/sites.js';
-import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { DEFAULT_CONTEXT_WINDOW, type SiteId, siteOf } from '../../shared/sites.js';
+import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
-import { asFiniteNumber, asNonEmptyString, isRecord, readResponseText } from '../http.js';
+import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
+import { type FetchLike, requestJson } from '../request.js';
 
 export const CHAT_MODES_V2_PATH = '/api/desktop/chat-modes';
 export const CHAT_MODES_V2_SCHEMA_VERSION = 2;
@@ -27,7 +28,9 @@ function pickLocalizedText(value: unknown): string | undefined {
   return (
     asNonEmptyString(value.zh) ??
     asNonEmptyString(value.en) ??
-    Object.values(value).map(asNonEmptyString).find((v): v is string => v !== null) ??
+    Object.values(value)
+      .map(asNonEmptyString)
+      .find((v): v is string => v !== null) ??
     undefined
   );
 }
@@ -103,20 +106,18 @@ function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefine
   const beforePriceFactor = parseNonNegNumber(
     promo.beforePromotionPriceFactor ?? promo.before_promotion_price_factor,
   );
+  const ruleId = asNonEmptyString(promo.ruleId ?? promo.rule_id);
+  const windowStart = asNonEmptyString(promo.windowStart ?? promo.window_start);
+  const windowEnd = asNonEmptyString(promo.windowEnd ?? promo.window_end);
+  const timezone = asNonEmptyString(promo.timezone);
 
   return {
     active: promo.active === true || promo.enabled === true,
     ...(badge !== undefined ? { badge } : {}),
-    ...(asNonEmptyString(promo.ruleId ?? promo.rule_id)
-      ? { ruleId: asNonEmptyString(promo.ruleId ?? promo.rule_id)! }
-      : {}),
-    ...(asNonEmptyString(promo.windowStart ?? promo.window_start)
-      ? { windowStart: asNonEmptyString(promo.windowStart ?? promo.window_start)! }
-      : {}),
-    ...(asNonEmptyString(promo.windowEnd ?? promo.window_end)
-      ? { windowEnd: asNonEmptyString(promo.windowEnd ?? promo.window_end)! }
-      : {}),
-    ...(asNonEmptyString(promo.timezone) ? { timezone: asNonEmptyString(promo.timezone)! } : {}),
+    ...(ruleId !== null ? { ruleId } : {}),
+    ...(windowStart !== null ? { windowStart } : {}),
+    ...(windowEnd !== null ? { windowEnd } : {}),
+    ...(timezone !== null ? { timezone } : {}),
     ...(beforePriceFactor !== undefined ? { beforePriceFactor } : {}),
   };
 }
@@ -155,28 +156,20 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     asNonEmptyString(raw.display_name ?? raw.displayName) ??
     id;
   const description =
-    pickLocalizedText(i18n?.description) ??
-    asNonEmptyString(raw.description) ??
-    undefined;
+    pickLocalizedText(i18n?.description) ?? asNonEmptyString(raw.description) ?? undefined;
 
   const ctxCfg = parseContextConfig(raw.context_config ?? raw.contextConfig);
   const maxInputTokens = parsePositiveInt(raw.max_input_tokens ?? raw.maxInputTokens);
   const contextWindow = ctxCfg.defaultWindow ?? maxInputTokens ?? DEFAULT_CONTEXT_WINDOW;
-  const availableContextWindows =
-    ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow];
+  const availableContextWindows = ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow];
   const maxTokens = parsePositiveInt(raw.max_output_tokens ?? raw.maxOutputTokens);
 
   const thinkingPolicy = parseThinkingPolicy(raw.thinking_policy ?? raw.thinkingPolicy);
-  const thinkingConfig = isRecord(raw.thinking_config ?? raw.thinkingConfig)
-    ? ((raw.thinking_config ?? raw.thinkingConfig) as Record<string, unknown>)
-    : null;
-  const defaultReasoningEffort = normalizeReasoningEffort(thinkingConfig?.effort);
-
-  const modelParams = isRecord(raw.model_params ?? raw.modelParams)
-    ? ({ ...(raw.model_params ?? raw.modelParams as Record<string, unknown>) } as Readonly<
-        Record<string, unknown>
-      >)
+  const thinkingConfig = raw.thinking_config ?? raw.thinkingConfig;
+  const defaultReasoningEffort = isRecord(thinkingConfig)
+    ? normalizeReasoningEffort(thinkingConfig.effort)
     : undefined;
+  const modelParams = raw.model_params ?? raw.modelParams;
 
   const billingRate = parseNonNegNumber(raw.price_factor ?? raw.priceFactor) ?? null;
   const promotion = parsePromotion(raw);
@@ -206,7 +199,7 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(thinkingPolicy !== undefined ? { thinkingPolicy } : {}),
     ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
-    ...(modelParams !== undefined ? { modelParams } : {}),
+    ...(isRecord(modelParams) ? { modelParams: { ...modelParams } } : {}),
     ...(raw.is_default === true || raw.isDefault === true ? { isDefault: true } : {}),
     ...(raw.frontier === true ? { isFrontier: true } : {}),
     ...(raw.is_new === true || raw.isNew === true ? { isNew: true } : {}),
@@ -231,15 +224,11 @@ function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRoute
     if (declaresGeminiProtocol(item)) continue;
     const format = item.format;
     if (key === null || !isApiProtocol(format)) continue;
-    const overrides = isRecord(item.request_overrides ?? item.requestOverrides)
-      ? ({ ...(item.request_overrides ?? item.requestOverrides as Record<string, unknown>) } as Readonly<
-          Record<string, unknown>
-        >)
-      : undefined;
+    const overrides = item.request_overrides ?? item.requestOverrides;
     routes[purpose] = {
       key,
-      format: format as ApiProtocol,
-      ...(overrides !== undefined ? { requestOverrides: overrides } : {}),
+      format,
+      ...(isRecord(overrides) ? { requestOverrides: { ...overrides } } : {}),
     };
   }
   return routes;
@@ -250,10 +239,7 @@ export function parseChatModesV2Payload(
   opts: { readonly fetchedAt?: number; readonly etag?: string } = {},
 ): ModelCatalogSnapshot {
   if (!isRecord(payload)) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      'chat-modes-v2 响应不是 JSON 对象。',
-    );
+    throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, 'chat-modes-v2 响应不是 JSON 对象。');
   }
   const schemaVersion = asFiniteNumber(payload.schema_version ?? payload.schemaVersion);
   if (schemaVersion !== CHAT_MODES_V2_SCHEMA_VERSION) {
@@ -278,10 +264,7 @@ export function parseChatModesV2Payload(
     models.push(entry);
   }
   if (models.length === 0) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      'chat-modes-v2 未返回任何可用模型。',
-    );
+    throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, 'chat-modes-v2 未返回任何可用模型。');
   }
 
   return {
@@ -297,67 +280,28 @@ export async function fetchChatModesV2(options: {
   readonly siteId: SiteId;
   readonly endpoint: string;
   readonly token: string;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly fetchImpl: FetchLike;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<ModelCatalogSnapshot> {
-  const { siteId, endpoint, token, fetchImpl, timeoutMs = 15_000 } = options;
+  const { siteId, endpoint, token, fetchImpl, timeoutMs, signal } = options;
   const site = siteOf(siteId);
-  const url = `${endpoint}${CHAT_MODES_V2_PATH}`;
 
-  const ac = new AbortController();
-  const timer = setTimeout(
-    () => ac.abort(new DOMException(`chat-modes timeout after ${timeoutMs}ms`, 'TimeoutError')),
-    timeoutMs,
-  );
-  const signal = options.signal ? AbortSignal.any([options.signal, ac.signal]) : ac.signal;
-
-  let response: Response;
-  let text: string;
-  try {
-    response = await fetchImpl(endpoint, url, {
+  const { response, data } = await requestJson({
+    label: 'chat-modes',
+    operation: '拉取 chat-modes-v2 模型目录',
+    url: `${endpoint}${CHAT_MODES_V2_PATH}`,
+    init: {
       method: 'GET',
       headers: buildGatewayClientHeaders(site, { token }),
-      signal,
-    });
-    text = await readResponseText(response, { signal });
-  } catch (error) {
-    if (error instanceof QwenError) throw error;
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `拉取 chat-modes-v2 模型目录失败（网络错误）：${redactSecrets(error)}`,
-      { cause: error, retryable: true },
-    );
-  } finally {
-    clearTimeout(timer);
-  }
+    },
+    fetchImpl,
+    timeoutMs,
+    signal,
+    schemaErrorCode: QwenErrorCode.CATALOG_SCHEMA_INVALID,
+  });
 
-  if (response.status === 401 || response.status === 403) {
-    throw new QwenError(
-      QwenErrorCode.API_UNAUTHORIZED,
-      `拉取模型目录鉴权失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status, retryable: false },
-    );
-  }
-  if (!response.ok) {
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `拉取模型目录失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      'chat-modes-v2 响应不是合法 JSON。',
-      { cause: error },
-    );
-  }
-
-  const etag = response.headers.get('etag') ?? response.headers.get('x-catalog-version') ?? undefined;
-  return parseChatModesV2Payload(parsed, { etag });
+  const etag =
+    response.headers.get('etag') ?? response.headers.get('x-catalog-version') ?? undefined;
+  return parseChatModesV2Payload(data, { etag });
 }

@@ -23,8 +23,8 @@ QwenWork Connect 是 DeepSeek Harness（DSH）的第三方模型插件。登录�
 
 | 环境 | 插件支持范围 |
 | --- | --- |
-| DSH | 0.2.x 从 `0.2.3-alpha.1` 起，或 0.3.x 从 `0.3.0-rc.1` 起，详见 [版本声明](./package.json) |
-| Node.js | 22.x 从 `22.19.0` 起，或 `24.0.0` 及以上（不含 23.x） |
+| DSH | 0.3.x 从 `0.3.0-rc.1` 起（不再兼容 0.2.x），详见 [版本声明](./package.json) |
+| Node.js | `24.22.3` 及以上 |
 
 > **从其他插件迁移？** 如果已经启用了注册 `qwenwork` 或 `qwenwork-intl` 的插件（如 `dsh-qwenwork-connector`），请先停用，避免重复注册。
 
@@ -95,18 +95,9 @@ dsh plugin --profile web add dsh-qwenwork-connect
 
 **联网搜索**：当 DSH 提供联网搜索服务时，插件会注册 `QwenWork Web Search`。搜索优先使用当前模型对应的已登录站点；如果没有匹配的登录记录，可能使用另一个已登录站点。对数据归属有要求时，请先确认登录的账号。
 
-## 快捷命令
+## 独立 CLI
 
-在提供命令服务的 DSH 会话中，可以直接输入以下命令。省略站点会查询所有已启用的站点。
-
-| 命令 | 用途 |
-| --- | --- |
-| `/qwenwork status` | 查看登录状态、额度和已启用模型数 / 模型总数 |
-| `/qwenwork refresh cn` | 刷新国内版模型列表和账号信息 |
-| `/qwenwork ping intl` | 分别检查国际版网关延迟和模型服务（MaaS）是否就绪 |
-| `/qwenwork help` | 查看命令格式和选项 |
-
-在服务器终端管理账号？请看 [独立 CLI 与快捷命令](./docs/cli.md)。**CLI 用本地文件保存凭据；DSH 提供原生凭据服务时，两者不共享登录状态。**
+在服务器终端或 CI 环境中管理本机凭据？请看 [独立 CLI 参考](./docs/cli.md)（支持浏览器授权、PAT 登录、多身份切换、连通性探测、企业 VPC 证书以及 `--json` 结构化输出）。**CLI 用本地文件保存凭据；DSH 提供原生凭据服务时，两者不共享登录状态。**
 
 ## 常见问题
 
@@ -120,11 +111,11 @@ dsh plugin --profile web add dsh-qwenwork-connect
 
 ### 网关正常，为什么还不能对话？
 
-在 **账号与额度** 点击 **连通性探测**。如果显示「网关正常」但同时标有 `MaaS N/A`，说明这次探测没有取得可用的模型服务地址。用 `/qwenwork ping cn`（国际版用 `intl`）检查会话是否就绪，再核对当前身份和额度。探测本身不会让模型生成回复。
+在 **账号与额度** 点击 **连通性探测**。如果显示「网关正常」但同时标有 `MaaS N/A`，说明这次探测没有取得可用的模型服务地址；请核对当前身份、额度与网络策略，或在终端运行 `npx dsh-qwenwork-connect ping --json` 排查。探测本身不会让模型生成回复。
 
-### 为什么没有快捷命令或联网搜索？
+### 为什么没有联网搜索？
 
-这两项分别依赖 DSH 的 `commands` 和 `web` 服务。未加载对应服务时，仍可用设置面板刷新模型和探测连通性。
+`QwenWork Web Search` 依赖 DSH 的 `web` 服务且需要至少一个已登录站点。未加载 `web` 服务时，不影响对话与设置面板功能。
 
 ### 如何退出登录或调整数据共享？
 
@@ -140,7 +131,8 @@ dsh plugin --profile web add dsh-qwenwork-connect
 
 - [架构与请求流程](./docs/architecture.md) — 站点隔离、鉴权、模型目录、流式响应和多轮工具调用。
 - [配置参考](./docs/configuration.md) — 界面设置、底层配置、图片预算、超时与诊断。
-- [命令参考](./docs/cli.md) — 浏览器与 PAT 登录、身份切换、凭据位置及连通性检查。
+- [独立 CLI 参考](./docs/cli.md) — 浏览器与 PAT 登录、身份切换、凭据位置、VPC TLS 与 `--json` 输出。
+- [插件详情页](./docs/DETAIL.md) — DSH 插件详情页展示文本。
 - [更新日志](./CHANGELOG.md) — 各版本变更与升级注意事项。
 
 ## 开发与贡献
@@ -152,10 +144,10 @@ npm ci
 npm run check
 ```
 
-检查依次执行 TypeScript 类型检查、构建、发布包校验和离线测试。欢迎提交 PR；涉及界面时请附脱敏截图，涉及协议或错误处理时请补充离线测试。
+检查依次执行 Biome 代码检查、TypeScript 类型检查、构建（含 `.d.ts` 类型声明）、发布包校验和离线测试（TypeScript 单元测试 + `happy-dom` React 组件测试）。欢迎提交 PR；涉及界面时请附脱敏截图，涉及协议或错误处理时请补充离线测试。
 
 ## 致谢与许可
 
-感谢 `dsh-qwen-connect`、`dsh-qwenwork-connector`、`dsh-magpie-connect`、`magpie` 和 `@magpie-community/opencode-qoder-auth` 的作者与贡献者。代码来源和版权声明见 [第三方声明](./THIRD-PARTY-NOTICES.md) 和 [MIT 许可证](./LICENSE)。
+感谢 `dsh-qwen-connect`、`dsh-qwenwork-connector`、`dsh-magpie-connect`、`magpie` 和 `@magpie-community/opencode-qoder-auth` 的作者与贡献者。本项目基于 [MIT 许可证](./LICENSE) 发布。
 
 本项目由社区独立维护，并非千问办公或 DeepSeek 官方产品。请遵守所用服务的条款和组织的数据使用要求。

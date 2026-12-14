@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { Window } from 'happy-dom';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+
+// Bundle client React components in memory while sharing the single host React instance.
+const reactResolved = {
+  react: import.meta.resolve('react'),
+  'react/jsx-runtime': import.meta.resolve('react/jsx-runtime'),
+  'react/jsx-dev-runtime': import.meta.resolve('react/jsx-dev-runtime'),
+  'react-dom': import.meta.resolve('react-dom'),
+  'react-dom/client': import.meta.resolve('react-dom/client'),
+} as const;
+
+const { outputFiles } = await build({
+  stdin: {
+    resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
+    contents: `
+      export { PluginCard } from './client/components/PluginCard';
+      export { SettingsSection, useSettingsEditor } from './client/components/SettingsSection';
+      export { ComposerCredits } from './client/components/ComposerCredits';
+      export { ModelsSection } from './client/components/ModelsSection';
+      export { QuotaBar } from './client/components/QuotaBar';
+      export { IdentitiesSection } from './client/components/IdentitiesSection';
+      export { apply as applyClientPlugin } from './client/index';
+      export { en, zh } from './client/i18n';
+      export * from './shared/contracts';
+    `,
+  },
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'browser',
+  target: 'es2022',
+  jsx: 'automatic',
+  plugins: [
+    {
+      name: 'share-host-react',
+      setup(pluginBuild) {
+        pluginBuild.onResolve(
+          { filter: /^react(\/jsx-runtime|\/jsx-dev-runtime)?$|^react-dom(\/client)?$/ },
+          (args) => ({
+            path: reactResolved[args.path as keyof typeof reactResolved],
+            external: true,
+          }),
+        );
+      },
+    },
+  ],
+});
+
+const uiModUrl = `data:text/javascript;base64,${Buffer.from(outputFiles[0]!.contents).toString('base64')}`;
+// biome-ignore lint/suspicious/noExplicitAny: dynamic in-memory esbuild module
+const uiMod = (await import(uiModUrl)) as Record<string, any>;
+
+const {
+  PluginCard,
+  SettingsSection,
+  useSettingsEditor,
+  ComposerCredits,
+  ModelsSection,
+  QuotaBar,
+  IdentitiesSection,
+  applyClientPlugin,
+  en,
+  DATA_POLICY_PATH,
+  IDENTITIES_PATH,
+  IDENTITIES_SWITCH_PATH,
+  LOGIN_PAT_PATH,
+  PING_PATH,
+  SETTINGS_PATH,
+  STATUS_PATH,
+} = uiMod;
+
+const translateEn = (key: string, params?: Record<string, string | number>): string => {
+  let text = String(en[key] ?? key);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return text;
+};
+
+function setupDom(t: test.TestContext) {
+  const win = new Window({ url: 'https://dsh.local/' });
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    MouseEvent: globalThis.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  };
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    MouseEvent: win.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+  const container = win.document.createElement('div');
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+
+  t.after(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    await win.happyDOM.close();
+    Object.assign(globalThis, prev);
+  });
+
+  return { win, container, root };
+}
+
+test('PluginCard renders signed-out PAT login flow and switches sites cleanly', async (t) => {
+  const { container, root } = setupDom(t);
+  const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url: u, method, body });
+
+    if (u.startsWith(STATUS_PATH)) {
+      const siteId = u.includes('site=intl') ? 'intl' : 'cn';
+      return Response.json({
+        siteId,
+        siteLabel: siteId === 'intl' ? 'Global' : 'China',
+        status: 'signed-out',
+        models: [],
+      });
+    }
+    if (u.startsWith(LOGIN_PAT_PATH)) {
+      return Response.json({ ok: true, siteId: 'cn', user: { name: 'Bot' } });
+    }
+    if (u.startsWith(PING_PATH)) {
+      return Response.json({ ok: true, gatewayLatencyMs: 12, maasSessionReady: true });
+    }
+    return Response.json({});
+  });
+
+  await act(async () => {
+    root.render(React.createElement(PluginCard, { t: translateEn }));
+  });
+
+  assert.match(container.textContent ?? '', /QwenWork/);
+  assert.match(container.textContent ?? '', /Browser Sign-in/);
+  assert.match(container.textContent ?? '', /PAT Sign-in/);
+
+  // Switch to Global (.ai) site tab
+  const intlTab = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Global (.ai)'),
+  );
+  assert.ok(intlTab, 'expected Global (.ai) site selector button');
+  await act(async () => {
+    intlTab.click();
+  });
+  assert.ok(
+    requests.some((r) => r.url.includes(`${STATUS_PATH}?site=intl`)),
+    'expected site switch to request intl status',
+  );
+});
+
+function SettingsHarness(props: {
+  readonly onPolicyUpdate: () => void;
+  readonly onSettingsUpdate: () => void;
+}) {
+  const editor = useSettingsEditor(translateEn);
+  const [policy, setPolicy] = React.useState({
+    mode: 'private' as 'private' | 'shared',
+    modifiable: true,
+    userType: 'personal' as const,
+  });
+  const [settings, setSettings] = React.useState({
+    maxOutputTokens: 0,
+    contextWindowTier: 0,
+    stallGuardEnabled: true,
+    stallGuardMaxContinues: 2,
+    headerTimeoutSec: 300,
+    firstContentTimeoutSec: 90,
+    idleTimeoutSec: 600,
+    imageMaxTotalMiB: 12,
+    imageMaxPerImageMiB: 4,
+    imageMaxCount: 10,
+    imageMaxPixels: 0,
+    vpcCaCertPath: '',
+    vpcInsecureTls: false,
+    debugTraceEnabled: false,
+    debugTraceLogPath: '',
+  });
+
+  return React.createElement(SettingsSection, {
+    siteId: 'cn',
+    siteLabel: 'China (.cn)',
+    signedIn: true,
+    dataPolicy: policy,
+    settings,
+    editor,
+    onSaved: (next: typeof settings) => {
+      props.onSettingsUpdate();
+      setSettings(next);
+    },
+    onDataPolicyChanged: (next: typeof policy) => {
+      props.onPolicyUpdate();
+      setPolicy(next);
+    },
+    t: translateEn,
+  });
+}
+
+test('SettingsSection toggles dataPolicy and saves global preferences through DirtyBar', async (t) => {
+  const { container, root } = setupDom(t);
+  const calls: Array<{ url: string; body: unknown }> = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url: u, body });
+    if (u.startsWith(DATA_POLICY_PATH)) {
+      return Response.json({
+        siteId: 'cn',
+        dataPolicy: { mode: 'shared', modifiable: true, userType: 'personal' },
+      });
+    }
+    if (u === SETTINGS_PATH) {
+      return Response.json({
+        settings: {
+          maxOutputTokens: 0,
+          contextWindowTier: 400_000,
+          stallGuardEnabled: true,
+          stallGuardMaxContinues: 2,
+          headerTimeoutSec: 300,
+          firstContentTimeoutSec: 90,
+          idleTimeoutSec: 600,
+          imageMaxTotalMiB: 12,
+          imageMaxPerImageMiB: 4,
+          imageMaxCount: 10,
+          imageMaxPixels: 0,
+          vpcCaCertPath: '',
+          vpcInsecureTls: false,
+          debugTraceEnabled: false,
+          debugTraceLogPath: '',
+        },
+      });
+    }
+    return Response.json({});
+  });
+
+  let policyUpdates = 0;
+  let settingsUpdates = 0;
+
+  await act(async () => {
+    root.render(
+      React.createElement(SettingsHarness, {
+        onPolicyUpdate: () => {
+          policyUpdates += 1;
+        },
+        onSettingsUpdate: () => {
+          settingsUpdates += 1;
+        },
+      }),
+    );
+  });
+
+  // Toggle Account Privacy switch
+  const switches = Array.from(
+    container.querySelectorAll('button[role="switch"], input[type="checkbox"]'),
+  );
+  assert.ok(switches.length >= 2, 'expected privacy and stall-guard switches');
+  await act(async () => {
+    (switches[0] as unknown as { click(): void }).click();
+  });
+  assert.equal(policyUpdates, 1);
+  assert.deepEqual(calls[0], { url: DATA_POLICY_PATH, body: { mode: 'shared' } });
+
+  // Select 400K context window tier chip and click Save settings
+  const chip400k = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === '400K',
+  );
+  assert.ok(chip400k, 'expected 400K chip button');
+  await act(async () => {
+    chip400k.click();
+  });
+
+  const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Save settings'),
+  );
+  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
+  await act(async () => {
+    saveBtn.click();
+  });
+
+  assert.equal(settingsUpdates, 1);
+  assert.deepEqual(calls[1], { url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } });
+  assert.match(container.textContent ?? '', /Settings saved and applied/);
+});
+
+test('ComposerCredits hides for unrelated providers and renders formatted balance for QwenWork', async (t) => {
+  const { container, root } = setupDom(t);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      siteId: 'cn',
+      status: 'signed-in',
+      tierName: 'Enterprise',
+      remaining: 1500,
+      total: 2000,
+    }),
+  );
+
+  // Unrelated provider -> renders nothing
+  await act(async () => {
+    root.render(
+      React.createElement(ComposerCredits, {
+        t: translateEn,
+        useProjection: () => ({ next: { provider: 'openai' } }),
+      }),
+    );
+  });
+  assert.equal(container.innerHTML, '');
+
+  // Active QwenWork provider -> renders pill with formatted credits
+  await act(async () => {
+    root.render(
+      React.createElement(ComposerCredits, {
+        t: translateEn,
+        useProjection: () => ({ next: { provider: 'qwenwork' } }),
+        initialState: {
+          siteId: 'cn',
+          status: 'signed-in',
+          tierName: 'Enterprise',
+          remaining: 1500,
+          total: 2000,
+        },
+      }),
+    );
+  });
+  assert.match(container.textContent ?? '', /China \(\.cn\)/);
+  assert.match(container.textContent ?? '', /1,500/);
+});
+
+test('ModelsSection adapts to v1.0 ModelList, prevents disabling the last enabled model, and toggles enabled models', async (t) => {
+  const { container, root } = setupDom(t);
+  const toggled: string[] = [];
+
+  await act(async () => {
+    root.render(
+      React.createElement(ModelsSection, {
+        models: [
+          {
+            id: 'qwen4-max',
+            name: 'Qwen4-Max',
+            format: 'anthropic/messages',
+            enabled: true,
+            isDefault: true,
+            supportsImages: true,
+            contextWindow: 1_000_000,
+          },
+          {
+            id: 'flash',
+            name: 'Flash',
+            format: 'openai/chat-completions',
+            enabled: false,
+            supportsImages: false,
+            contextWindow: 200_000,
+          },
+        ],
+        busy: false,
+        onToggle: (model: { id: string }) => {
+          toggled.push(model.id);
+        },
+        t: translateEn,
+      }),
+    );
+  });
+
+  const switches = Array.from(container.querySelectorAll('button[role="switch"]'));
+  assert.equal(switches.length, 2);
+  assert.equal(switches[0]?.hasAttribute('disabled'), true);
+  assert.equal(switches[1]?.hasAttribute('disabled'), false);
+
+  await act(async () => {
+    (switches[1] as unknown as { click(): void }).click();
+  });
+  assert.deepEqual(toggled, ['flash']);
+});
+
+test('QuotaBar renders v1.0 QuotaProgressBar and SegmentedQuotaBar for wallet buckets', async (t) => {
+  const { container, root } = setupDom(t);
+  await act(async () => {
+    root.render(
+      React.createElement(QuotaBar, {
+        status: {
+          siteId: 'cn',
+          status: 'signed-in',
+          remaining: 1500,
+          total: 2000,
+          wallets: { dailyBalance: 50, monthlyBalance: 400, longtermBalance: 1050 },
+          nextResetAt: '2026-12-28T00:00:00Z',
+        },
+        t: translateEn,
+      }),
+    );
+  });
+
+  assert.ok(container.querySelector('[role="progressbar"]'), 'expected QuotaProgressBar');
+  assert.ok(container.querySelector('.dp2-segmented-quota'), 'expected SegmentedQuotaBar');
+  assert.match(container.textContent ?? '', /75% remaining/);
+  assert.match(container.textContent ?? '', /Daily/);
+  assert.match(container.textContent ?? '', /Monthly/);
+  assert.match(container.textContent ?? '', /Long-term/);
+  assert.match(container.textContent ?? '', /2026-12-28T00:00:00Z/);
+});
+
+test('IdentitiesSection loads identities and switches via SettingsGroup/SettingsRow', async (t) => {
+  const { container, root } = setupDom(t);
+  let switchedCount = 0;
+  const seen: string[] = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    const u = String(url);
+    seen.push(u);
+    if (u.startsWith(IDENTITIES_PATH)) {
+      return Response.json({
+        siteId: 'cn',
+        identities: [
+          { userId: 'u1', target: 'c', status: 'active', current: true },
+          {
+            userId: 'u2',
+            target: 'biz',
+            orgId: 'org-1',
+            orgName: 'Acme Corp',
+            teamId: 'team-1',
+            status: 'active',
+            current: false,
+          },
+        ],
+      });
+    }
+    if (u.startsWith(IDENTITIES_SWITCH_PATH)) {
+      return Response.json({ ok: true, siteId: 'cn' });
+    }
+    return Response.json({});
+  });
+
+  await act(async () => {
+    root.render(
+      React.createElement(IdentitiesSection, {
+        siteId: 'cn',
+        onSwitched: async () => {
+          switchedCount += 1;
+        },
+        t: translateEn,
+      }),
+    );
+  });
+
+  const loadBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Load identities'),
+  );
+  assert.ok(loadBtn);
+  await act(async () => {
+    loadBtn.click();
+  });
+  assert.match(container.textContent ?? '', /Acme Corp/);
+
+  const switchBtn = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === 'Switch',
+  );
+  assert.ok(switchBtn);
+  await act(async () => {
+    switchBtn.click();
+  });
+  assert.equal(switchedCount, 1);
+  assert.ok(seen.some((u) => u.startsWith(IDENTITIES_SWITCH_PATH)));
+});
+
+test('client apply() registers dual-seat settings, icon, and composer quota slots via dsh-provider-ui v1.0', () => {
+  const registeredSlots: string[] = [];
+  const disposers: Array<() => void> = [];
+  const disposedSlots: string[] = [];
+
+  const fakeCtx = {
+    effect(fn: () => (() => void) | undefined) {
+      const d = fn();
+      if (typeof d === 'function') disposers.push(d);
+      return () => d?.();
+    },
+    locale: {
+      register: () => () => undefined,
+      bind: () => translateEn,
+    },
+    slots: {
+      register(slot: string) {
+        registeredSlots.push(slot);
+        return () => {
+          disposedSlots.push(slot);
+        };
+      },
+    },
+  };
+
+  applyClientPlugin(fakeCtx);
+  assert.deepEqual(registeredSlots.sort(), [
+    'conversation.input.right',
+    'plugins.bundle.config',
+    'settings.section',
+    'settings.section.icon',
+  ]);
+
+  for (const dispose of disposers) dispose();
+  assert.deepEqual(disposedSlots.sort(), registeredSlots.sort());
+});

@@ -13,7 +13,9 @@ export interface SseEvent {
 }
 
 function exceedsByteLimit(text: string): boolean {
-  return text.length * 3 > MAX_SSE_EVENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_SSE_EVENT_BYTES;
+  return (
+    text.length * 3 > MAX_SSE_EVENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_SSE_EVENT_BYTES
+  );
 }
 
 function createOverflowError(): QwenError {
@@ -35,9 +37,7 @@ export class SseParser {
     if (this.done) return [];
     if (chunk !== undefined && chunk !== null && chunk !== '') {
       this.buffer +=
-        typeof chunk === 'string'
-          ? chunk
-          : this.decoder.decode(chunk, { stream: true });
+        typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true });
     }
     return this.drain(false);
   }

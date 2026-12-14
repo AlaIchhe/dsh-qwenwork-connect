@@ -1,15 +1,16 @@
 /**
- * QwenWork 2.0.2 T1 -> T2 MaaS Session Credential Broker:
+ * QwenWork T1 -> T2 MaaS Session Credential Broker:
  * - Mints per-session short-lived MaaS Bearer keys via `POST /api/desktop-sessions`
  * - Rotates near-expiry T2 keys via `POST {maasBase}/v1/access-tokens/exchange` at ttl/2
  * - Singleflight per session, identity-scope isolated, targeted 401 invalidation
  */
 
 import crypto from 'node:crypto';
-import { siteOf, type SiteId } from '../../shared/sites.js';
-import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { type SiteId, siteOf } from '../../shared/sites.js';
+import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
-import { asFiniteNumber, asNonEmptyString, isRecord, readResponseText } from '../http.js';
+import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
+import { type FetchLike, requestJson, requestText } from '../request.js';
 
 export const DESKTOP_SESSIONS_PATH = '/api/desktop-sessions';
 export const ACCESS_TOKEN_EXCHANGE_PATH = '/v1/access-tokens/exchange';
@@ -34,7 +35,8 @@ export interface MaasSessionBrokerOptions {
     readonly endpoint: string;
     readonly identityScopeKey: string;
   }>;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly fetchForEndpoint?: (endpoint: string) => FetchLike;
+  readonly fetchImpl?: FetchLike;
   readonly timeoutMs?: number;
   readonly now?: () => number;
 }
@@ -77,132 +79,137 @@ function computeRefreshLeadMs(ttlMs: number): number {
   return ttlMs > 0 ? Math.floor(ttlMs / 2) : DEFAULT_REFRESH_LEAD_MS;
 }
 
+interface CachedSession {
+  readonly credential: MaasSessionCredential;
+  readonly retryAfter?: number;
+}
+
+class SessionCache {
+  readonly entries = new Map<string, CachedSession>();
+  readonly inflight = new Map<string, Promise<MaasSessionCredential>>();
+  lastKnownBaseUrl?: string;
+  private identityScope?: string;
+
+  ensureIdentityScope(scope: string): void {
+    if (this.identityScope === scope) return;
+    this.entries.clear();
+    this.inflight.clear();
+    this.identityScope = scope;
+  }
+
+  invalidate(scope: string, credentialId?: string): void {
+    if (
+      credentialId === undefined ||
+      this.entries.get(scope)?.credential.credentialId === credentialId
+    ) {
+      this.entries.delete(scope);
+    }
+  }
+}
+
 export class MaasSessionBroker {
   private readonly siteId: SiteId;
   private readonly getHostToken: MaasSessionBrokerOptions['getHostToken'];
-  private readonly fetchImpl: MaasSessionBrokerOptions['fetchImpl'];
+  private readonly resolveFetch: (endpoint: string) => FetchLike;
   private readonly timeoutMs: number;
   private readonly now: () => number;
 
-  private readonly credentials = new Map<string, MaasSessionCredential>();
-  private readonly inflight = new Map<string, Promise<MaasSessionCredential>>();
-  private readonly rotationRetryAfter = new Map<string, number>();
-  private activeIdentityScope: string | undefined;
-  private lastKnownBaseUrl: string | undefined;
+  private cache = new SessionCache();
 
   constructor(options: MaasSessionBrokerOptions) {
     this.siteId = options.siteId;
     this.getHostToken = options.getHostToken;
-    this.fetchImpl = options.fetchImpl;
+    this.resolveFetch = options.fetchForEndpoint ?? (() => options.fetchImpl ?? globalThis.fetch);
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.now = options.now ?? Date.now;
   }
 
   getLastKnownBaseUrl(): string | undefined {
-    return this.lastKnownBaseUrl;
+    return this.cache.lastKnownBaseUrl;
   }
 
-  async acquire(params: {
-    readonly sessionId?: string;
-    readonly rejectedCredentialId?: string;
-    readonly signal?: AbortSignal;
-  } = {}): Promise<MaasSessionCredential> {
+  async acquire(
+    params: {
+      readonly sessionId?: string;
+      readonly rejectedCredentialId?: string;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<MaasSessionCredential> {
+    // Capture before the first await: clear() detaches even a pending host lookup.
+    const cache = this.cache;
     const host = await this.getHostToken();
-    this.ensureIdentityScope(host.identityScopeKey);
+    cache.ensureIdentityScope(host.identityScopeKey);
 
     const scope = normalizeSessionKey(params.sessionId);
     if (params.rejectedCredentialId !== undefined) {
-      this.invalidate(scope, params.rejectedCredentialId);
+      cache.invalidate(scope, params.rejectedCredentialId);
     }
 
-    const cached = this.credentials.get(scope);
-    if (cached !== undefined && this.isUsable(cached, scope)) {
-      return cached;
+    const cached = cache.entries.get(scope);
+    if (cached !== undefined && this.isUsable(cached)) {
+      return cached.credential;
     }
 
-    const pending = this.inflight.get(scope);
+    const pending = cache.inflight.get(scope);
     if (pending !== undefined) {
       return pending;
     }
 
-    const identityAtStart = host.identityScopeKey;
-    const run = this.resolveFresh(scope, params.sessionId, cached, host, params.signal)
+    const run = this.resolveFresh(params.sessionId, cached?.credential, host, params.signal)
       .then((next) => {
-        if (this.activeIdentityScope === identityAtStart) {
-          this.credentials.set(scope, next);
-          this.lastKnownBaseUrl = next.baseUrl;
+        // An identity switch may have replaced this flight, even for the same key.
+        if (cache.inflight.get(scope) === run) {
+          cache.entries.set(scope, next);
+          cache.lastKnownBaseUrl = next.credential.baseUrl;
         }
-        return next;
+        return next.credential;
       })
       .finally(() => {
-        if (this.inflight.get(scope) === run) {
-          this.inflight.delete(scope);
+        if (cache.inflight.get(scope) === run) {
+          cache.inflight.delete(scope);
         }
       });
 
-    this.inflight.set(scope, run);
+    cache.inflight.set(scope, run);
     return run;
   }
 
   invalidate(sessionId: string | undefined, credentialId?: string): void {
-    const scope = normalizeSessionKey(sessionId);
-    const current = this.credentials.get(scope);
-    if (current === undefined) return;
-    if (credentialId !== undefined && current.credentialId !== credentialId) return;
-    this.credentials.delete(scope);
-    this.rotationRetryAfter.delete(scope);
+    this.cache.invalidate(normalizeSessionKey(sessionId), credentialId);
   }
 
   clear(): void {
-    this.credentials.clear();
-    this.inflight.clear();
-    this.rotationRetryAfter.clear();
-    this.activeIdentityScope = undefined;
-    this.lastKnownBaseUrl = undefined;
-  }
-
-  private ensureIdentityScope(identityScopeKey: string): void {
-    if (this.activeIdentityScope !== identityScopeKey) {
-      this.credentials.clear();
-      this.inflight.clear();
-      this.rotationRetryAfter.clear();
-      this.activeIdentityScope = identityScopeKey;
-    }
+    this.cache = new SessionCache();
   }
 
   private isExpired(cred: MaasSessionCredential): boolean {
     return cred.expiresAtMs > 0 && cred.expiresAtMs <= this.now();
   }
 
-  private isUsable(cred: MaasSessionCredential, scope: string): boolean {
+  private isUsable({ credential: cred, retryAfter = 0 }: CachedSession): boolean {
     if (cred.expiresAtMs === 0) return true;
     if (this.isExpired(cred)) return false;
-    const retryAfter = this.rotationRetryAfter.get(scope) ?? 0;
     if (retryAfter > this.now()) return true;
     return cred.expiresAtMs - this.now() > computeRefreshLeadMs(cred.ttlMs);
   }
 
   private async resolveFresh(
-    scope: string,
     requestedSessionId: string | undefined,
     existing: MaasSessionCredential | undefined,
     host: { readonly token: string; readonly endpoint: string },
     signal?: AbortSignal,
-  ): Promise<MaasSessionCredential> {
+  ): Promise<CachedSession> {
     if (existing !== undefined && !this.isExpired(existing) && existing.ttlMs > 0) {
       const exchanged = await this.exchange(existing, signal);
       if (exchanged.status === 'success') {
-        this.rotationRetryAfter.delete(scope);
-        return exchanged.credential;
+        return { credential: exchanged.credential };
       }
       if (exchanged.status === 'unavailable') {
-        this.rotationRetryAfter.set(scope, this.now() + ROTATION_RETRY_DELAY_MS);
-        return existing;
+        return { credential: existing, retryAfter: this.now() + ROTATION_RETRY_DELAY_MS };
       }
-      this.rotationRetryAfter.delete(scope);
     }
 
-    return this.mint(host.endpoint, host.token, requestedSessionId, signal);
+    return { credential: await this.mint(host.endpoint, host.token, requestedSessionId, signal) };
   }
 
   private async mint(
@@ -212,67 +219,30 @@ export class MaasSessionBroker {
     signal?: AbortSignal,
   ): Promise<MaasSessionCredential> {
     const site = siteOf(this.siteId);
-    const url = `${gatewayOrigin}${DESKTOP_SESSIONS_PATH}`;
     const sessionUuid = normalizeDesktopSessionUuid(requestedSessionId);
     const requestBody = sessionUuid ? { session_id: sessionUuid } : {};
 
-    const ac = new AbortController();
-    const timer = setTimeout(
-      () => ac.abort(new DOMException(`desktop-sessions timeout after ${this.timeoutMs}ms`, 'TimeoutError')),
-      this.timeoutMs,
-    );
-    const reqSignal = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
-
-    let response: Response;
-    let text: string;
-    try {
-      response = await this.fetchImpl(gatewayOrigin, url, {
+    const { data: parsed } = await requestJson({
+      label: 'desktop-sessions',
+      operation: '签发 MaaS 会话令牌',
+      url: `${gatewayOrigin}${DESKTOP_SESSIONS_PATH}`,
+      init: {
         method: 'POST',
         headers: {
           ...buildGatewayClientHeaders(site, { token: hostToken }),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(requestBody),
-        signal: reqSignal,
-      });
-      text = await readResponseText(response, { signal: reqSignal, maxBytes: 128 * 1024 });
-    } catch (error) {
-      if (error instanceof QwenError) throw error;
-      throw new QwenError(
-        QwenErrorCode.MAAS_MINT_FAILED,
-        `签发 MaaS 会话令牌失败（网络错误）：${redactSecrets(error)}`,
-        { cause: error, retryable: true },
-      );
-    } finally {
-      clearTimeout(timer);
-    }
+      },
+      fetchImpl: this.resolveFetch(gatewayOrigin),
+      timeoutMs: this.timeoutMs,
+      maxBytes: 128 * 1024,
+      signal,
+      networkErrorCode: QwenErrorCode.MAAS_MINT_FAILED,
+      httpErrorCode: QwenErrorCode.MAAS_MINT_FAILED,
+      schemaErrorCode: QwenErrorCode.MAAS_MINT_FAILED,
+    });
 
-    if (response.status === 401 || response.status === 403) {
-      throw new QwenError(
-        QwenErrorCode.API_UNAUTHORIZED,
-        `签发 MaaS 会话令牌鉴权失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-        { status: response.status, retryable: false },
-      );
-    }
-    if (!response.ok) {
-      throw new QwenError(
-        QwenErrorCode.MAAS_MINT_FAILED,
-        `签发 MaaS 会话令牌失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-        {
-          status: response.status,
-          retryable: response.status >= 500 || response.status === 429,
-        },
-      );
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch (error) {
-      throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应不是合法 JSON。', {
-        cause: error,
-      });
-    }
     if (!isRecord(parsed)) {
       throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应格式无效。');
     }
@@ -318,25 +288,22 @@ export class MaasSessionBroker {
     | { readonly status: 'unavailable' }
   > {
     const url = `${current.baseUrl}${ACCESS_TOKEN_EXCHANGE_PATH}`;
-    const ac = new AbortController();
-    const timer = setTimeout(
-      () => ac.abort(new DOMException(`access-tokens/exchange timeout after ${this.timeoutMs}ms`, 'TimeoutError')),
-      this.timeoutMs,
-    );
-    const reqSignal = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
-
+    const fetchImpl = this.resolveFetch(current.baseUrl);
     try {
-      const response = await this.fetchImpl(current.baseUrl, url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${current.accessToken}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ ttl_ms: current.ttlMs }),
-        signal: reqSignal,
-      });
-      const text = await readResponseText(response, { signal: reqSignal, maxBytes: 64 * 1024 });
+      const { response, text } = await requestText(
+        { label: 'access-tokens/exchange', timeoutMs: this.timeoutMs, signal, maxBytes: 64 * 1024 },
+        (reqSignal) =>
+          fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${current.accessToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ ttl_ms: current.ttlMs }),
+            signal: reqSignal,
+          }),
+      );
       if (!response.ok) {
         return { status: response.status === 401 ? 'rejected' : 'unavailable' };
       }
@@ -359,8 +326,6 @@ export class MaasSessionBroker {
       };
     } catch {
       return { status: 'unavailable' };
-    } finally {
-      clearTimeout(timer);
     }
   }
 }

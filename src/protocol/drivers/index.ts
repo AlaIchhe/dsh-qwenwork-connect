@@ -20,18 +20,8 @@ export function driverForProtocol(protocol: ApiProtocol): ProtocolDriver {
   return DRIVERS[protocol];
 }
 
-export {
-  anthropicMessagesDriver,
-  geminiGenerateContentDriver,
-  openAiChatDriver,
-  openAiResponsesDriver,
-};
-export { countAnthropicTokens } from './anthropic.js';
-export {
-  GEMINI_CONTENTS_PATH,
-  convertJsonSchemaToGeminiOpenApiSchema,
-} from './gemini.js';
-export { compactResponsesHistory } from './openai-responses.js';
+export { GEMINI_CONTENTS_PATH } from './gemini.js';
+export { convertJsonSchemaToGeminiOpenApiSchema } from './gemini-schema.js';
 export type {
   DriverContentPart,
   DriverEncodedRequest,
@@ -47,3 +37,9 @@ export type {
   NormalizedUsage,
   ProtocolDriver,
 } from './types.js';
+export {
+  anthropicMessagesDriver,
+  geminiGenerateContentDriver,
+  openAiChatDriver,
+  openAiResponsesDriver,
+};

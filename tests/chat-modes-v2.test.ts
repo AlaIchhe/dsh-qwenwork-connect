@@ -1,13 +1,13 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {
+  describeModel,
+  formatModelDisplayName,
+  parseChatModesV2Payload,
   QwenError,
   QwenErrorCode,
-  parseChatModesV2Payload,
   resolveModelReasoningOptions,
-  formatModelDisplayName,
-  describeModel,
-} from '../dist/core/index.js';
+} from 'dsh-qwenwork-connect/core';
 
 const SAMPLE_CHAT_MODES = {
   schema_version: 2,
@@ -85,7 +85,7 @@ test('parseChatModesV2Payload parses models, thinking_policy, promotion, and sub
   assert.equal(snapshot.etag, 'W/"v2"');
   assert.equal(snapshot.models.length, 2);
 
-  const qwen4 = snapshot.models[0];
+  const qwen4 = snapshot.models[0]!;
   assert.equal(qwen4.id, 'qwen4-max');
   assert.equal(qwen4.format, 'anthropic/messages');
   assert.equal(qwen4.supportsImages, true);
@@ -99,7 +99,7 @@ test('parseChatModesV2Payload parses models, thinking_policy, promotion, and sub
     defaultEffort: 'high',
   });
 
-  const ling = snapshot.models[1];
+  const ling = snapshot.models[1]!;
   assert.equal(ling.supportsImages, false);
   assert.equal(ling.originalBillingRate, 1.0);
   assert.equal(ling.promotion?.active, true);
@@ -115,7 +115,7 @@ test('parseChatModesV2Payload parses models, thinking_policy, promotion, and sub
 test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown format', () => {
   assert.throws(
     () => parseChatModesV2Payload({ schema_version: 1, catalog: [] }),
-    (err) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
+    (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
   );
 
   assert.throws(
@@ -124,7 +124,7 @@ test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown f
         schema_version: 2,
         catalog: [{ key: 'weird', enable: true, format: 'legacy/cosy' }],
       }),
-    (err) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
+    (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
   );
 });
 
@@ -179,7 +179,7 @@ test('parseChatModesV2Payload recognizes Gemini protocol fields (2.5.x) and excl
       ['gemini-direct-format', 'gemini'],
     ],
   );
-  assert.match(describeModel(snapshot.models[0]), /Gemini/);
+  assert.match(describeModel(snapshot.models[0]!), /Gemini/);
   assert.equal(snapshot.subtaskRouting.session_title, undefined);
   assert.equal(snapshot.subtaskRouting.auto_mode_classifier?.key, 'lite');
 });

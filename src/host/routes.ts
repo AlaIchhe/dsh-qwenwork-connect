@@ -1,11 +1,12 @@
 /**
  * Declarative local HTTP routes for the browser settings panel & composer quota pill.
- * Delegates request authorization strictly to DSH 0.2.3+ WebServer (`webserver/authorize` peer)
- * and requires an owner peer.
+ * Delegates request authorization strictly to DSH 0.3 WebServer (`webserver/authorize` peer)
+ * and requires an authenticated `owner` principal.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isQwenError, redactSecrets } from '../protocol/errors.js';
+import { disabledForSite, nextRawConfig, wouldLeaveNone } from '../runtime/model-preferences.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
   DATA_POLICY_PATH,
@@ -23,14 +24,7 @@ import {
   siteFromRequestUrl,
 } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
-import {
-  disabledForSite,
-  nextRawConfig,
-  nextSettingsRawConfig,
-  settingsSnapshotOf,
-  validateSettingsPatch,
-  wouldLeaveNone,
-} from './config.js';
+import { nextSettingsRawConfig, settingsSnapshotOf, validateSettingsPatch } from './config.js';
 import type {
   HostContext,
   LoggerLike,
@@ -42,6 +36,16 @@ import type {
 const MAX_BODY_BYTES = 8192;
 const READ_BODY_TIMEOUT_MS = 10_000;
 
+/** Throw from the editor callback so an invalid candidate is never committed. */
+class InvalidConfigChange extends Error {
+  constructor(
+    readonly code: 'invalid-settings' | 'last-model',
+    hint: string,
+  ) {
+    super(hint);
+  }
+}
+
 export interface PluginRoutesDeps {
   readonly rootCtx: HostContext;
   readonly rawConfig: unknown;
@@ -50,21 +54,32 @@ export interface PluginRoutesDeps {
   readonly logger?: LoggerLike;
 }
 
-type RouteAdmission =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly status: 403; readonly body: { readonly error: 'forbidden' } };
+type HttpMethod = 'GET' | 'POST';
 
-function admitRequest(peer: OptionalPeerScope | undefined): RouteAdmission {
-  if (peer === undefined) {
-    return { ok: false, status: 403, body: { error: 'forbidden' } };
-  }
-  if (peer.principal?.kind !== undefined && peer.principal.kind !== 'owner') {
-    return { ok: false, status: 403, body: { error: 'forbidden' } };
-  }
-  return { ok: true };
+interface RouteContext {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly rawUrl: string | undefined;
+  readonly siteId: SiteId;
+  readonly runtime?: SiteRuntime;
+  readonly signal: AbortSignal;
+  readonly editConfig: (
+    change: (current: Record<string, unknown>) => Record<string, unknown>,
+  ) => Promise<void>;
+}
+
+interface RouteDefinition {
+  readonly path: string;
+  readonly requiresSite?: boolean;
+  readonly handlers: Partial<Record<HttpMethod, (ctx: RouteContext) => Promise<void> | void>>;
+}
+
+function isOwnerPeer(peer: OptionalPeerScope | undefined): boolean {
+  return peer?.principal?.kind === 'owner';
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -73,47 +88,84 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function sendConfigError(res: ServerResponse, code: string, error: unknown): void {
+  if (error instanceof InvalidConfigChange) {
+    sendJson(res, 400, { error: error.code, hint: error.message });
+  } else {
+    sendJson(res, 400, { error: code, hint: redactSecrets(error, 200) });
+  }
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const succeed = (value: Record<string, unknown>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const onAbort = () => {
+      req.destroy();
+      fail(new DOMException('request aborted', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const timer = setTimeout(() => {
       req.destroy();
-      reject(new Error('request body timeout'));
+      fail(new Error('request body timeout'));
     }, READ_BODY_TIMEOUT_MS);
 
     req.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.byteLength;
       if (total > MAX_BODY_BYTES) {
-        clearTimeout(timer);
         req.destroy();
-        reject(new Error('request body too large'));
+        fail(new Error('request body too large'));
         return;
       }
       chunks.push(buf);
     });
     req.on('end', () => {
-      clearTimeout(timer);
       const text = Buffer.concat(chunks).toString('utf8').trim();
       if (text === '') {
-        resolve({});
+        succeed({});
         return;
       }
       try {
         const parsed: unknown = JSON.parse(text);
         if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          reject(new Error('body must be a JSON object'));
+          fail(new Error('body must be a JSON object'));
           return;
         }
-        resolve(parsed as Record<string, unknown>);
+        succeed(parsed as Record<string, unknown>);
       } catch {
-        reject(new Error('invalid JSON body'));
+        fail(new Error('invalid JSON body'));
       }
     });
     req.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
+      fail(error instanceof Error ? error : new Error(String(error)));
     });
   });
 }
@@ -135,9 +187,249 @@ function queryParam(rawUrl: string | undefined, key: string): string | null {
   }
 }
 
+function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefinition> {
+  const routes: readonly RouteDefinition[] = [
+    {
+      path: SETTINGS_PATH,
+      requiresSite: false,
+      handlers: {
+        GET: ({ res }) => {
+          sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(deps.rawConfig) });
+        },
+        POST: async ({ req, res, signal, editConfig }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            let contextWindowChanged = false;
+            let savedRaw: Record<string, unknown> | undefined;
+            await editConfig((cur) => {
+              const current = settingsSnapshotOf(cur);
+              const validated = validateSettingsPatch(body, current);
+              if (!validated.ok) throw new InvalidConfigChange('invalid-settings', validated.error);
+              contextWindowChanged =
+                validated.patch.contextWindowTier !== undefined &&
+                validated.patch.contextWindowTier !== current.contextWindowTier;
+              savedRaw = nextSettingsRawConfig(cur, validated.patch);
+              return savedRaw;
+            });
+            if (contextWindowChanged) {
+              for (const id of deps.runtimes.keys()) {
+                deps.onModelsChanged?.(id);
+              }
+            }
+            sendJson(res, 200, {
+              ok: true,
+              settings: settingsSnapshotOf(savedRaw ?? deps.rawConfig),
+            });
+          } catch (error) {
+            sendConfigError(res, 'settings-save-failed', error);
+          }
+        },
+      },
+    },
+    {
+      path: STATUS_PATH,
+      requiresSite: true,
+      handlers: {
+        GET: async ({ res, rawUrl, runtime, signal }) => {
+          const force = queryParam(rawUrl, 'force') === '1';
+          const status = await runtime!.buildStatusResponse(force, signal);
+          sendJson(res, 200, status);
+        },
+      },
+    },
+    {
+      path: LOGIN_START_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ res, runtime }) => {
+          try {
+            const started = await runtime!.startLogin();
+            sendJson(res, 200, started);
+          } catch (error) {
+            sendJson(res, 500, { error: 'login-start-failed', hint: redactSecrets(error, 200) });
+          }
+        },
+      },
+    },
+    {
+      path: LOGIN_STATUS_PATH,
+      requiresSite: true,
+      handlers: {
+        GET: ({ res, runtime }) => {
+          sendJson(res, 200, runtime!.getLoginStatus());
+        },
+      },
+    },
+    {
+      path: LOGIN_PAT_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const token = typeof body.personalToken === 'string' ? body.personalToken.trim() : '';
+            if (token === '') {
+              sendJson(res, 400, {
+                error: 'invalid-pat',
+                hint: '请提供有效的 Personal Access Token。',
+              });
+              return;
+            }
+            const credential = await runtime!.loginWithPat(token, signal);
+            sendJson(res, 200, {
+              ok: true,
+              siteId,
+              account: {
+                id: credential.user.id,
+                name: credential.user.name,
+                organizationId: credential.user.organizationId,
+                email: credential.user.email,
+              },
+            });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'PAT_INVALID' ? 401 : 500;
+            sendJson(res, status, { error: 'pat-login-failed', hint: redactSecrets(error, 200) });
+          }
+        },
+      },
+    },
+    {
+      path: LOGOUT_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ res, siteId, runtime }) => {
+          try {
+            const removed = await runtime!.logout();
+            sendJson(res, 200, { ok: true, removed, siteId });
+          } catch (error) {
+            sendJson(res, 500, { error: 'logout-failed', hint: redactSecrets(error, 200) });
+          }
+        },
+      },
+    },
+    {
+      path: IDENTITIES_PATH,
+      requiresSite: true,
+      handlers: {
+        GET: async ({ res, siteId, runtime, signal }) => {
+          try {
+            const identities = await runtime!.listIdentities(signal);
+            sendJson(res, 200, { siteId, identities });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 500;
+            sendJson(res, status, {
+              error: 'identities-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
+        },
+      },
+    },
+    {
+      path: IDENTITIES_SWITCH_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const target = body.target === 'c' || body.target === 'biz' ? body.target : undefined;
+            if (target === undefined) {
+              sendJson(res, 400, { error: 'invalid-target', hint: 'target 必须为 "c" 或 "biz"。' });
+              return;
+            }
+            const teamId = typeof body.teamId === 'string' ? body.teamId.trim() : undefined;
+            const orgId = typeof body.orgId === 'string' ? body.orgId.trim() : undefined;
+            await runtime!.switchIdentity({ target, teamId, orgId }, signal);
+            sendJson(res, 200, { ok: true, siteId });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
+            sendJson(res, status, {
+              error: 'identity-switch-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
+        },
+      },
+    },
+    {
+      path: DATA_POLICY_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const mode = body.mode === 'private' || body.mode === 'shared' ? body.mode : undefined;
+            if (mode === undefined) {
+              sendJson(res, 400, {
+                error: 'invalid-data-policy',
+                hint: 'mode 必须为 "private" 或 "shared"。',
+              });
+              return;
+            }
+            const dataPolicy = await runtime!.updateDataPolicy(mode, signal);
+            sendJson(res, 200, { ok: true, siteId, dataPolicy });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
+            sendJson(res, status, {
+              error: 'data-policy-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
+        },
+      },
+    },
+    {
+      path: MODELS_TOGGLE_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal, editConfig }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const model = typeof body.model === 'string' ? body.model.trim() : '';
+            const enabled = typeof body.enabled === 'boolean' ? body.enabled : undefined;
+            if (model === '' || enabled === undefined) {
+              sendJson(res, 400, {
+                error: 'invalid-toggle',
+                hint: '必须提供 model 与 enabled 字段。',
+              });
+              return;
+            }
+            await editConfig((cur) => {
+              if (
+                wouldLeaveNone(runtime!.allModels(), disabledForSite(cur, siteId), model, enabled)
+              ) {
+                throw new InvalidConfigChange('last-model', '至少保留一个启用模型。');
+              }
+              return nextRawConfig(cur, siteId, model, enabled);
+            });
+            deps.onModelsChanged?.(siteId);
+            sendJson(res, 200, { ok: true, siteId, model, enabled });
+          } catch (error) {
+            sendConfigError(res, 'toggle-failed', error);
+          }
+        },
+      },
+    },
+    {
+      path: PING_PATH,
+      requiresSite: true,
+      handlers: {
+        GET: async ({ res, runtime, signal }) => {
+          const result = await runtime!.ping(signal);
+          sendJson(res, result.ok ? 200 : 502, result);
+        },
+      },
+    },
+  ];
+
+  return new Map(routes.map((route) => [route.path, route]));
+}
+
 export function createPluginRoutesHandler(
   deps: PluginRoutesDeps,
 ): (req: IncomingMessage, res: ServerResponse, peer?: OptionalPeerScope) => Promise<void> {
+  const routeTable = buildRouteTable(deps);
+
   const editConfig = async (
     change: (current: Record<string, unknown>) => Record<string, unknown>,
   ): Promise<void> => {
@@ -146,196 +438,67 @@ export function createPluginRoutesHandler(
     if (editor === undefined || entry === undefined) {
       throw new Error('DSH configEditor 服务不可用，无法持久化配置。');
     }
-    await editor.edit(entry, (current) => change(current));
+    await editor.edit(entry, change);
   };
 
   return async (req, res, peer) => {
-    const admission = admitRequest(peer);
-    if (!admission.ok) {
-      sendJson(res, admission.status, admission.body);
+    if (!isOwnerPeer(peer)) {
+      sendJson(res, 403, { error: 'forbidden' });
       return;
     }
 
-    const method = (req.method ?? 'GET').toUpperCase();
+    const method = (req.method ?? 'GET').toUpperCase() as HttpMethod;
     const pathname = pathnameOf(req.url);
+    const route = routeTable.get(pathname);
+    if (route === undefined) {
+      sendJson(res, 404, { error: 'not-found', path: pathname });
+      return;
+    }
+
+    const handler = route.handlers[method];
+    if (handler === undefined) {
+      if (!res.writableEnded && !res.destroyed) {
+        const allow = Object.keys(route.handlers).join(', ');
+        res.writeHead(405, {
+          allow,
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'method-not-allowed' }));
+      }
+      return;
+    }
+
     const siteId = siteFromRequestUrl(req.url);
     const runtime = deps.runtimes.get(siteId);
-
-    if (pathname === SETTINGS_PATH) {
-      if (method === 'GET') {
-        sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(deps.rawConfig) });
-        return;
-      }
-      if (method === 'POST') {
-        try {
-          const body = await readJsonBody(req);
-          const current = settingsSnapshotOf(deps.rawConfig);
-          const validated = validateSettingsPatch(body, current);
-          if (!validated.ok) {
-            sendJson(res, 400, { error: 'invalid-settings', hint: validated.error });
-            return;
-          }
-          let savedRaw: Record<string, unknown> | undefined;
-          await editConfig((cur) => {
-            savedRaw = nextSettingsRawConfig(cur, validated.patch);
-            return savedRaw;
-          });
-          if (validated.patch.contextWindowTier !== undefined) {
-            for (const id of deps.runtimes.keys()) {
-              deps.onModelsChanged?.(id);
-            }
-          }
-          sendJson(res, 200, { ok: true, settings: settingsSnapshotOf(savedRaw ?? deps.rawConfig) });
-        } catch (error) {
-          sendJson(res, 400, { error: 'settings-save-failed', hint: redactSecrets(error, 200) });
-        }
-        return;
-      }
-      sendJson(res, 405, { error: 'method-not-allowed' });
-      return;
-    }
-
-    if (runtime === undefined) {
+    if (route.requiresSite !== false && runtime === undefined) {
       sendJson(res, 404, { error: 'site-disabled', siteId });
       return;
     }
 
-    if (pathname === STATUS_PATH && method === 'GET') {
-      const force = queryParam(req.url, 'force') === '1';
-      const status = await runtime.buildStatusResponse(force);
-      sendJson(res, 200, status);
-      return;
-    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on?.('close', onClose);
 
-    if (pathname === LOGIN_START_PATH && method === 'POST') {
-      try {
-        const started = await runtime.startLogin();
-        sendJson(res, 200, started);
-      } catch (error) {
-        sendJson(res, 500, { error: 'login-start-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
+    try {
+      await handler({
+        req,
+        res,
+        rawUrl: req.url,
+        siteId,
+        runtime,
+        signal: controller.signal,
+        editConfig,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      deps.logger?.warn?.('dsh-qwenwork-connect: route handler failed', pathname, error);
+      sendJson(res, 500, { error: 'internal-error', hint: redactSecrets(error, 200) });
+    } finally {
+      res.off?.('close', onClose);
     }
-
-    if (pathname === LOGIN_STATUS_PATH && method === 'GET') {
-      sendJson(res, 200, runtime.getLoginStatus());
-      return;
-    }
-
-    if (pathname === LOGIN_PAT_PATH && method === 'POST') {
-      try {
-        const body = await readJsonBody(req);
-        const token = typeof body.personalToken === 'string' ? body.personalToken.trim() : '';
-        if (token === '') {
-          sendJson(res, 400, { error: 'invalid-pat', hint: '请提供有效的 Personal Access Token。' });
-          return;
-        }
-        const credential = await runtime.loginWithPat(token);
-        sendJson(res, 200, {
-          ok: true,
-          siteId,
-          account: {
-            id: credential.user.id,
-            name: credential.user.name,
-            organizationId: credential.user.organizationId,
-            email: credential.user.email,
-          },
-        });
-      } catch (error) {
-        const status = isQwenError(error) && error.code === 'PAT_INVALID' ? 401 : 500;
-        sendJson(res, status, { error: 'pat-login-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === LOGOUT_PATH && method === 'POST') {
-      try {
-        const removed = await runtime.logout();
-        sendJson(res, 200, { ok: true, removed, siteId });
-      } catch (error) {
-        sendJson(res, 500, { error: 'logout-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === IDENTITIES_PATH && method === 'GET') {
-      try {
-        const identities = await runtime.listIdentities();
-        sendJson(res, 200, { siteId, identities });
-      } catch (error) {
-        const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 500;
-        sendJson(res, status, { error: 'identities-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === IDENTITIES_SWITCH_PATH && method === 'POST') {
-      try {
-        const body = await readJsonBody(req);
-        const target = body.target === 'c' || body.target === 'biz' ? body.target : undefined;
-        if (target === undefined) {
-          sendJson(res, 400, { error: 'invalid-target', hint: 'target 必须为 "c" 或 "biz"。' });
-          return;
-        }
-        const teamId = typeof body.teamId === 'string' ? body.teamId.trim() : undefined;
-        const orgId = typeof body.orgId === 'string' ? body.orgId.trim() : undefined;
-        await runtime.switchIdentity({ target, teamId, orgId });
-        sendJson(res, 200, { ok: true, siteId });
-      } catch (error) {
-        const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
-        sendJson(res, status, { error: 'identity-switch-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === DATA_POLICY_PATH && method === 'POST') {
-      try {
-        const body = await readJsonBody(req);
-        const mode =
-          body.mode === 'private' || body.mode === 'shared' ? body.mode : undefined;
-        if (mode === undefined) {
-          sendJson(res, 400, { error: 'invalid-data-policy', hint: 'mode 必须为 "private" 或 "shared"。' });
-          return;
-        }
-        const dataPolicy = await runtime.updateDataPolicy(mode);
-        sendJson(res, 200, { ok: true, siteId, dataPolicy });
-      } catch (error) {
-        const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
-        sendJson(res, status, { error: 'data-policy-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === MODELS_TOGGLE_PATH && method === 'POST') {
-      try {
-        const body = await readJsonBody(req);
-        const model = typeof body.model === 'string' ? body.model.trim() : '';
-        const enabled = typeof body.enabled === 'boolean' ? body.enabled : undefined;
-        if (model === '' || enabled === undefined) {
-          sendJson(res, 400, { error: 'invalid-toggle', hint: '必须提供 model 与 enabled 字段。' });
-          return;
-        }
-        const disabled = disabledForSite(deps.rawConfig, siteId);
-        if (wouldLeaveNone(runtime.allModels(), disabled, model, enabled)) {
-          sendJson(res, 400, { error: 'last-model', hint: '至少保留一个启用模型。' });
-          return;
-        }
-        await editConfig((cur) => nextRawConfig(cur, siteId, model, enabled));
-        deps.onModelsChanged?.(siteId);
-        sendJson(res, 200, { ok: true, siteId, model, enabled });
-      } catch (error) {
-        sendJson(res, 400, { error: 'toggle-failed', hint: redactSecrets(error, 200) });
-      }
-      return;
-    }
-
-    if (pathname === PING_PATH && method === 'GET') {
-      const result = await runtime.ping();
-      sendJson(res, result.ok ? 200 : 502, result);
-      return;
-    }
-
-    sendJson(res, 404, { error: 'not-found', path: pathname });
   };
 }
 

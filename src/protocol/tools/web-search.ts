@@ -1,11 +1,12 @@
 /**
- * QwenWork 2.0.2 built-in MaaS Web Search endpoint:
+ * QwenWork built-in MaaS Web Search endpoint:
  * POST {maasBase}/v1/tools/web-search (using T2 MaaS Bearer token)
  */
 
-import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildMaasRequestHeaders } from '../headers.js';
-import { asNonEmptyString, isRecord, readResponseText } from '../http.js';
+import { asNonEmptyString, isRecord } from '../http.js';
+import { type FetchLike, requestJson } from '../request.js';
 
 export const MAAS_WEB_SEARCH_PATH = '/v1/tools/web-search';
 
@@ -42,7 +43,7 @@ export async function runMaasWebSearch(options: {
   readonly query: string;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
+  readonly fetchImpl: FetchLike;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<WebSearchResponse> {
@@ -52,20 +53,12 @@ export async function runMaasWebSearch(options: {
   }
   const maxResults = Math.max(1, Math.min(50, Math.floor(options.maxResults ?? 5)));
   const count = Math.min(50, Math.max(10, Math.ceil(maxResults / 10) * 10));
-  const timeoutMs = options.timeoutMs ?? 20_000;
 
-  const ac = new AbortController();
-  const timer = setTimeout(
-    () => ac.abort(new DOMException(`web-search timeout after ${timeoutMs}ms`, 'TimeoutError')),
-    timeoutMs,
-  );
-  const signal = options.signal ? AbortSignal.any([options.signal, ac.signal]) : ac.signal;
-
-  const url = `${options.maasBaseUrl}${MAAS_WEB_SEARCH_PATH}`;
-  let response: Response;
-  let text: string;
-  try {
-    response = await options.fetchImpl(options.maasBaseUrl, url, {
+  const { data: parsed } = await requestJson({
+    label: 'web-search',
+    operation: 'QwenWork Web Search',
+    url: `${options.maasBaseUrl}${MAAS_WEB_SEARCH_PATH}`,
+    init: {
       method: 'POST',
       headers: buildMaasRequestHeaders({
         token: options.accessToken,
@@ -80,43 +73,12 @@ export async function runMaasWebSearch(options: {
           ? { recency: RECENCY_BY_RANGE[options.timeRange] }
           : {}),
       }),
-      signal,
-    });
-    text = await readResponseText(response, { signal });
-  } catch (error) {
-    if (error instanceof QwenError) throw error;
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `QwenWork Web Search 网络失败：${redactSecrets(error)}`,
-      { cause: error, retryable: true },
-    );
-  } finally {
-    clearTimeout(timer);
-  }
+    },
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs ?? 20_000,
+    signal: options.signal,
+  });
 
-  if (response.status === 401 || response.status === 403) {
-    throw new QwenError(
-      QwenErrorCode.API_UNAUTHORIZED,
-      `Web Search 鉴权失败（HTTP ${response.status}）`,
-      { status: response.status },
-    );
-  }
-  if (!response.ok) {
-    throw new QwenError(
-      QwenErrorCode.API_ERROR,
-      `Web Search 失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, 'Web Search 响应不是合法 JSON。', {
-      cause: error,
-    });
-  }
   const rec = isRecord(parsed) ? parsed : {};
   const rawResults = Array.isArray(rec.results) ? rec.results : [];
   const results: WebSearchResultItem[] = [];
@@ -129,7 +91,8 @@ export async function runMaasWebSearch(options: {
     const snippet = asNonEmptyString(item.snippet);
     const publishedAt = asNonEmptyString(item.published_at);
     const siteName = asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name);
-    const score = typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : undefined;
+    const score =
+      typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : undefined;
     results.push({
       title: asNonEmptyString(item.title) ?? itemUrl,
       url: itemUrl,
@@ -143,8 +106,9 @@ export async function runMaasWebSearch(options: {
     if (results.length >= maxResults) break;
   }
 
+  const provider = asNonEmptyString(rec.provider);
   return {
-    ...(asNonEmptyString(rec.provider) ? { provider: asNonEmptyString(rec.provider)! } : {}),
+    ...(provider !== null ? { provider } : {}),
     query: asNonEmptyString(rec.query) ?? query,
     results,
   };

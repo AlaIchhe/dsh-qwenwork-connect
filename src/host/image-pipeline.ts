@@ -1,26 +1,28 @@
 /**
- * DSH message & vision attachment serialization pipeline.
- * Projects offloaded images, enforces per-image / total-bytes / max-count budgets
- * (throwing DSH `IMAGE_OFFLOAD_REQUIRED` when exceeded), and produces protocol-neutral
- * `DriverMessage[]` for all MaaS ProtocolDrivers.
+ * DSH message & attachment (image + file) serialization pipeline.
+ * Projects durable file blocks and offloaded images, enforces per-image /
+ * total-bytes / max-count budgets (throwing DSH `IMAGE_OFFLOAD_REQUIRED` when
+ * exceeded), and produces protocol-neutral `DriverMessage[]` for MaaS drivers.
  */
 
 import {
+  type ContentBlock,
+  fileHandleText,
+  type GenerateOptions,
   IMAGE_OFFLOAD_REQUIRED_CODE,
+  type ImageBlock,
   LlmError,
+  type LlmImageRequestPrice,
+  type LlmImageRequestPricing,
   offloadedImageText,
+  projectFilesToText,
   projectOffloadedImages,
+  type RequestMessage,
   requestImageHandleText,
   requiredImageOffload,
   resolveImageAttachmentAccess,
-  textOnlyImageText,
-  type ContentBlock,
-  type GenerateOptions,
-  type ImageBlock,
-  type LlmImageRequestPrice,
-  type LlmImageRequestPricing,
-  type RequestMessage,
   type ToolSchema,
+  textOnlyImageText,
 } from '@deepseek-ai/dsh-llm';
 import type {
   DriverContentPart,
@@ -29,6 +31,7 @@ import type {
   DriverToolSpec,
 } from '../protocol/drivers/types.js';
 import type {
+  FileAttachmentRef,
   ImageAttachmentRef,
   ImageRequestTarget,
   OptionalAttachmentsService,
@@ -81,29 +84,45 @@ export function estimateImageVisualTokens(width: number, height: number): number
   return Math.max(85, Math.ceil((w * h) / 750));
 }
 
-/**
- * Synchronous request-image pricing consumed by DSH `TokenMeter` via
- * `LlmAdapter.imageRequestPricing()`. Performs zero I/O.
- */
-export function createImageRequestPricing(params: {
+interface AttachmentContext {
   readonly isVl: boolean;
   readonly budget: ImageBudgetConfig;
   readonly attachments?: OptionalAttachmentsService;
   readonly fsService?: OptionalFsService;
-}): LlmImageRequestPricing {
-  const { isVl, budget, attachments, fsService } = params;
+}
 
-  const resolveAccess = (ref: ImageAttachmentRef) => {
-    if (attachments === undefined) return undefined;
+function imageAccessResolver({ attachments, fsService }: AttachmentContext) {
+  const mapHostPath = (path: string) => fsService?.processPathFromHostPath?.(path);
+  return (ref: ImageBlock['attachment']) => {
+    if (!attachments?.imageHostPath || !fsService?.processPathFromHostPath) return undefined;
     try {
-      const mapHostPath = fsService?.processPathFromHostPath
-        ? (hostPath: string) => fsService.processPathFromHostPath!(hostPath)
-        : () => undefined;
-      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref as never);
+      return resolveImageAttachmentAccess(
+        attachments as Parameters<typeof resolveImageAttachmentAccess>[0],
+        mapHostPath,
+        ref,
+      );
     } catch {
       return undefined;
     }
   };
+}
+
+function filePathResolver({ attachments, fsService }: AttachmentContext) {
+  return (ref: FileAttachmentRef): string | undefined => {
+    if (!attachments?.fileHostPath || !fsService?.processPathFromHostPath) return undefined;
+    try {
+      const hostPath = attachments.fileHostPath(ref);
+      return hostPath !== undefined ? fsService.processPathFromHostPath(hostPath) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+/** Synchronous request-image pricing for DSH TokenMeter; performs zero I/O. */
+export function createImageRequestPricing(params: AttachmentContext): LlmImageRequestPricing {
+  const { isVl, budget } = params;
+  const resolveAccess = imageAccessResolver(params);
 
   return {
     priceImages(images: readonly ImageBlock[]): readonly LlmImageRequestPrice[] {
@@ -154,31 +173,16 @@ function collectRetainedImages(messages: readonly RequestMessage[]): ImageBlock[
   return out;
 }
 
-export async function serializeRequestMessages(params: {
-  readonly options: GenerateOptions;
-  readonly isVl: boolean;
-  readonly budget: ImageBudgetConfig;
-  readonly attachments?: OptionalAttachmentsService;
-  readonly fsService?: OptionalFsService;
-}): Promise<DriverMessage[]> {
-  const { options, isVl, budget, attachments, fsService } = params;
+export async function serializeRequestMessages(
+  params: AttachmentContext & { readonly options: GenerateOptions },
+): Promise<DriverMessage[]> {
+  const { options, isVl, budget, attachments } = params;
+  const resolveImageAccess = imageAccessResolver(params);
+  const resolveFilePath = filePathResolver(params);
 
-  const resolveAccess = (ref: ImageAttachmentRef) => {
-    if (attachments === undefined) return undefined;
-    try {
-      const mapHostPath = fsService?.processPathFromHostPath
-        ? (hostPath: string) => fsService.processPathFromHostPath!(hostPath)
-        : () => undefined;
-      // `as never` on both arguments: structural optional-peer seam vs DSH 0.3.0
-      // branded `ImageAttachmentRef.attachmentId` (identity string at runtime).
-      return resolveImageAttachmentAccess(attachments as never, mapHostPath, ref as never);
-    } catch {
-      return undefined;
-    }
-  };
-
-  const projected = projectOffloadedImages(options.messages, (ref) =>
-    offloadedImageText(ref, resolveAccess(ref)),
+  const projectedFiles = projectFilesToText(options.messages, resolveFilePath);
+  const projected = projectOffloadedImages(projectedFiles, (ref) =>
+    offloadedImageText(ref, resolveImageAccess(ref)),
   );
 
   const retainedRefs = collectRetainedImages(projected);
@@ -192,7 +196,7 @@ export async function serializeRequestMessages(params: {
       );
     }
 
-    const perImageCounts: Array<{ block: ImageBlock; bytes: number }> = [];
+    let totalBytes = 0;
     for (const block of retainedRefs) {
       const id = attachmentKey(block.attachment);
       let loaded = imageVersions.get(id);
@@ -201,10 +205,9 @@ export async function serializeRequestMessages(params: {
         loaded = await attachments.readImageRequest(block.attachment, target, options.signal);
         imageVersions.set(id, loaded);
       }
-      perImageCounts.push({ block, bytes: byteLengthOf(loaded) });
+      totalBytes += byteLengthOf(loaded);
     }
 
-    const totalBytes = perImageCounts.reduce((acc, item) => acc + item.bytes, 0);
     const offloadImages = requiredImageOffload(
       projected,
       {
@@ -220,7 +223,7 @@ export async function serializeRequestMessages(params: {
 
     if (offloadImages > 0) {
       throw new LlmError(
-        `Request images exceed budget (${perImageCounts.length} images, ${totalBytes} bytes)`,
+        `Request images exceed budget (${retainedRefs.length} images, ${totalBytes} bytes)`,
         IMAGE_OFFLOAD_REQUIRED_CODE,
         { offloadImages },
       );
@@ -234,7 +237,7 @@ export async function serializeRequestMessages(params: {
 
   for (const message of projected) {
     if (message.role === 'system' || message.role === 'developer') {
-      const text = joinTextBlocks(message.content, resolveAccess);
+      const text = joinTextBlocks(message.content, resolveImageAccess, resolveFilePath);
       if (text !== '') out.push({ role: 'system', text });
       continue;
     }
@@ -273,7 +276,12 @@ export async function serializeRequestMessages(params: {
     }
 
     if (message.role === 'tool') {
-      const parts = buildContentParts(message.content, { isVl, imageVersions, resolveAccess });
+      const parts = buildContentParts(message.content, {
+        isVl,
+        imageVersions,
+        resolveImageAccess,
+        resolveFilePath,
+      });
       out.push({
         role: 'tool',
         toolCallId: String(message.toolCallId),
@@ -284,7 +292,12 @@ export async function serializeRequestMessages(params: {
     }
 
     // User message
-    const parts = buildContentParts(message.content, { isVl, imageVersions, resolveAccess });
+    const parts = buildContentParts(message.content, {
+      isVl,
+      imageVersions,
+      resolveImageAccess,
+      resolveFilePath,
+    });
     if (parts.length > 0) {
       out.push({ role: 'user', parts });
     }
@@ -298,20 +311,26 @@ function buildContentParts(
   ctx: {
     readonly isVl: boolean;
     readonly imageVersions: ReadonlyMap<string, RequestImageAttachment>;
-    readonly resolveAccess: (ref: ImageAttachmentRef) => ReturnType<typeof resolveImageAttachmentAccess>;
+    readonly resolveImageAccess: ReturnType<typeof imageAccessResolver>;
+    readonly resolveFilePath: ReturnType<typeof filePathResolver>;
   },
 ): DriverContentPart[] {
   const parts: DriverContentPart[] = [];
   for (const block of blocks) {
     if (block.type === 'text') {
       if (block.text !== '') parts.push({ type: 'text', text: block.text });
+    } else if (block.type === 'file') {
+      parts.push({
+        type: 'text',
+        text: fileHandleText(block.attachment, ctx.resolveFilePath(block.attachment)),
+      });
     } else if (block.type === 'image') {
       if (!ctx.isVl || block.offloaded === true) {
         parts.push({
           type: 'text',
           text:
             block.offloaded === true
-              ? offloadedImageText(block.attachment, ctx.resolveAccess(block.attachment))
+              ? offloadedImageText(block.attachment, ctx.resolveImageAccess(block.attachment))
               : textOnlyImageText(block.attachment),
         });
         continue;
@@ -323,7 +342,11 @@ function buildContentParts(
       }
       parts.push({
         type: 'text',
-        text: requestImageHandleText(block.attachment, version, ctx.resolveAccess(block.attachment)),
+        text: requestImageHandleText(
+          block.attachment,
+          version,
+          ctx.resolveImageAccess(block.attachment),
+        ),
       });
       parts.push({
         type: 'image',
@@ -337,15 +360,18 @@ function buildContentParts(
 
 function joinTextBlocks(
   blocks: readonly ContentBlock[],
-  resolveAccess: (ref: ImageAttachmentRef) => ReturnType<typeof resolveImageAttachmentAccess>,
+  resolveImageAccess: ReturnType<typeof imageAccessResolver>,
+  resolveFilePath: ReturnType<typeof filePathResolver>,
 ): string {
   const parts: string[] = [];
   for (const block of blocks) {
     if (block.type === 'text') parts.push(block.text);
-    else if (block.type === 'image') {
+    else if (block.type === 'file') {
+      parts.push(fileHandleText(block.attachment, resolveFilePath(block.attachment)));
+    } else if (block.type === 'image') {
       parts.push(
         block.offloaded === true
-          ? offloadedImageText(block.attachment, resolveAccess(block.attachment))
+          ? offloadedImageText(block.attachment, resolveImageAccess(block.attachment))
           : textOnlyImageText(block.attachment),
       );
     }

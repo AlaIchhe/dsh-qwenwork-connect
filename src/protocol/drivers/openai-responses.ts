@@ -1,12 +1,13 @@
 /**
- * Native OpenAI Responses API driver (`/v1/responses` + `/v1/responses/compact`)
- * for QwenWork 2.0.2 MaaS models whose `chat-modes-v2` format is `openai/responses`.
+ * Native OpenAI Responses API driver (`/v1/responses`)
+ * for QwenWork MaaS models whose `chat-modes-v2` format is `openai/responses`.
  */
 
-import { QwenError, QwenErrorCode, parseUpstreamErrorText, redactSecrets } from '../errors.js';
-import { buildMaasRequestHeaders } from '../headers.js';
-import { asFiniteNumber, asNonEmptyString, isRecord, readResponseText } from '../http.js';
+import { parseUpstreamErrorText } from '../errors.js';
+import { asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
+import { joinText, modelDefaults, parseJsonRecord, replayPayload, toNonNegInt } from './common.js';
+import { imageDataUrl, parseOpenAiUsage } from './openai-common.js';
 import type {
   DriverContentPart,
   DriverEncodedRequest,
@@ -15,12 +16,10 @@ import type {
   DriverRequestInput,
   DriverStreamEvent,
   DriverStreamParser,
-  NormalizedUsage,
   ProtocolDriver,
 } from './types.js';
 
 export const OPENAI_RESPONSES_PATH = '/v1/responses';
-export const OPENAI_RESPONSES_COMPACT_PATH = '/v1/responses/compact';
 
 const PROTECTED_KEYS = new Set([
   'model',
@@ -30,6 +29,7 @@ const PROTECTED_KEYS = new Set([
   'stream',
   'store',
   'max_output_tokens',
+  'reasoning_effort',
 ]);
 
 interface OpenAiResponsesReasoningItem {
@@ -63,11 +63,8 @@ function normalizeReasoningItem(raw: unknown): OpenAiResponsesReasoningItem | nu
 function extractResponsesReasoningItems(
   replayState: unknown,
 ): readonly OpenAiResponsesReasoningItem[] {
-  if (!isRecord(replayState)) return [];
-  const payload = isRecord(replayState.response) ? replayState.response : replayState;
-  if (payload.protocol !== 'openai/responses' || !Array.isArray(payload.reasoningItems)) {
-    return [];
-  }
+  const payload = replayPayload(replayState, 'openai/responses');
+  if (!Array.isArray(payload?.reasoningItems)) return [];
   const out: OpenAiResponsesReasoningItem[] = [];
   for (const item of payload.reasoningItems) {
     const normalized = normalizeReasoningItem(item);
@@ -76,21 +73,24 @@ function extractResponsesReasoningItems(
   return out;
 }
 
-function encodeInputParts(parts: readonly DriverContentPart[]): Array<
-  | { type: 'input_text'; text: string }
-  | { type: 'input_image'; image_url: string }
-> {
-  const out: Array<
-    | { type: 'input_text'; text: string }
-    | { type: 'input_image'; image_url: string }
-  > = [];
+type InputPart = { type: 'input_text'; text: string } | { type: 'input_image'; image_url: string };
+
+type InputItem =
+  | OpenAiResponsesReasoningItem
+  | { type: 'message'; role: 'user'; content: InputPart[] }
+  | { type: 'message'; role: 'assistant'; content: Array<{ type: 'output_text'; text: string }> }
+  | { type: 'function_call'; call_id: string; name: string; arguments: string }
+  | { type: 'function_call_output'; call_id: string; output: string | InputPart[] };
+
+function encodeInputParts(parts: readonly DriverContentPart[]): InputPart[] {
+  const out: InputPart[] = [];
   for (const part of parts) {
     if (part.type === 'text') {
       if (part.text !== '') out.push({ type: 'input_text', text: part.text });
     } else {
       out.push({
         type: 'input_image',
-        image_url: `data:${part.mediaType};base64,${part.base64Data}`,
+        image_url: imageDataUrl(part),
       });
     }
   }
@@ -102,10 +102,10 @@ function encodeMessages(
   statelessReasoningSummary = false,
 ): {
   readonly instructions: string;
-  readonly input: unknown[];
+  readonly input: InputItem[];
 } {
   const systemParts: string[] = [];
-  const input: unknown[] = [];
+  const input: InputItem[] = [];
 
   for (const msg of messages) {
     if (msg.role === 'system') {
@@ -124,14 +124,7 @@ function encodeMessages(
     if (msg.role === 'assistant') {
       if (!statelessReasoningSummary) {
         for (const reasoningItem of extractResponsesReasoningItems(msg.replayState)) {
-          input.push({
-            type: 'reasoning',
-            ...(reasoningItem.id !== undefined ? { id: reasoningItem.id } : {}),
-            ...(reasoningItem.encrypted_content !== undefined
-              ? { encrypted_content: reasoningItem.encrypted_content }
-              : {}),
-            summary: reasoningItem.summary,
-          });
+          input.push(reasoningItem);
         }
       }
       if (msg.text !== '') {
@@ -154,12 +147,7 @@ function encodeMessages(
 
     if (msg.role === 'tool') {
       const hasImage = msg.parts.some((p) => p.type === 'image');
-      const output = hasImage
-        ? encodeInputParts(msg.parts)
-        : msg.parts
-            .filter((p): p is { readonly type: 'text'; readonly text: string } => p.type === 'text')
-            .map((p) => p.text)
-            .join('');
+      const output = hasImage ? encodeInputParts(msg.parts) : joinText(msg.parts);
       input.push({
         type: 'function_call_output',
         call_id: msg.toolCallId,
@@ -171,36 +159,6 @@ function encodeMessages(
   return {
     instructions: systemParts.join('\n\n'),
     input,
-  };
-}
-
-function toNonNegInt(value: unknown): number | undefined {
-  const n = asFiniteNumber(value);
-  return n !== null && n >= 0 ? Math.round(n) : undefined;
-}
-
-function parseResponsesUsage(raw: unknown): NormalizedUsage | null {
-  if (!isRecord(raw)) return null;
-  const rawInput = toNonNegInt(raw.input_tokens);
-  const output = toNonNegInt(raw.output_tokens);
-  const total = toNonNegInt(raw.total_tokens);
-  if (rawInput === undefined && output === undefined && total === undefined) return null;
-
-  const inputDetails = isRecord(raw.input_tokens_details) ? raw.input_tokens_details : undefined;
-  const outputDetails = isRecord(raw.output_tokens_details) ? raw.output_tokens_details : undefined;
-  const cached = toNonNegInt(inputDetails?.cached_tokens) ?? 0;
-  const reasoning = toNonNegInt(outputDetails?.reasoning_tokens);
-  const totalInput = rawInput ?? 0;
-  const cacheRead = Math.min(cached, totalInput);
-  const inputTokens = Math.max(0, totalInput - cacheRead);
-  const outputTokens = output ?? 0;
-
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens: total ?? totalInput + outputTokens,
-    ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
-    ...(reasoning !== undefined && reasoning > 0 ? { reasoningTokens: reasoning } : {}),
   };
 }
 
@@ -226,37 +184,38 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
     const useful = this.reasoningItems.filter(
       (item) => item.encrypted_content !== undefined || item.id !== undefined,
     );
-    return useful.length > 0
-      ? { protocol: 'openai/responses', reasoningItems: useful }
-      : undefined;
+    return useful.length > 0 ? { protocol: 'openai/responses', reasoningItems: useful } : undefined;
   }
 
   push(event: SseEvent): DriverStreamEvent[] {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(event.data);
-    } catch {
-      return [];
-    }
-    if (!isRecord(parsed)) return [];
+    const parsed = parseJsonRecord(event.data);
+    if (parsed === null) return [];
 
     const type = asNonEmptyString(parsed.type) ?? event.event ?? '';
 
     if (type === 'error' || type === 'response.failed') {
       const responseRec = isRecord(parsed.response) ? parsed.response : null;
-      const errSource = responseRec?.error !== undefined ? JSON.stringify({ error: responseRec.error }) : event.data;
+      const errSource =
+        responseRec?.error !== undefined
+          ? JSON.stringify({ error: responseRec.error })
+          : event.data;
       return [{ kind: 'error', error: parseUpstreamErrorText(errSource) }];
     }
 
     if (
-      (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') &&
+      (type === 'response.reasoning_summary_text.delta' ||
+        type === 'response.reasoning_text.delta') &&
       typeof parsed.delta === 'string' &&
       parsed.delta !== ''
     ) {
       return [{ kind: 'reasoning-delta', text: parsed.delta }];
     }
 
-    if (type === 'response.output_text.delta' && typeof parsed.delta === 'string' && parsed.delta !== '') {
+    if (
+      type === 'response.output_text.delta' &&
+      typeof parsed.delta === 'string' &&
+      parsed.delta !== ''
+    ) {
       return [{ kind: 'text-delta', text: parsed.delta }];
     }
 
@@ -311,7 +270,7 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
         }
       }
       const out: DriverStreamEvent[] = [];
-      const usage = parseResponsesUsage(responseRec?.usage);
+      const usage = parseOpenAiUsage(responseRec?.usage, 'responses');
       if (usage !== null) {
         out.push({ kind: 'usage', usage });
       }
@@ -348,22 +307,18 @@ export const openAiResponsesDriver: ProtocolDriver = {
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
     const statelessSummary = input.statelessReasoningSummary === true;
     const { instructions, input: wireInput } = encodeMessages(input.messages, statelessSummary);
-    const body: Record<string, unknown> = {};
-
-    if (input.modelParams !== undefined) {
-      for (const [key, value] of Object.entries(input.modelParams)) {
-        if (!PROTECTED_KEYS.has(key) && key !== 'reasoning_effort') {
-          body[key] = value;
-        }
-      }
-    }
+    const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
 
     body.model = input.model;
     body.input = wireInput;
     body.stream = true;
     body.store = false;
 
-    if (input.sessionId !== undefined && input.sessionId !== '' && body.prompt_cache_key === undefined) {
+    if (
+      input.sessionId !== undefined &&
+      input.sessionId !== '' &&
+      body.prompt_cache_key === undefined
+    ) {
       body.prompt_cache_key = input.sessionId;
     }
 
@@ -415,39 +370,3 @@ export const openAiResponsesDriver: ProtocolDriver = {
     return new OpenAiResponsesStreamParser();
   },
 };
-
-export async function compactResponsesHistory(options: {
-  readonly maasBaseUrl: string;
-  readonly accessToken: string;
-  readonly sessionId: string;
-  readonly input: DriverRequestInput;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly signal?: AbortSignal;
-}): Promise<unknown> {
-  const encoded = openAiResponsesDriver.encodeRequest(options.input);
-  const { stream: _stream, ...compactBody } = encoded.body;
-  const url = `${options.maasBaseUrl}${OPENAI_RESPONSES_COMPACT_PATH}`;
-
-  const response = await options.fetchImpl(options.maasBaseUrl, url, {
-    method: 'POST',
-    headers: buildMaasRequestHeaders({
-      token: options.accessToken,
-      sessionId: options.sessionId,
-      accept: 'application/json',
-    }),
-    body: JSON.stringify(compactBody),
-    signal: options.signal,
-  });
-
-  const text = await readResponseText(response, { signal: options.signal });
-  if (!response.ok) {
-    throw new QwenError(
-      response.status === 401 || response.status === 403
-        ? QwenErrorCode.API_UNAUTHORIZED
-        : QwenErrorCode.API_ERROR,
-      `responses/compact 失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status },
-    );
-  }
-  return JSON.parse(text);
-}

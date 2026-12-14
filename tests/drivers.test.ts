@@ -1,15 +1,17 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {
-  SseParser,
+  type ApiProtocol,
+  type DriverStreamEvent,
   driverForProtocol,
-} from '../dist/core/index.js';
+  SseParser,
+} from 'dsh-qwenwork-connect/core';
 
-function parseSseWithDriver(protocol, rawSse) {
+function parseSseWithDriver(protocol: ApiProtocol, rawSse: string): DriverStreamEvent[] {
   const driver = driverForProtocol(protocol);
   const sse = new SseParser();
   const parser = driver.createStreamParser();
-  const out = [];
+  const out: DriverStreamEvent[] = [];
   for (const evt of [...sse.push(rawSse), ...sse.flush()]) {
     out.push(...parser.push(evt));
   }
@@ -49,18 +51,22 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
     ],
   });
 
+  const body = encoded.body as Record<string, unknown>;
   assert.equal(encoded.path, '/v1/messages');
   assert.equal(encoded.headers['anthropic-version'], '2023-06-01');
   assert.equal(
     encoded.headers['anthropic-beta'],
     'interleaved-thinking-2025-05-14,effort-2025-11-24',
   );
-  assert.deepEqual(encoded.body.thinking, { type: 'adaptive', display: 'summarized' });
-  assert.deepEqual(encoded.body.output_config, { effort: 'high' });
-  assert.deepEqual(encoded.body.system[0].cache_control, { type: 'ephemeral' });
-  assert.deepEqual(encoded.body.tools[0].cache_control, { type: 'ephemeral' });
+  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' });
+  assert.deepEqual(body.output_config, { effort: 'high' });
+  assert.deepEqual((body.system as Array<Record<string, unknown>>)[0]?.cache_control, {
+    type: 'ephemeral',
+  });
+  assert.deepEqual((body.tools as Array<Record<string, unknown>>)[0]?.cache_control, {
+    type: 'ephemeral',
+  });
 
-  // Claude models with tools also enable fine-grained-tool-streaming beta
   const claudeEncoded = driver.encodeRequest({
     model: 'claude-sonnet-4-6',
     isReasoning: true,
@@ -100,8 +106,18 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
   const events = parseSseWithDriver('anthropic/messages', ssePayload);
   assert.deepEqual(events[0], { kind: 'reasoning-delta', text: 'step 1' });
   assert.deepEqual(events[1], { kind: 'text-delta', text: 'hello' });
-  assert.deepEqual(events[2], { kind: 'tool-call-delta', slotIndex: 0, id: 'toolu_9', name: 'bash', argumentsDelta: '' });
-  assert.deepEqual(events[3], { kind: 'tool-call-delta', slotIndex: 0, argumentsDelta: '{"cmd":"ls"}' });
+  assert.deepEqual(events[2], {
+    kind: 'tool-call-delta',
+    slotIndex: 0,
+    id: 'toolu_9',
+    name: 'bash',
+    argumentsDelta: '',
+  });
+  assert.deepEqual(events[3], {
+    kind: 'tool-call-delta',
+    slotIndex: 0,
+    argumentsDelta: '{"cmd":"ls"}',
+  });
   assert.deepEqual(events[4], {
     kind: 'usage',
     usage: {
@@ -121,7 +137,7 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
     },
   });
 
-  // Replay thinking + signature back into next turn's assistant message
+  const finishEvt = events[5] as Extract<DriverStreamEvent, { kind: 'finish' }>;
   const turn2 = driver.encodeRequest({
     model: 'claude-sonnet-4-6',
     isReasoning: true,
@@ -132,13 +148,14 @@ test('Anthropic Messages driver encodes cache_control, adaptive thinking, native
         role: 'assistant',
         text: 'hello',
         toolCalls: [{ id: 'toolu_9', name: 'bash', arguments: '{"cmd":"ls"}' }],
-        replayState: { response: events[5].replayState },
+        replayState: { response: finishEvt.replayState },
       },
       { role: 'tool', toolCallId: 'toolu_9', parts: [{ type: 'text', text: 'a.txt' }] },
     ],
     tools: [],
   });
-  assert.deepEqual(turn2.body.messages[1].content[0], {
+  const turn2Messages = turn2.body.messages as Array<{ content: unknown[] }>;
+  assert.deepEqual(turn2Messages[1]?.content[0], {
     type: 'thinking',
     thinking: 'step 1',
     signature: 'sig_ant_1',
@@ -174,7 +191,10 @@ test('OpenAI Chat driver merges model_params safely and normalizes disjoint cach
   assert.equal(encoded.path, '/v1/chat/completions');
   assert.equal(encoded.body.model, 'glm-5.4');
   assert.equal(encoded.body.prompt_cache_key, 'sess-chat-1');
-  assert.equal(encoded.body.messages[1].reasoning_content, 'need tool');
+  assert.equal(
+    (encoded.body.messages as Array<Record<string, unknown>>)[1]?.reasoning_content,
+    'need tool',
+  );
   assert.deepEqual(encoded.body.thinking, { type: 'enabled', clear_thinking: false });
   assert.equal(encoded.body.reasoning_effort, 'xhigh');
   assert.deepEqual(encoded.body.stream_options, { include_usage: true });
@@ -236,7 +256,6 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
   assert.deepEqual(encoded.body.include, ['reasoning.encrypted_content']);
   assert.deepEqual(encoded.body.reasoning, { effort: 'high', summary: 'auto' });
 
-  // Respect statelessReasoningSummary flag from chat-modes-v2
   const stateless = driver.encodeRequest({
     model: 'gpt-5',
     isReasoning: true,
@@ -258,7 +277,9 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
   ].join('');
 
   const events = parseSseWithDriver('openai/responses', ssePayload);
-  const finishEvt = events.find((e) => e.kind === 'finish');
+  const finishEvt = events.find(
+    (e): e is Extract<DriverStreamEvent, { kind: 'finish' }> => e.kind === 'finish',
+  );
   assert.deepEqual(finishEvt, {
     kind: 'finish',
     reason: 'tool-calls',
@@ -275,7 +296,6 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
     },
   });
 
-  // Replay reasoning item (preserving id + encrypted_content) on next turn
   const replayed = driver.encodeRequest({
     model: 'gpt-5',
     isReasoning: true,
@@ -286,13 +306,13 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
         role: 'assistant',
         text: 'done',
         toolCalls: [{ id: 'call_42', name: 'read', arguments: '{"f":1}' }],
-        replayState: { response: finishEvt.replayState },
+        replayState: { response: finishEvt?.replayState },
       },
       { role: 'tool', toolCallId: 'call_42', parts: [{ type: 'text', text: 'content' }] },
     ],
     tools: [],
   });
-  assert.deepEqual(replayed.body.input[1], {
+  assert.deepEqual((replayed.body.input as unknown[])[1], {
     type: 'reasoning',
     id: 'rs_1',
     encrypted_content: 'enc_blob_1',
@@ -313,7 +333,7 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
         reasoningTokens: 5,
       },
     },
-    finishEvt,
+    finishEvt!,
   ]);
 });
 
@@ -397,15 +417,17 @@ test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAP
     thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' },
   });
 
-  // Replayed model turn preserves thoughtSignature verbatim
-  assert.equal(encoded.body.contents[1].role, 'model');
-  assert.equal(encoded.body.contents[1].parts[0].thought, true);
-  assert.equal(encoded.body.contents[1].parts[0].thoughtSignature, 'sig_thought_1');
-  assert.equal(encoded.body.contents[1].parts[1].thoughtSignature, 'sig_fc_1');
+  const contents = encoded.body.contents as Array<{
+    role: string;
+    parts: Array<Record<string, unknown>>;
+  }>;
+  assert.equal(contents[1]?.role, 'model');
+  assert.equal(contents[1]?.parts[0]?.thought, true);
+  assert.equal(contents[1]?.parts[0]?.thoughtSignature, 'sig_thought_1');
+  assert.equal(contents[1]?.parts[1]?.thoughtSignature, 'sig_fc_1');
 
-  // Tool result correlates tool name from prior functionCall and preserves multimodal image parts
-  assert.equal(encoded.body.contents[2].role, 'user');
-  assert.deepEqual(encoded.body.contents[2].parts[0], {
+  assert.equal(contents[2]?.role, 'user');
+  assert.deepEqual(contents[2]?.parts[0], {
     functionResponse: {
       id: 'call_g1',
       name: 'read_file',
@@ -414,15 +436,17 @@ test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAP
     },
   });
 
-  // OpenAPI schema sanitization strips $schema/additionalProperties and omits empty root object
-  const decls = encoded.body.tools[0].functionDeclarations;
-  assert.equal(decls[0].parameters.$schema, undefined);
-  assert.equal(decls[0].parameters.additionalProperties, undefined);
-  assert.deepEqual(decls[0].parameters.properties.encoding, { type: 'string', nullable: true });
-  assert.deepEqual(decls[0].parameters.properties.mode, { enum: ['text'] });
-  assert.equal(decls[1].parameters, undefined);
+  const decls = (
+    encoded.body.tools as Array<{ functionDeclarations: Array<Record<string, unknown>> }>
+  )[0]!.functionDeclarations;
+  const params0 = decls[0]?.parameters as Record<string, unknown>;
+  const props0 = params0.properties as Record<string, unknown>;
+  assert.equal(params0.$schema, undefined);
+  assert.equal(params0.additionalProperties, undefined);
+  assert.deepEqual(props0.encoding, { type: 'string', nullable: true });
+  assert.deepEqual(props0.mode, { enum: ['text'] });
+  assert.equal(decls[1]?.parameters, undefined);
 
-  // Gemini 2.5 uses thinkingBudget instead of thinkingLevel
   const encoded25 = driver.encodeRequest({
     model: 'gemini-2.5-pro',
     isReasoning: true,
@@ -430,7 +454,7 @@ test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAP
     messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
     tools: [],
   });
-  assert.deepEqual(encoded25.body.generationConfig.thinkingConfig, {
+  assert.deepEqual((encoded25.body.generationConfig as Record<string, unknown>).thinkingConfig, {
     includeThoughts: true,
     thinkingBudget: 24576,
   });
@@ -461,9 +485,14 @@ test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAP
     name: 'bash',
     argumentsDelta: '{"cmd":"ls"}',
   });
-  const finishEvt = events.find((e) => e.kind === 'finish');
-  assert.equal(finishEvt?.reason, 'tool-calls');
-  assert.deepEqual(finishEvt?.replayState, {
+  assert.deepEqual(
+    events.map((e) => e.kind),
+    ['reasoning-delta', 'text-delta', 'usage', 'tool-call-delta', 'usage', 'finish'],
+  );
+  assert.deepEqual(events[4], events[2]);
+  const finishEvt = events[5] as Extract<DriverStreamEvent, { kind: 'finish' }>;
+  assert.equal(finishEvt.reason, 'tool-calls');
+  assert.deepEqual(finishEvt.replayState, {
     protocol: 'gemini',
     parts: [
       { text: 'thinking...', thought: true, thoughtSignature: 'sig_a' },
@@ -474,4 +503,153 @@ test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAP
       },
     ],
   });
+});
+
+test('drivers ignore invalid JSON frames, preserve protocol defaults and tolerate non-object tool arguments', () => {
+  const protocols: readonly ApiProtocol[] = [
+    'anthropic/messages',
+    'openai/responses',
+    'openai/chat-completions',
+    'gemini',
+  ];
+  for (const protocol of protocols) {
+    const driver = driverForProtocol(protocol);
+    const parser = driver.createStreamParser();
+    for (const data of ['not-json', 'null', '[]', '"text"']) {
+      assert.deepEqual(parser.push({ data }), []);
+    }
+    assert.deepEqual(parser.finish(), []);
+    assert.deepEqual(parser.finish(), []);
+    const { body } = driver.encodeRequest({
+      model: 'fixture',
+      isReasoning: false,
+      tools: [],
+      modelParams: { model: 'override', stream: false, reasoning_effort: 'medium', custom: 1 },
+      messages: [
+        {
+          role: 'assistant',
+          text: '',
+          toolCalls: [{ name: 'example', id: 'one', arguments: '[]' }],
+          replayState: { protocol: 'unrelated', parts: [{ text: 'ignored' }] },
+        },
+      ],
+    });
+    assert.equal(body.model, 'fixture');
+    assert.equal(body.custom, 1);
+    assert.equal(body.stream, true);
+    const stripEffort = protocol === 'openai/responses' || protocol === 'anthropic/messages';
+    assert.equal(body.reasoning_effort, stripEffort ? undefined : 'medium');
+    if (protocol === 'anthropic/messages') {
+      const msgs = body.messages as Array<{ content: Array<{ input: unknown }> }>;
+      assert.deepEqual(msgs[0]?.content[0]?.input, {});
+    }
+    if (protocol === 'gemini') {
+      const contents = body.contents as Array<{
+        parts: Array<{ functionCall: { args: unknown } }>;
+      }>;
+      assert.deepEqual(contents[0]?.parts[0]?.functionCall.args, {});
+    }
+  }
+});
+
+test('both OpenAI usages clamp cached tokens, round counts and infer missing totals', () => {
+  const chat = {
+    usage: {
+      prompt_tokens: 3.6,
+      completion_tokens: 2.4,
+      prompt_tokens_details: { cached_tokens: 10 },
+    },
+  };
+  const responses = {
+    type: 'response.completed',
+    response: {
+      usage: {
+        input_tokens: 3.6,
+        output_tokens: 2.4,
+        input_tokens_details: { cached_tokens: 10 },
+      },
+    },
+  };
+  const usage: DriverStreamEvent = {
+    kind: 'usage',
+    usage: { inputTokens: 0, outputTokens: 2, totalTokens: 6, cacheReadTokens: 4 },
+  };
+  assert.deepEqual(parseSseWithDriver('openai/chat-completions', `data: ${JSON.stringify(chat)}`), [
+    usage,
+  ]);
+  assert.deepEqual(parseSseWithDriver('openai/responses', `data: ${JSON.stringify(responses)}`), [
+    usage,
+    { kind: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('Responses routes interleaved tool arguments by item ID first, then output index', () => {
+  const parser = driverForProtocol('openai/responses').createStreamParser();
+  const push = (event: string, frame: unknown) =>
+    parser.push({ event, data: JSON.stringify(frame) });
+  for (const [slot, index] of [4, 7].entries()) {
+    assert.deepEqual(
+      push('response.output_item.added', {
+        output_index: index,
+        item: { type: 'function_call', id: `item-${slot}`, name: 'test' },
+      }),
+      [
+        {
+          kind: 'tool-call-delta',
+          slotIndex: slot,
+          id: `item-${slot}`,
+          name: 'test',
+          argumentsDelta: '',
+        },
+      ],
+    );
+  }
+  const delta = 'response.function_call_arguments.delta';
+  assert.deepEqual(push(delta, { item_id: 'item-1', output_index: 4, delta: 'b' }), [
+    { kind: 'tool-call-delta', slotIndex: 1, argumentsDelta: 'b' },
+  ]);
+  assert.deepEqual(push(delta, { output_index: 4, delta: 'a' }), [
+    { kind: 'tool-call-delta', slotIndex: 0, argumentsDelta: 'a' },
+  ]);
+  assert.deepEqual(push(delta, { output_index: 1, delta: '?' }), []);
+});
+
+test('tool result images stay native except for Chat where they follow the full tool group', () => {
+  const image = { type: 'image' as const, mediaType: 'image/png', base64Data: 'AAAA' };
+  const text = (value: string) => ({ type: 'text' as const, text: value });
+  const encode = (protocol: ApiProtocol) =>
+    driverForProtocol(protocol).encodeRequest({
+      model: 'fixture',
+      isReasoning: false,
+      tools: [],
+      messages: [
+        { role: 'tool', toolCallId: 'a', parts: [text(''), image, text('x')] },
+        { role: 'tool', toolCallId: 'b', parts: [text('y'), text('z')] },
+      ],
+    }).body;
+  const chat = encode('openai/chat-completions').messages as Array<Record<string, unknown>>;
+  assert.deepEqual(
+    chat.map((m) => m.role),
+    ['tool', 'tool', 'user'],
+  );
+  assert.equal(chat[0]?.content, 'x');
+  assert.equal(chat[1]?.content, 'yz');
+  assert.equal(
+    (chat[2]?.content as Array<{ image_url?: { url: string } }> | undefined)?.[1]?.image_url?.url,
+    'data:image/png;base64,AAAA',
+  );
+  const responses = encode('openai/responses').input as Array<{ output: unknown }>;
+  assert.deepEqual((responses[0]?.output as unknown[] | undefined)?.[0], {
+    type: 'input_image',
+    image_url: 'data:image/png;base64,AAAA',
+  });
+  assert.equal(responses[1]?.output, 'yz');
+  const blocks = (
+    encode('anthropic/messages').messages as Array<{ content: Array<{ content: unknown }> }>
+  )[0]!.content;
+  assert.deepEqual(blocks[0]?.content, [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+    text('x'),
+  ]);
+  assert.equal(blocks[1]?.content, 'yz');
 });

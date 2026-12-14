@@ -1,6 +1,6 @@
 /**
- * Native Anthropic Messages API driver (`/v1/messages` + `/v1/messages/count_tokens`)
- * for QwenWork 2.0.2 MaaS models whose `chat-modes-v2` format is `anthropic/messages`.
+ * Native Anthropic Messages API driver (`/v1/messages`)
+ * for QwenWork MaaS models whose `chat-modes-v2` format is `anthropic/messages`.
  *
  * Features:
  * - Native ephemeral prompt caching breakpoints (`cache_control`) on system, tools, and history
@@ -10,10 +10,10 @@
  */
 
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '../../shared/sites.js';
-import { QwenError, QwenErrorCode, parseUpstreamErrorText, redactSecrets } from '../errors.js';
-import { buildMaasRequestHeaders } from '../headers.js';
-import { asFiniteNumber, asNonEmptyString, isRecord, readResponseText } from '../http.js';
+import { parseUpstreamErrorText } from '../errors.js';
+import { asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
+import { joinText, modelDefaults, parseJsonRecord, replayPayload, toNonNegInt } from './common.js';
 import type {
   DriverContentPart,
   DriverEncodedRequest,
@@ -27,7 +27,6 @@ import type {
 } from './types.js';
 
 export const ANTHROPIC_MESSAGES_PATH = '/v1/messages';
-export const ANTHROPIC_COUNT_TOKENS_PATH = '/v1/messages/count_tokens';
 export const ANTHROPIC_VERSION = '2023-06-01';
 
 const PROTECTED_KEYS = new Set([
@@ -39,24 +38,29 @@ const PROTECTED_KEYS = new Set([
   'max_tokens',
   'thinking',
   'output_config',
+  'reasoning_effort',
 ]);
 
 type AnthropicThinkingReplayBlock =
   | { type: 'thinking'; thinking: string; signature: string }
   | { type: 'redacted_thinking'; data: string };
 
+type AnthropicInputBlock =
+  | { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }
+  | {
+      type: 'image';
+      source: { type: 'base64'; media_type: string; data: string };
+      cache_control?: { type: 'ephemeral' };
+    };
+
 type AnthropicContentBlock =
   | AnthropicThinkingReplayBlock
-  | { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }
-  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string }; cache_control?: { type: 'ephemeral' } }
+  | AnthropicInputBlock
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | {
       type: 'tool_result';
       tool_use_id: string;
-      content: string | Array<
-        | { type: 'text'; text: string }
-        | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
-      >;
+      content: string | AnthropicInputBlock[];
       is_error?: boolean;
       cache_control?: { type: 'ephemeral' };
     };
@@ -69,11 +73,8 @@ interface AnthropicReplayPayload {
 function extractAnthropicThinkingBlocks(
   replayState: unknown,
 ): readonly AnthropicThinkingReplayBlock[] {
-  if (!isRecord(replayState)) return [];
-  const payload = isRecord(replayState.response) ? replayState.response : replayState;
-  if (payload.protocol !== 'anthropic/messages' || !Array.isArray(payload.blocks)) {
-    return [];
-  }
+  const payload = replayPayload(replayState, 'anthropic/messages');
+  if (!Array.isArray(payload?.blocks)) return [];
   const out: AnthropicThinkingReplayBlock[] = [];
   for (const item of payload.blocks) {
     if (!isRecord(item)) continue;
@@ -100,8 +101,8 @@ interface AnthropicMessage {
   content: AnthropicContentBlock[];
 }
 
-function encodeContentParts(parts: readonly DriverContentPart[]): AnthropicContentBlock[] {
-  const blocks: AnthropicContentBlock[] = [];
+function encodeContentParts(parts: readonly DriverContentPart[]): AnthropicInputBlock[] {
+  const blocks: AnthropicInputBlock[] = [];
   for (const part of parts) {
     if (part.type === 'text') {
       if (part.text !== '') blocks.push({ type: 'text', text: part.text });
@@ -119,21 +120,19 @@ function encodeContentParts(parts: readonly DriverContentPart[]): AnthropicConte
   return blocks;
 }
 
-function parseToolInput(rawArgs: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(rawArgs);
-    return isRecord(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function encodeMessages(messages: readonly DriverMessage[]): {
-  readonly systemBlocks: Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }>;
+  readonly systemBlocks: Array<{
+    type: 'text';
+    text: string;
+    cache_control?: { type: 'ephemeral' };
+  }>;
   readonly anthropicMessages: AnthropicMessage[];
 } {
-  const systemBlocks: Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }> =
-    [];
+  const systemBlocks: Array<{
+    type: 'text';
+    text: string;
+    cache_control?: { type: 'ephemeral' };
+  }> = [];
   const anthropicMessages: AnthropicMessage[] = [];
 
   const pushRole = (role: 'user' | 'assistant', blocks: AnthropicContentBlock[]) => {
@@ -173,7 +172,7 @@ function encodeMessages(messages: readonly DriverMessage[]): {
           type: 'tool_use',
           id: tc.id,
           name: tc.name,
-          input: parseToolInput(tc.arguments),
+          input: parseJsonRecord(tc.arguments) ?? {},
         });
       }
       pushRole('assistant', blocks);
@@ -182,21 +181,7 @@ function encodeMessages(messages: readonly DriverMessage[]): {
 
     if (msg.role === 'tool') {
       const hasImage = msg.parts.some((p) => p.type === 'image');
-      const content = hasImage
-        ? msg.parts
-            .map((p) =>
-              p.type === 'text'
-                ? ({ type: 'text', text: p.text } as const)
-                : ({
-                    type: 'image',
-                    source: { type: 'base64', media_type: p.mediaType, data: p.base64Data },
-                  } as const),
-            )
-            .filter((b) => b.type === 'image' || b.text !== '')
-        : msg.parts
-            .filter((p): p is { readonly type: 'text'; readonly text: string } => p.type === 'text')
-            .map((p) => p.text)
-            .join('');
+      const content = hasImage ? encodeContentParts(msg.parts) : joinText(msg.parts);
 
       pushRole('user', [
         {
@@ -241,11 +226,6 @@ function mapStopReason(raw: string | null, hadToolCalls: boolean): DriverFinishR
   return 'stop';
 }
 
-function toNonNegInt(value: unknown): number | undefined {
-  const n = asFiniteNumber(value);
-  return n !== null && n >= 0 ? Math.round(n) : undefined;
-}
-
 class AnthropicStreamParser implements DriverStreamParser {
   private readonly toolSlots = new Map<number, number>();
   private readonly thinkingBlocks = new Map<number, AnthropicThinkingReplayBlock>();
@@ -268,13 +248,8 @@ class AnthropicStreamParser implements DriverStreamParser {
   }
 
   push(event: SseEvent): DriverStreamEvent[] {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(event.data);
-    } catch {
-      return [];
-    }
-    if (!isRecord(parsed)) return [];
+    const parsed = parseJsonRecord(event.data);
+    if (parsed === null) return [];
 
     const type = asNonEmptyString(parsed.type) ?? event.event ?? '';
 
@@ -309,7 +284,11 @@ class AnthropicStreamParser implements DriverStreamParser {
           });
           return [];
         }
-        if (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data !== '') {
+        if (
+          block.type === 'redacted_thinking' &&
+          typeof block.data === 'string' &&
+          block.data !== ''
+        ) {
           this.thinkingBlocks.set(index, { type: 'redacted_thinking', data: block.data });
           return [];
         }
@@ -340,7 +319,11 @@ class AnthropicStreamParser implements DriverStreamParser {
       const deltaType = asNonEmptyString(delta.type);
       const index = toNonNegInt(parsed.index);
 
-      if (deltaType === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking !== '') {
+      if (
+        deltaType === 'thinking_delta' &&
+        typeof delta.thinking === 'string' &&
+        delta.thinking !== ''
+      ) {
         if (index !== undefined) {
           const existing = this.thinkingBlocks.get(index);
           if (existing?.type === 'thinking') {
@@ -355,7 +338,11 @@ class AnthropicStreamParser implements DriverStreamParser {
         }
         return [{ kind: 'reasoning-delta', text: delta.thinking }];
       }
-      if (deltaType === 'signature_delta' && typeof delta.signature === 'string' && index !== undefined) {
+      if (
+        deltaType === 'signature_delta' &&
+        typeof delta.signature === 'string' &&
+        index !== undefined
+      ) {
         const existing = this.thinkingBlocks.get(index);
         if (existing?.type === 'thinking') {
           existing.signature += delta.signature;
@@ -386,10 +373,8 @@ class AnthropicStreamParser implements DriverStreamParser {
       if (usage !== null) {
         const inputTokens = toNonNegInt(usage.input_tokens) ?? this.startInputTokens;
         const outputTokens = toNonNegInt(usage.output_tokens) ?? 0;
-        const cacheRead =
-          toNonNegInt(usage.cache_read_input_tokens) ?? this.startCacheRead;
-        const cacheWrite =
-          toNonNegInt(usage.cache_creation_input_tokens) ?? this.startCacheWrite;
+        const cacheRead = toNonNegInt(usage.cache_read_input_tokens) ?? this.startCacheRead;
+        const cacheWrite = toNonNegInt(usage.cache_creation_input_tokens) ?? this.startCacheWrite;
         const normalized: NormalizedUsage = {
           inputTokens,
           outputTokens,
@@ -425,15 +410,7 @@ export const anthropicMessagesDriver: ProtocolDriver = {
 
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
     const { systemBlocks, anthropicMessages } = encodeMessages(input.messages);
-    const body: Record<string, unknown> = {};
-
-    if (input.modelParams !== undefined) {
-      for (const [key, value] of Object.entries(input.modelParams)) {
-        if (!PROTECTED_KEYS.has(key) && key !== 'reasoning_effort') {
-          body[key] = value;
-        }
-      }
-    }
+    const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
 
     body.model = input.model;
     body.messages = anthropicMessages;
@@ -445,13 +422,12 @@ export const anthropicMessagesDriver: ProtocolDriver = {
     }
 
     if (input.tools.length > 0) {
-      const tools = input.tools.map((tool, index) => ({
+      body.tools = input.tools.map((tool, index) => ({
         name: tool.name,
         description: tool.description,
         input_schema: tool.parameters,
         ...(index === input.tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
       }));
-      body.tools = tools;
     }
 
     if (typeof input.temperature === 'number' && Number.isFinite(input.temperature)) {
@@ -494,45 +470,3 @@ export const anthropicMessagesDriver: ProtocolDriver = {
     return new AnthropicStreamParser();
   },
 };
-
-export async function countAnthropicTokens(options: {
-  readonly maasBaseUrl: string;
-  readonly accessToken: string;
-  readonly sessionId: string;
-  readonly input: DriverRequestInput;
-  readonly fetchImpl: (endpoint: string, url: string, init: RequestInit) => Promise<Response>;
-  readonly signal?: AbortSignal;
-}): Promise<number> {
-  const encoded = anthropicMessagesDriver.encodeRequest(options.input);
-  const { stream: _stream, max_tokens: _maxTokens, ...countBody } = encoded.body;
-  const url = `${options.maasBaseUrl}${ANTHROPIC_COUNT_TOKENS_PATH}`;
-
-  const response = await options.fetchImpl(options.maasBaseUrl, url, {
-    method: 'POST',
-    headers: buildMaasRequestHeaders({
-      token: options.accessToken,
-      sessionId: options.sessionId,
-      accept: 'application/json',
-      extraHeaders: encoded.headers,
-    }),
-    body: JSON.stringify(countBody),
-    signal: options.signal,
-  });
-
-  const text = await readResponseText(response, { signal: options.signal, maxBytes: 128 * 1024 });
-  if (!response.ok) {
-    throw new QwenError(
-      response.status === 401 || response.status === 403
-        ? QwenErrorCode.API_UNAUTHORIZED
-        : QwenErrorCode.API_ERROR,
-      `count_tokens 失败（HTTP ${response.status}）：${redactSecrets(text, 200)}`,
-      { status: response.status },
-    );
-  }
-  const parsed: unknown = JSON.parse(text);
-  const count = isRecord(parsed) ? asFiniteNumber(parsed.input_tokens) : null;
-  if (count === null || count < 0) {
-    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, 'count_tokens 响应缺少 input_tokens。');
-  }
-  return Math.round(count);
-}

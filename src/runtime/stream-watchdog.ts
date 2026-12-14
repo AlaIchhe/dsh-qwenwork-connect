@@ -1,10 +1,4 @@
-/**
- * Three-stage streaming timeout watchdog shared across all ProtocolDrivers:
- * 1. Header timeout (cleared as soon as HTTP response headers arrive)
- * 2. First-content timeout (aborts silent HTTP 200 queues before any progress event)
- * 3. Per-chunk idle timeout (resets on every progress frame)
- */
-
+/** ModelGateway times the response headers; this reader times progress in the SSE body. */
 import type { DriverStreamEvent, DriverStreamParser } from '../protocol/drivers/types.js';
 import { SseParser } from '../protocol/sse.js';
 
@@ -19,83 +13,65 @@ export interface StreamWatchdogOptions {
   readonly idleTimeoutMs: number;
 }
 
-function isProgressEvent(event: DriverStreamEvent): boolean {
-  return (
-    event.kind === 'error' ||
-    event.kind === 'reasoning-delta' ||
-    event.kind === 'text-delta' ||
-    event.kind === 'tool-call-delta' ||
-    event.kind === 'finish' ||
-    event.kind === 'usage'
-  );
-}
-
 export async function* iterateDriverEvents(
   response: Response,
   driverParser: DriverStreamParser,
   opts: StreamWatchdogOptions,
 ): AsyncIterable<DriverStreamEvent> {
   if (!response.body) return;
+  const { callerSignal, streamAbort, idleTimeoutMs, firstContentTimeoutMs } = opts;
   const sse = new SseParser();
   const reader = response.body.getReader();
-
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOutReason: string | null = null;
-  let sawProgress = false;
+  let timeout: DOMException | undefined;
+  let eof = false;
 
-  const arm = (ms: number, reason: string) => {
-    if (timer !== undefined) clearTimeout(timer);
+  const cancel = () => {
+    void reader.cancel(timeout ?? callerSignal?.reason).catch(() => undefined);
+  };
+  const arm = (ms: number, stage: string) => {
+    clearTimeout(timer);
     timer = setTimeout(() => {
-      timedOutReason = reason;
-      try {
-        opts.streamAbort.abort(new DOMException(reason, 'TimeoutError'));
-      } catch {
-        /* already aborted */
-      }
-      void reader.cancel(reason).catch(() => undefined);
+      timeout = new DOMException(`${stage} timeout after ${ms}ms`, 'TimeoutError');
+      streamAbort.abort(timeout);
+      cancel();
     }, ms);
   };
 
-  arm(opts.firstContentTimeoutMs, `first content timeout after ${opts.firstContentTimeoutMs}ms`);
-
+  callerSignal?.addEventListener('abort', cancel, { once: true });
+  arm(firstContentTimeoutMs, 'first content');
   try {
-    while (true) {
-      if (opts.callerSignal?.aborted) break;
+    while (!sse.done && !callerSignal?.aborted) {
       const { value, done } = await reader.read();
-      if (timedOutReason !== null) {
-        throw new DOMException(timedOutReason, 'TimeoutError');
+      if (timeout) throw timeout;
+      if (callerSignal?.aborted) return;
+      if (done) {
+        eof = true;
+        break;
       }
-      if (done) break;
-      if (sawProgress) {
-        arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
-      }
-
-      for (const sseEvent of sse.push(value)) {
-        for (const driverEvent of driverParser.push(sseEvent)) {
-          if (!sawProgress && isProgressEvent(driverEvent)) {
-            sawProgress = true;
-            arm(opts.idleTimeoutMs, `stream idle timeout after ${opts.idleTimeoutMs}ms`);
-          }
-          yield driverEvent;
+      for (const frame of sse.push(value)) {
+        const events = driverParser.push(frame);
+        // Heartbeats, byte fragments and ignored frames are not model progress.
+        if (events.length) arm(idleTimeoutMs, 'stream idle');
+        for (const event of events) {
+          if (callerSignal?.aborted) return;
+          yield event;
+          if (timeout) throw timeout;
         }
       }
     }
-
-    if (!opts.callerSignal?.aborted && !sse.done) {
-      for (const sseEvent of sse.flush()) {
-        for (const driverEvent of driverParser.push(sseEvent)) {
-          yield driverEvent;
-        }
-      }
-    }
-
-    if (!opts.callerSignal?.aborted) {
-      for (const trailing of driverParser.finish()) {
-        yield trailing;
-      }
-    }
+    clearTimeout(timer);
+    if (callerSignal?.aborted) return;
+    for (const frame of sse.flush()) yield* driverParser.push(frame);
+    if (!callerSignal?.aborted) yield* driverParser.finish();
+  } catch (error) {
+    // Some fetch implementations reject a pending read with a generic AbortError.
+    throw timeout ?? error;
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', cancel);
+    // [DONE], early consumer return, parse failure and abort may all precede TCP EOF.
+    if (!eof) cancel();
     reader.releaseLock();
   }
 }

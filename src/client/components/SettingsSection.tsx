@@ -1,37 +1,29 @@
-import { useEffect, useState } from 'react';
 import {
+  Button,
   Chip,
   DirtyBar,
-  Field,
-  KeyValueRow,
   Notice,
   Row,
-  Section,
-  SwitchRow,
+  SettingsGroup,
+  SettingsRow,
+  Stack,
+  Switch,
   Tag,
 } from 'dsh-provider-ui';
+import { useState } from 'react';
 import {
   DATA_POLICY_PATH,
-  SETTINGS_PATH,
-  pathForSite,
-  type DataPolicyMode,
   type DataPolicyResponse,
   type DataPolicyState,
   type PluginSettingsSnapshot,
+  SETTINGS_PATH,
   type SettingsResponse,
 } from '../../shared/contracts.js';
 import type { SiteId } from '../../shared/sites.js';
+import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
-
-interface UiSettingsDraft {
-  readonly contextWindowTier: number;
-  readonly stallGuardEnabled: boolean;
-}
-
-const DEFAULT_UI_DRAFT: UiSettingsDraft = {
-  contextWindowTier: 0,
-  stallGuardEnabled: true,
-};
+import { errorMessage, requestJson } from '../request.js';
+import { DEFAULT_UI_DRAFT, settingsChanges, type UiChanges } from '../settings-draft.js';
 
 const CONTEXT_TIERS = [
   { value: 0, labelKey: 'settingsContextDefault' },
@@ -40,11 +32,43 @@ const CONTEXT_TIERS = [
   { value: 1_000_000, label: '1M' },
 ] as const;
 
-function pickUiDraft(settings: PluginSettingsSnapshot): UiSettingsDraft {
-  return {
-    contextWindowTier: settings.contextWindowTier,
-    stallGuardEnabled: settings.stallGuardEnabled,
+// Global preferences outlive the site-specific account and privacy controls.
+export function useSettingsEditor(t: TranslateFn) {
+  const actions = useAbortableActions();
+  const [changes, setChanges] = useState<UiChanges>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const edit = (next: UiChanges) => {
+    if (saving) return;
+    setChanges(next);
+    setSavedNotice(false);
+    setError(null);
   };
+
+  const save = async (patch: UiChanges, onSaved: (next: PluginSettingsSnapshot) => void) => {
+    if (saving || !Object.keys(patch).length) return;
+    setSaving(true);
+    setError(null);
+    setSavedNotice(false);
+    const { signal, release } = actions.nextSignal();
+    try {
+      const body = await requestJson<SettingsResponse>(SETTINGS_PATH, { body: patch, signal });
+      if (signal.aborted) return;
+      if (!body.settings) throw new Error(t('requestFailed'));
+      onSaved(body.settings);
+      setChanges({});
+      setSavedNotice(true);
+    } catch (err) {
+      if (!signal.aborted) setError(`${t('settingsSaveFailed')}: ${errorMessage(err)}`);
+    } finally {
+      release();
+      if (actions.isMounted()) setSaving(false);
+    }
+  };
+
+  return { changes, saving, error, savedNotice, edit, save };
 }
 
 export function SettingsSection(props: {
@@ -53,6 +77,7 @@ export function SettingsSection(props: {
   readonly signedIn: boolean;
   readonly dataPolicy?: DataPolicyState;
   readonly settings: PluginSettingsSnapshot;
+  readonly editor: ReturnType<typeof useSettingsEditor>;
   readonly onSaved: (next: PluginSettingsSnapshot) => void;
   readonly onDataPolicyChanged: (next: DataPolicyState) => void;
   readonly t: TranslateFn;
@@ -60,173 +85,155 @@ export function SettingsSection(props: {
   const { siteId, siteLabel, signedIn, dataPolicy, settings, onSaved, onDataPolicyChanged, t } =
     props;
 
-  const base = pickUiDraft(settings);
-  const [draft, setDraft] = useState<UiSettingsDraft>(base);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const actions = useAbortableActions();
+  const { changes, saving, error, savedNotice, edit, save } = props.editor;
+  const patch = settingsChanges(settings, changes);
+  const draft = { ...settings, ...patch };
+  const isDefaultDraft =
+    draft.contextWindowTier === DEFAULT_UI_DRAFT.contextWindowTier &&
+    draft.stallGuardEnabled === DEFAULT_UI_DRAFT.stallGuardEnabled;
 
   const [policyBusy, setPolicyBusy] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setDraft(pickUiDraft(settings));
-  }, [settings]);
-
-  useEffect(() => {
-    setPolicyError(null);
-  }, [siteId]);
-
-  const dirty =
-    draft.contextWindowTier !== base.contextWindowTier ||
-    draft.stallGuardEnabled !== base.stallGuardEnabled;
-
-  const updateDraft = (patch: Partial<UiSettingsDraft>) => {
-    setSavedNotice(false);
-    setError(null);
-    setDraft((prev) => ({ ...prev, ...patch }));
+  const updateDraft = (update: UiChanges) => {
+    edit(settingsChanges(settings, { ...patch, ...update }));
   };
 
   const handleToggleDataPolicy = async (shared: boolean) => {
     setPolicyBusy(true);
     setPolicyError(null);
-    const nextMode: DataPolicyMode = shared ? 'shared' : 'private';
+    const { signal, release } = actions.nextSignal();
     try {
-      const res = await fetch(pathForSite(DATA_POLICY_PATH, siteId), {
-        method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ mode: nextMode }),
+      const body = await requestJson<DataPolicyResponse>(DATA_POLICY_PATH, {
+        siteId,
+        body: { mode: shared ? 'shared' : 'private' },
+        signal,
       });
-      const body = (await res.json().catch(() => null)) as
-        | (DataPolicyResponse & { error?: string; hint?: string })
-        | null;
-      if (!res.ok || !body?.dataPolicy) {
-        throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
-      }
+      if (signal.aborted) return;
+      if (!body.dataPolicy) throw new Error(t('requestFailed'));
       onDataPolicyChanged(body.dataPolicy);
     } catch (err) {
-      setPolicyError(
-        `${t('privacySaveFailed')}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (!signal.aborted) setPolicyError(`${t('privacySaveFailed')}: ${errorMessage(err)}`);
     } finally {
-      setPolicyBusy(false);
-    }
-  };
-
-  const handleSave = async () => {
-    setSaving(true);
-    setError(null);
-    setSavedNotice(false);
-    try {
-      const res = await fetch(SETTINGS_PATH, {
-        method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(draft),
-      });
-      const body = (await res.json().catch(() => null)) as
-        | (SettingsResponse & { error?: string; hint?: string })
-        | null;
-      if (!res.ok || !body?.settings) {
-        throw new Error(body?.hint ?? body?.error ?? `HTTP ${res.status}`);
-      }
-      setDraft(pickUiDraft(body.settings));
-      onSaved(body.settings);
-      setSavedNotice(true);
-    } catch (err) {
-      setError(`${t('settingsSaveFailed')}: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setSaving(false);
+      release();
+      if (actions.isMounted()) setPolicyBusy(false);
     }
   };
 
   return (
-    <div style={{ display: 'grid', gap: 12 }}>
+    <Stack gap="12px">
       {signedIn && dataPolicy ? (
-        <Section
-          title={t('privacyHeading')}
-          actions={<Tag tone="default">{siteLabel}</Tag>}
-        >
-          {dataPolicy.modifiable ? (
-            <SwitchRow
-              label={t('privacyDataSharingSwitch')}
-              description={t('privacyDataSharingHint')}
-              checked={dataPolicy.mode === 'shared'}
-              disabled={policyBusy}
-              onChange={(checked) => {
-                void handleToggleDataPolicy(checked);
-              }}
-            />
-          ) : (
-            <KeyValueRow
-              label={t('privacyDataSharing')}
-              value={
-                <Row>
-                  <Tag tone={dataPolicy.mode === 'private' ? 'ok' : 'warn'}>
-                    {dataPolicy.mode === 'private'
-                      ? t('privacyModePrivate')
-                      : t('privacyModeShared')}
-                  </Tag>
-                  <Tag tone="default">{t('privacyTeamManaged')}</Tag>
-                </Row>
-              }
-            />
-          )}
+        <Stack gap="8px">
+          <SettingsGroup title={t('privacyHeading')}>
+            {dataPolicy.modifiable ? (
+              <SettingsRow
+                title={t('privacyDataSharingSwitch')}
+                description={t('privacyDataSharingHint')}
+                aside={<Tag tone="default">{siteLabel}</Tag>}
+                control={
+                  <Switch
+                    checked={dataPolicy.mode === 'shared'}
+                    disabled={policyBusy}
+                    aria-label={t('privacyDataSharingSwitch')}
+                    onChange={(checked) => {
+                      void handleToggleDataPolicy(checked);
+                    }}
+                  />
+                }
+              />
+            ) : (
+              <SettingsRow
+                title={t('privacyDataSharing')}
+                aside={<Tag tone="default">{siteLabel}</Tag>}
+                control={
+                  <Row gap="6px" wrap>
+                    <Tag tone={dataPolicy.mode === 'private' ? 'ok' : 'warn'}>
+                      {dataPolicy.mode === 'private'
+                        ? t('privacyModePrivate')
+                        : t('privacyModeShared')}
+                    </Tag>
+                    <Tag tone="default">{t('privacyTeamManaged')}</Tag>
+                  </Row>
+                }
+              />
+            )}
+          </SettingsGroup>
           {policyError ? <Notice kind="error">{policyError}</Notice> : null}
-        </Section>
+        </Stack>
       ) : null}
 
-      <Section
-        title={t('settingsHeading')}
-        description={t('settingsSubtitle')}
-        actions={<Tag tone="default">{t('settingsScopeGlobal')}</Tag>}
-      >
-        <Field label={t('settingsContextTier')} description={t('settingsContextTierHint')}>
-          <Row>
-            {CONTEXT_TIERS.map((tier) => (
-              <Chip
-                key={tier.value}
-                type="button"
-                active={draft.contextWindowTier === tier.value}
-                onClick={() => updateDraft({ contextWindowTier: tier.value })}
-              >
-                {'labelKey' in tier ? t(tier.labelKey) : tier.label}
-              </Chip>
-            ))}
-          </Row>
-        </Field>
-
-        <SwitchRow
-          label={t('settingsStallGuard')}
-          description={t('settingsStallGuardHint')}
-          checked={draft.stallGuardEnabled}
-          onChange={(checked) => updateDraft({ stallGuardEnabled: checked })}
+      <SettingsGroup title={t('settingsHeading')}>
+        <SettingsRow
+          layout="block"
+          title={t('settingsContextTier')}
+          description={t('settingsContextTierHint')}
+          aside={<Tag tone="default">{t('settingsScopeGlobal')}</Tag>}
+          control={
+            <Row gap="6px" wrap>
+              {CONTEXT_TIERS.map((tier) => (
+                <Chip
+                  key={tier.value}
+                  type="button"
+                  disabled={saving}
+                  active={draft.contextWindowTier === tier.value}
+                  onClick={() => updateDraft({ contextWindowTier: tier.value })}
+                >
+                  {'labelKey' in tier ? t(tier.labelKey) : tier.label}
+                </Chip>
+              ))}
+              {!CONTEXT_TIERS.some((tier) => tier.value === draft.contextWindowTier) ? (
+                <Tag tone="default">{draft.contextWindowTier.toLocaleString()}</Tag>
+              ) : null}
+            </Row>
+          }
         />
-      </Section>
+
+        <SettingsRow
+          title={t('settingsStallGuard')}
+          description={t('settingsStallGuardHint')}
+          control={
+            <Switch
+              checked={draft.stallGuardEnabled}
+              disabled={saving}
+              aria-label={t('settingsStallGuard')}
+              onChange={(checked) => updateDraft({ stallGuardEnabled: checked })}
+            />
+          }
+        />
+
+        <SettingsRow
+          sub
+          title={t('settingsReset')}
+          description={t('settingsResetHint')}
+          note={t('settingsSubtitle')}
+          control={
+            <Button
+              size="sm"
+              variant="subtle"
+              disabled={saving || isDefaultDraft}
+              onClick={() => edit(settingsChanges(settings, DEFAULT_UI_DRAFT))}
+            >
+              {t('settingsReset')}
+            </Button>
+          }
+        />
+      </SettingsGroup>
 
       {error ? <Notice kind="error">{error}</Notice> : null}
       {savedNotice ? <Notice kind="ok">{t('settingsSaved')}</Notice> : null}
 
       <DirtyBar
-        dirty={dirty}
+        dirty={Object.keys(patch).length > 0}
         saving={saving}
         saveLabel={t('settingsSave')}
         savingLabel={t('settingsSaving')}
         discardLabel={t('discard')}
-        resetLabel={t('settingsReset')}
         onSave={() => {
-          void handleSave();
+          void save(patch, onSaved);
         }}
-        onDiscard={() => {
-          setDraft(base);
-          setError(null);
-        }}
-        onReset={() => {
-          setDraft(DEFAULT_UI_DRAFT);
-          setError(null);
-        }}
+        onDiscard={() => edit({})}
       />
-    </div>
+    </Stack>
   );
 }

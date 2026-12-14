@@ -1,26 +1,39 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import test from 'node:test';
 import {
-  FileCredentialStore,
-  QwenError,
-  QwenErrorCode,
-  SiteRuntime,
   buildRefreshRequestBody,
   deriveIdentityScopeKey,
   exchangePersonalAccessToken,
+  FileCredentialStore,
   normalizeCredential,
   parseIdentitiesPayload,
+  QwenError,
+  QwenErrorCode,
+  SiteRuntime,
   switchAuthIdentity,
-} from '../dist/core/index.js';
+} from 'dsh-qwenwork-connect/core';
+import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
-function fakeJwt(payload) {
-  const h = Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url');
-  const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  return `${h}.${p}.sig`;
-}
+test('FileCredentialStore reports a failed mutation once and resumes queued updates', async (t) => {
+  const store = new FileCredentialStore({ pathForSite: () => 'memory-only' });
+  t.mock.method(store, 'read', async () => undefined);
+  const order: string[] = [];
+  const failed = store.update('cn', async () => {
+    order.push('first');
+    throw new Error('mutation failed');
+  });
+  const next = store.update('cn', async () => {
+    order.push('second');
+    return undefined;
+  });
+  await assert.rejects(failed, /mutation failed/);
+  assert.equal(await next, undefined);
+  assert.deepEqual(order, ['first', 'second']);
+  await new Promise((resolve) => setImmediate(resolve));
+});
 
 test('FileCredentialStore rejects symlink and hardlink credential files', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qw-cred-test-'));
@@ -42,26 +55,26 @@ test('FileCredentialStore rejects symlink and hardlink credential files', async 
     const loaded = await store.read('cn');
     assert.equal(loaded?.user.id, 'u1');
 
-    // Symlink check
     await fs.symlink(target, symlinkPath);
     const symStore = new FileCredentialStore({ pathForSite: () => symlinkPath });
     await assert.rejects(
       () => symStore.read('cn'),
-      (err) => err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
+      (err: unknown) =>
+        err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
     );
 
-    // Hardlink check (nlink === 2)
     await fs.link(target, hardlinkPath);
     await assert.rejects(
       () => store.read('cn'),
-      (err) => err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
+      (err: unknown) =>
+        err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
     );
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
 
-test('buildRefreshRequestBody aligns with QwenWork 2.0.2 target/team_id/client_id/redirect_uri', () => {
+test('buildRefreshRequestBody aligns with QwenWork target/team_id/client_id/redirect_uri', () => {
   const bizCred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u1', biz_org_id: 'org-1', team_id: 'team-9' }),
@@ -124,7 +137,7 @@ test('exchangePersonalAccessToken calls /api/v1/jobToken/exchange and normalizes
     machineId: 'machine-1',
     fetchImpl: async (url, init) => {
       assert.equal(url, 'https://gateway.qwenwork.cn/api/v1/jobToken/exchange');
-      const body = JSON.parse(String(init?.body));
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       assert.equal(body.personal_token, 'pat-secret-value');
       return new Response(
         JSON.stringify({ token: jwt, refresh_token: 'rt-pat', expires_in: 7200 }),
@@ -175,8 +188,8 @@ test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching',
     current,
   );
   assert.equal(list.length, 2);
-  assert.equal(list[0].current, true);
-  assert.equal(list[1].target, 'c');
+  assert.equal(list[0]?.current, true);
+  assert.equal(list[1]?.target, 'c');
 
   const switchedToken = fakeJwt({ user_id: 'u2', username: 'Alice' });
   const next = await switchAuthIdentity({
@@ -198,31 +211,6 @@ test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching',
   assert.equal(next.user.id, 'u2');
 });
 
-function createMemoryStore(initial) {
-  let current = initial;
-  return {
-    get value() {
-      return current;
-    },
-    async read() {
-      return current;
-    },
-    async write(_siteId, cred) {
-      current = cred;
-    },
-    async update(_siteId, mutate) {
-      const next = await mutate(current);
-      if (next !== undefined) current = next;
-      return current;
-    },
-    async clear() {
-      const had = current !== undefined;
-      current = undefined;
-      return had;
-    },
-  };
-}
-
 test('SiteRuntime resolves missing biz teamId via account-context before proactive refresh and persists it', async () => {
   const nowSec = Math.floor(Date.now() / 1000);
   const oldToken = fakeJwt({
@@ -230,7 +218,7 @@ test('SiteRuntime resolves missing biz teamId via account-context before proacti
     biz_org_id: 'org-123',
     is_biz: true,
     iat: nowSec - 6 * 86400,
-    exp: nowSec + 12 * 3600, // inside 48h proactive window, still valid
+    exp: nowSec + 12 * 3600,
   });
   const newToken = fakeJwt({
     user_id: 'u-biz',
@@ -253,7 +241,7 @@ test('SiteRuntime resolves missing biz teamId via account-context before proacti
     ),
   );
 
-  const calls = [];
+  const calls: Array<{ url: string; body: unknown }> = [];
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store,
@@ -278,7 +266,7 @@ test('SiteRuntime resolves missing biz teamId via account-context before proacti
         );
       }
       if (url.includes('/api/v1/deviceToken/refresh')) {
-        const body = JSON.parse(String(init?.body));
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         assert.equal(body.target, 'biz');
         assert.equal(body.team_id, 'team-resolved-77');
         assert.equal(body.refresh_token, 'rt-old');
@@ -353,15 +341,13 @@ test('SiteRuntime falls back to still-valid token with cooldown on proactive ref
     assert.equal(cred1.token, validToken);
     assert.equal(refreshAttempts, 1);
 
-    // Within cooldown window, should reuse current token without hitting refresh endpoint again
     const cred2 = await runtime.getValidCredential({ now: (nowSec + 10) * 1000 });
     assert.equal(cred2.token, validToken);
     assert.equal(refreshAttempts, 1);
 
-    // Near actual expiry (within 60s), must fail with REFRESH_REJECTED
     await assert.rejects(
       () => runtime.getValidCredential({ now: (nowSec + 12 * 3600 - 30) * 1000 }),
-      (err) => err instanceof QwenError && err.code === QwenErrorCode.REFRESH_REJECTED,
+      (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.REFRESH_REJECTED,
     );
     assert.equal(refreshAttempts, 2);
   } finally {

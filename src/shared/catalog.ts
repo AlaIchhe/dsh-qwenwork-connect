@@ -23,17 +23,7 @@ export const REASONING_EFFORTS = [
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
-const REASONING_EFFORT_ORDER: Readonly<Record<ReasoningEffort, number>> = Object.freeze({
-  none: 0,
-  minimal: 1,
-  low: 2,
-  medium: 3,
-  high: 4,
-  xhigh: 5,
-  max: 6,
-});
-
-const REASONING_EFFORT_SET: ReadonlySet<string> = new Set(REASONING_EFFORTS);
+export type CatalogLocale = 'zh' | 'en';
 
 export const DEFAULT_REASONING_TIERS: readonly ReasoningEffort[] = Object.freeze([
   'low',
@@ -102,7 +92,7 @@ export function isApiProtocol(value: unknown): value is ApiProtocol {
 export function normalizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
   if (typeof value !== 'string') return undefined;
   const normalized = value.trim().toLowerCase();
-  return REASONING_EFFORT_SET.has(normalized) ? (normalized as ReasoningEffort) : undefined;
+  return REASONING_EFFORTS.find((effort) => effort === normalized);
 }
 
 export interface ResolvedModelReasoningOptions {
@@ -125,12 +115,13 @@ export function resolveModelReasoningOptions(
       unique.add(spec.effort);
     }
     if (unique.size > 0) {
-      const sorted = [...unique].sort(
-        (a, b) => REASONING_EFFORT_ORDER[a] - REASONING_EFFORT_ORDER[b],
-      );
-      const fromDefaultLevel = entry.thinkingPolicy.levels[entry.thinkingPolicy.defaultLevel]?.effort;
+      const sorted = REASONING_EFFORTS.filter((effort) => unique.has(effort));
+      const fromDefaultLevel =
+        entry.thinkingPolicy.levels[entry.thinkingPolicy.defaultLevel]?.effort;
       const defaultEffort =
-        (fromDefaultLevel !== undefined && unique.has(fromDefaultLevel) ? fromDefaultLevel : undefined) ??
+        (fromDefaultLevel !== undefined && unique.has(fromDefaultLevel)
+          ? fromDefaultLevel
+          : undefined) ??
         (entry.defaultReasoningEffort !== undefined && unique.has(entry.defaultReasoningEffort)
           ? entry.defaultReasoningEffort
           : undefined) ??
@@ -142,8 +133,8 @@ export function resolveModelReasoningOptions(
   const defaultEffort = entry.defaultReasoningEffort ?? 'high';
   const efforts = DEFAULT_REASONING_TIERS.includes(defaultEffort)
     ? DEFAULT_REASONING_TIERS
-    : [...DEFAULT_REASONING_TIERS, defaultEffort].sort(
-        (a, b) => REASONING_EFFORT_ORDER[a] - REASONING_EFFORT_ORDER[b],
+    : REASONING_EFFORTS.filter(
+        (effort) => effort === defaultEffort || DEFAULT_REASONING_TIERS.includes(effort),
       );
   return { efforts, defaultEffort };
 }
@@ -186,26 +177,34 @@ export function formatContextWindow(tokens: number): string {
   return `${Math.round(tokens / 1000)}K`;
 }
 
-export function formatBillingRate(rate: number | null | undefined): string {
+export function formatBillingRate(
+  rate: number | null | undefined,
+  locale: CatalogLocale = 'zh',
+): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return '';
-  if (rate === 0) return '免费';
+  if (rate === 0) return locale === 'en' ? 'Free' : '免费';
   return `x${rate.toFixed(2)}`;
 }
 
-export function formatModelDisplayName(entry: ModelCatalogEntry): string {
+export function formatModelDisplayName(
+  entry: ModelCatalogEntry,
+  locale: CatalogLocale = 'zh',
+): string {
   const parts = [entry.shortName || entry.id];
-  const rate = formatBillingRate(entry.billingRate);
+  const rate = formatBillingRate(entry.billingRate, locale);
   if (rate !== '') parts.push(rate);
   if (entry.promotion?.active && entry.promotion.badge) {
     parts.push(entry.promotion.badge);
   }
-  if (entry.isDefault === true) parts.push('默认');
-  if (entry.isNew === true) parts.push('新');
+  if (entry.isDefault === true) parts.push(locale === 'en' ? 'Default' : '默认');
+  if (entry.isNew === true) parts.push(locale === 'en' ? 'New' : '新');
   return parts.join(' · ');
 }
 
+export type LocalizedBadgeText = string | Readonly<{ readonly en: string; readonly zh: string }>;
+
 export interface ResolvedModelBadge {
-  readonly text: string;
+  readonly text: LocalizedBadgeText;
   readonly tone: 'neutral' | 'info' | 'success' | 'warning';
 }
 
@@ -214,19 +213,31 @@ export function resolveModelBadge(entry: ModelCatalogEntry): ResolvedModelBadge 
     return { text: entry.promotion.badge, tone: 'success' };
   }
   if (entry.billingRate === 0 && entry.showZeroPriceFactor !== false) {
-    return { text: '免费', tone: 'success' };
+    return { text: { en: 'Free', zh: '免费' }, tone: 'success' };
   }
   if (entry.isNew === true) {
-    return { text: 'New', tone: 'info' };
+    return { text: { en: 'New', zh: '新' }, tone: 'info' };
   }
   return undefined;
 }
 
-export function describeModel(entry: ModelCatalogEntry, contextWindowOverride?: number): string {
-  const rate = formatBillingRate(entry.billingRate);
+export function describeModel(
+  entry: Pick<ModelCatalogEntry, 'format' | 'supportsImages' | 'contextWindow' | 'billingRate'>,
+  contextWindowOverride?: number,
+  locale: CatalogLocale = 'zh',
+): string {
+  const rate = formatBillingRate(entry.billingRate, locale);
+  const modality =
+    locale === 'en'
+      ? entry.supportsImages
+        ? 'Vision'
+        : 'Text only'
+      : entry.supportsImages
+        ? '视觉'
+        : '仅文本';
   return [
     protocolShortLabel(entry.format),
-    entry.supportsImages ? '视觉' : '仅文本',
+    modality,
     formatContextWindow(contextWindowOverride ?? entry.contextWindow),
     rate === '' ? undefined : rate,
   ]

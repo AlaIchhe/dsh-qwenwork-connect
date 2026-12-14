@@ -1,19 +1,39 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {
+  fetchAccountOverview,
+  parseAccountContextPayload,
+  parseAccountIdentityPayload,
+  parseWalletsPayload,
   QwenError,
   QwenErrorCode,
-  fetchAccountOverview,
-} from '../dist/core/index.js';
+} from 'dsh-qwenwork-connect/core';
+
+test('legacy organization fields infer identity without changing plan or wallet defaults', () => {
+  const context = { data: { user: { biz: { orgId: 'org', teamId: 'team' } } } };
+  assert.deepEqual(parseAccountIdentityPayload(context), {
+    isBiz: true,
+    organizationId: 'org',
+    teamId: 'team',
+  });
+  const empty = parseAccountContextPayload(context, parseWalletsPayload({}));
+  assert.equal(empty.user.isBiz, false);
+  assert.equal(empty.user.organizationId, 'org');
+  assert.equal(empty.user.teamId, 'team');
+  assert.equal(empty.plan.isPersonalVersion, true);
+  assert.equal(empty.quota.remaining, null);
+  const zero = parseWalletsPayload({ daily_credits: { totalBalance: 0 } });
+  assert.equal(parseAccountContextPayload(context, zero).quota.remaining, 0);
+});
 
 test('fetchAccountOverview fetches account-context, wallets, and enterprise reset timestamp', async () => {
-  const seenPaths = [];
+  const seenPaths: string[] = [];
   const overview = await fetchAccountOverview({
     siteId: 'cn',
     endpoint: 'https://gateway.qwenwork.cn',
     token: 't1-token',
-    fetchImpl: async (_ep, url) => {
-      const parsed = new URL(url);
+    fetchImpl: async (url) => {
+      const parsed = new URL(String(url));
       seenPaths.push(parsed.pathname);
       if (parsed.pathname === '/api/v1/adapter/user/account-context') {
         return new Response(
@@ -83,20 +103,20 @@ test('fetchAccountOverview fetches account-context, wallets, and enterprise rese
 });
 
 test('fetchAccountOverview does NOT call legacy /api/v2/ endpoints on failure', async () => {
-  const seenPaths = [];
+  const seenPaths: string[] = [];
   await assert.rejects(
     () =>
       fetchAccountOverview({
         siteId: 'cn',
         endpoint: 'https://gateway.qwenwork.cn',
         token: 't1-token',
-        fetchImpl: async (_ep, url) => {
-          const parsed = new URL(url);
+        fetchImpl: async (url) => {
+          const parsed = new URL(String(url));
           seenPaths.push(parsed.pathname);
           return new Response('{"error":"service_unavailable"}', { status: 503 });
         },
       }),
-    (err) => err instanceof QwenError && err.code === QwenErrorCode.API_ERROR,
+    (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.API_ERROR,
   );
   assert.equal(
     seenPaths.some((p) => p.startsWith('/api/v2/')),

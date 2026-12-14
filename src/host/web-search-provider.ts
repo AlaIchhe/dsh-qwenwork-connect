@@ -1,10 +1,12 @@
 /**
  * Registers QwenWork MaaS managed web search (`POST {maasBase}/v1/tools/web-search`)
- * into DSH's native `ctx.web` search-provider registry (`@deepseek-ai/dsh-web`).
+ * into DSH 0.3's native `ctx.web` search-provider registry (`@deepseek-ai/dsh-web`).
  */
 
+import { HarnessError } from '@deepseek-ai/dsh-llm';
+import { redactSecrets } from '../protocol/errors.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
-import { siteIdOfProvider, type SiteId } from '../shared/sites.js';
+import { type SiteId, siteIdOfProvider } from '../shared/sites.js';
 import type {
   HostContext,
   LoggerLike,
@@ -55,27 +57,50 @@ export function createQwenWorkWebSearchProvider(
       request: OptionalWebSearchRequest,
       signal?: AbortSignal,
     ): Promise<OptionalWebSearchResult> {
+      if (signal?.aborted) {
+        throw new HarnessError('QwenWork web search aborted', 'WEB_ABORTED', {
+          cause: signal.reason,
+        });
+      }
       const runtime = await resolveSearchRuntime(runtimes, request.llmProvider);
       if (runtime === undefined) {
-        throw new Error('QwenWork Web Search 需要先登录任一千问办公站点（国内版或国际版）。');
+        throw new HarnessError(
+          'QwenWork Web Search 需要先登录任一千问办公站点（国内版或国际版）。',
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        );
       }
-      const response = await runtime.runWebSearch({
-        query: request.query,
-        ...(request.maxResults !== undefined ? { maxResults: request.maxResults } : {}),
-        signal,
-      });
-      return {
-        sources: response.results.map((item) => {
-          const snippet = item.snippet ?? item.content;
-          return {
-            url: item.url,
-            title: item.title,
-            ...(snippet !== undefined ? { snippet } : {}),
-            ...(item.publishedAt !== undefined ? { publishedAt: item.publishedAt } : {}),
-          };
-        }),
-        truncated: false,
-      };
+      try {
+        const response = await runtime.runWebSearch({
+          query: request.query,
+          ...(request.maxResults !== undefined ? { maxResults: request.maxResults } : {}),
+          signal,
+        });
+        return {
+          sources: response.results.map((item) => {
+            const snippet = item.snippet ?? item.content;
+            const summary =
+              item.content !== undefined && item.content !== snippet ? item.content : undefined;
+            return {
+              url: item.url,
+              title: item.title,
+              ...(snippet !== undefined ? { snippet } : {}),
+              ...(summary !== undefined ? { summary } : {}),
+              ...(item.publishedAt !== undefined ? { publishedAt: item.publishedAt } : {}),
+            };
+          }),
+          truncated: false,
+        };
+      } catch (error) {
+        if (signal?.aborted) {
+          throw new HarnessError('QwenWork web search aborted', 'WEB_ABORTED', { cause: error });
+        }
+        if (error instanceof HarnessError) throw error;
+        throw new HarnessError(
+          `QwenWork Web Search 失败：${redactSecrets(error, 200)}`,
+          'WEB_PROVIDER_ERROR',
+          { cause: error },
+        );
+      }
     },
   };
 }

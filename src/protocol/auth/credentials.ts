@@ -7,9 +7,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { siteOf, type SiteId } from '../../shared/sites.js';
+import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { asNonEmptyString, normalizeTimestampIso } from '../http.js';
+import { asNonEmptyString, normalizeTimestampIso, numericTimestampMs } from '../http.js';
+
+export const CREDENTIAL_SCHEMA_VERSION = 3;
 
 export type AccountTarget = 'c' | 'biz';
 
@@ -64,18 +66,43 @@ export function resolveSiteCredentialPath(
   return path.join(homeDir, '.dsh', site.credentialFile);
 }
 
+/**
+ * Guard against symlink or hardlink substitution before reading local secret files.
+ */
+async function assertRegularSingleLinkFile(filePath: string): Promise<void> {
+  const stat = await fs.lstat(filePath);
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+    throw new QwenError(
+      QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
+      `拒绝读取不安全的凭据文件（必须为普通单链接文件）：${path.basename(filePath)}`,
+    );
+  }
+}
+
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function getOrCreateMachineId(
   filePath = path.join(os.homedir(), '.dsh', 'qwenwork-machine-id'),
 ): Promise<string> {
   try {
+    await assertRegularSingleLinkFile(filePath);
     const existing = (await fs.readFile(filePath, 'utf8')).trim();
     if (existing.length > 0) return existing;
-  } catch {
-    /* first run */
+  } catch (error) {
+    if (!isEnoent(error)) throw error;
   }
   const id = crypto.randomUUID();
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, id, { mode: 0o600 });
+  await writeFileAtomic(filePath, id);
   return id;
 }
 
@@ -114,10 +141,13 @@ export function resolveGatewayOrigin(credential: StoredCredential, siteId: SiteI
 }
 
 /**
- * Identity scope key aligned with QwenWork 2.0.2:
+ * QwenWork identity scope key:
  * `v2:[authority, kind, userId, orgId]`
  */
-export function deriveIdentityScopeKey(credential: StoredCredential, gatewayOrigin: string): string {
+export function deriveIdentityScopeKey(
+  credential: StoredCredential,
+  gatewayOrigin: string,
+): string {
   return `v2:${JSON.stringify([
     gatewayOrigin,
     credential.accountTarget,
@@ -152,22 +182,6 @@ export function computeRefreshSkewMs(
   const lifetimeMs = expMs - iatMs;
   const proactiveMs = Math.floor(lifetimeMs * PROACTIVE_REFRESH_FRACTION);
   return Math.max(minSkewMs, Math.min(MAX_PROACTIVE_REFRESH_SKEW_MS, proactiveMs));
-}
-
-function numericTimestampMs(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value > 1e12 ? value : value * 1000;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const num = Number(trimmed);
-      if (Number.isFinite(num) && num > 0) {
-        return num > 1e12 ? num : num * 1000;
-      }
-    }
-  }
-  return null;
 }
 
 export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredential {
@@ -212,7 +226,7 @@ export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredent
   const gatewayOrigin = asNonEmptyString(rec.gatewayOrigin) ?? undefined;
 
   return {
-    schemaVersion: 3,
+    schemaVersion: CREDENTIAL_SCHEMA_VERSION,
     siteId,
     token,
     refreshToken,
@@ -236,20 +250,6 @@ export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredent
       dataPolicyAgreed: rawUser.dataPolicyAgreed !== false,
     },
   };
-}
-
-/**
- * Guard against symlink or hardlink substitution before reading local credential files
- * (matching QwenWork 2.0.2 `readUpgradeIdentityCandidate`).
- */
-async function assertRegularSingleLinkFile(filePath: string): Promise<void> {
-  const stat = await fs.lstat(filePath);
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
-    throw new QwenError(
-      QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
-      `拒绝读取不安全的凭据文件（必须为普通单链接文件）：${path.basename(filePath)}`,
-    );
-  }
 }
 
 export interface FileCredentialStoreOptions {
@@ -286,7 +286,9 @@ export class FileCredentialStore implements CredentialStore {
   }
 
   async write(siteId: SiteId, credential: StoredCredential): Promise<void> {
-    await this.runSerialized(siteId, () => this.writeAtomic(this.pathForSite(siteId), credential));
+    await this.runSerialized(siteId, () =>
+      writeFileAtomic(this.pathForSite(siteId), `${JSON.stringify(credential, null, 2)}\n`),
+    );
   }
 
   async update(
@@ -297,7 +299,7 @@ export class FileCredentialStore implements CredentialStore {
       const current = await this.read(siteId);
       const next = await mutate(current);
       if (next === undefined) return current;
-      await this.writeAtomic(this.pathForSite(siteId), next);
+      await writeFileAtomic(this.pathForSite(siteId), `${JSON.stringify(next, null, 2)}\n`);
       return next;
     });
   }
@@ -315,21 +317,16 @@ export class FileCredentialStore implements CredentialStore {
     });
   }
 
-  private async writeAtomic(filePath: string, credential: StoredCredential): Promise<void> {
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, `${JSON.stringify(credential, null, 2)}\n`, { mode: 0o600 });
-    await fs.rename(tmpPath, filePath);
-  }
-
   private runSerialized<T>(siteId: SiteId, task: () => Promise<T>): Promise<T> {
     const key = this.pathForSite(siteId);
     const prev = this.queues.get(key) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(task);
     this.queues.set(key, run);
-    void run.finally(() => {
+    const cleanup = () => {
       if (this.queues.get(key) === run) this.queues.delete(key);
-    });
+    };
+    // The original promise carries the rejection to the caller, not a detached finally().
+    void run.then(cleanup, cleanup);
     return run;
   }
 }

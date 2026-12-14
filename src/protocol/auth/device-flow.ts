@@ -1,16 +1,19 @@
 /**
- * OAuth2 PKCE Device Flow for QwenWork 2.0.2 (.cn and .ai).
+ * OAuth2 PKCE Device Flow for QwenWork (.cn and .ai).
  */
 
 import crypto from 'node:crypto';
-import { siteOf, type SiteId } from '../../shared/sites.js';
-import { redactSecrets } from '../errors.js';
-import { parsePositiveSeconds, readResponseText } from '../http.js';
+import { type SiteId, siteOf } from '../../shared/sites.js';
+import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { readResponseText, resolveTokenExpiries } from '../http.js';
+import type { FetchLike } from '../request.js';
+import { withRequestTimeout } from '../request-timeout.js';
 import {
+  CREDENTIAL_SCHEMA_VERSION,
+  type CredentialStore,
   decodeJwtPayload,
   getOrCreateMachineId,
   normalizeCredential,
-  type CredentialStore,
   type StoredCredential,
 } from './credentials.js';
 
@@ -60,6 +63,11 @@ export interface DevicePollPayload {
   readonly user_name?: string;
 }
 
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException('login aborted', 'AbortError');
+}
+
 export async function pollDeviceToken(options: {
   readonly siteId: SiteId;
   readonly nonce: string;
@@ -67,7 +75,7 @@ export async function pollDeviceToken(options: {
   readonly intervalMs?: number;
   readonly timeoutMs?: number;
   readonly perRequestTimeoutMs?: number;
-  readonly fetchImpl?: typeof fetch;
+  readonly fetchImpl?: FetchLike;
   readonly base?: string;
   readonly signal?: AbortSignal;
 }): Promise<DevicePollPayload> {
@@ -78,7 +86,7 @@ export async function pollDeviceToken(options: {
     intervalMs = 2_000,
     timeoutMs = 5 * 60 * 1000,
     perRequestTimeoutMs = 15_000,
-    fetchImpl = globalThis.fetch,
+    fetchImpl,
     base = siteOf(siteId).gateway,
     signal,
   } = options;
@@ -88,35 +96,33 @@ export async function pollDeviceToken(options: {
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    if (signal?.aborted) {
-      throw new Error('login aborted');
-    }
+    if (signal?.aborted) throw abortError(signal);
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
 
     const attemptTimeoutMs = Math.min(perRequestTimeoutMs, remainingMs);
-    const reqAc = new AbortController();
-    const reqTimer = setTimeout(
-      () => reqAc.abort(new DOMException(`deviceToken/poll timeout after ${attemptTimeoutMs}ms`, 'TimeoutError')),
-      attemptTimeoutMs,
-    );
-    const reqSignal = signal ? AbortSignal.any([signal, reqAc.signal]) : reqAc.signal;
-
     let response: Response;
-    let bodyText = '';
+    let bodyText: string;
     try {
-      response = await fetchImpl(url, { signal: reqSignal });
-      if (response.status !== 404) {
-        bodyText = await readResponseText(response, { signal: reqSignal, maxBytes: 64 * 1024 });
-      }
+      ({ response, bodyText } = await withRequestTimeout(
+        { label: 'deviceToken/poll', timeoutMs: attemptTimeoutMs, signal },
+        async (reqSignal) => {
+          const activeFetch = fetchImpl ?? globalThis.fetch;
+          const res = await activeFetch(url, { signal: reqSignal });
+          if (res.status === 404) {
+            void res.body?.cancel().catch(() => undefined);
+            return { response: res, bodyText: '' };
+          }
+          const text = await readResponseText(res, { signal: reqSignal, maxBytes: 64 * 1024 });
+          return { response: res, bodyText: text };
+        },
+      ));
     } catch {
-      if (signal?.aborted) throw new Error('login aborted');
+      if (signal?.aborted) throw abortError(signal);
       const leftAfterErr = deadline - Date.now();
       if (leftAfterErr <= 0) break;
       await cancellableSleep(Math.min(intervalMs, leftAfterErr), signal);
       continue;
-    } finally {
-      clearTimeout(reqTimer);
     }
 
     if (response.status === 200) {
@@ -131,7 +137,11 @@ export async function pollDeviceToken(options: {
       }
     } else if (response.status !== 404) {
       const safe = redactSecrets(bodyText, 200);
-      throw new Error(`deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`);
+      throw new QwenError(
+        QwenErrorCode.API_ERROR,
+        `deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`,
+        { status: response.status, retryable: response.status >= 500 || response.status === 429 },
+      );
     }
 
     const leftAfterAttempt = deadline - Date.now();
@@ -139,7 +149,11 @@ export async function pollDeviceToken(options: {
     await cancellableSleep(Math.min(intervalMs, leftAfterAttempt), signal);
   }
 
-  throw new Error(`login timed out after ${Math.round(timeoutMs / 1000)}s`);
+  throw new QwenError(
+    QwenErrorCode.LOGIN_TIMEOUT,
+    `登录超时（${Math.round(timeoutMs / 1000)} 秒内未完成浏览器授权）。`,
+    { retryable: true },
+  );
 }
 
 export function credentialFromPollPayload(
@@ -148,25 +162,15 @@ export function credentialFromPollPayload(
 ): StoredCredential {
   const now = params.now ?? Date.now();
   const claims = decodeJwtPayload(payload.token) ?? {};
-  const expiresInSec = parsePositiveSeconds(payload.expires_in ?? payload.expiresIn);
-  const refreshExpiresInSec = parsePositiveSeconds(
-    payload.refresh_token_expires_in ?? payload.refreshTokenExpiresIn,
+  const { expiresAt, refreshTokenExpiresAt } = resolveTokenExpiries(
+    [payload as unknown as Record<string, unknown>],
+    claims.exp,
+    now,
   );
-  const expiresAt =
-    payload.expires_at ??
-    payload.expiresAt ??
-    (expiresInSec !== null ? new Date(now + expiresInSec * 1000).toISOString() : undefined) ??
-    claims.exp;
-  const refreshTokenExpiresAt =
-    payload.refresh_token_expires_at ??
-    payload.refreshTokenExpiresAt ??
-    (refreshExpiresInSec !== null
-      ? new Date(now + refreshExpiresInSec * 1000).toISOString()
-      : undefined);
 
   return normalizeCredential(
     {
-      schemaVersion: 3,
+      schemaVersion: CREDENTIAL_SCHEMA_VERSION,
       token: payload.token,
       refreshToken: payload.refresh_token ?? payload.refreshToken ?? '',
       expiresAt,
@@ -187,23 +191,27 @@ export function credentialFromPollPayload(
   );
 }
 
-export async function startDeviceLogin(options: {
-  readonly siteId: SiteId;
-  readonly store: CredentialStore;
-  readonly machineIdPath?: string;
-  readonly intervalMs?: number;
-  readonly timeoutMs?: number;
-  readonly fetchImpl?: typeof fetch;
-  readonly base?: string;
-  readonly signal?: AbortSignal;
-  readonly onUrl?: (url: string) => void;
-}): Promise<{
+export interface DeviceLoginSession {
   readonly siteId: SiteId;
   readonly url: string;
   readonly machineId: string;
-  readonly credential: StoredCredential;
-}> {
+  readonly wait: (signal?: AbortSignal) => Promise<StoredCredential>;
+}
+
+/**
+ * Shared PKCE session factory used by both `SiteRuntime` and standalone CLI flows.
+ */
+export async function createDeviceLoginSession(options: {
+  readonly siteId: SiteId;
+  readonly machineIdPath?: string;
+  readonly intervalMs?: number;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: FetchLike;
+  readonly base?: string;
+  readonly signal?: AbortSignal;
+}): Promise<DeviceLoginSession> {
   const machineId = await getOrCreateMachineId(options.machineIdPath);
+  options.signal?.throwIfAborted();
   const { verifier, challenge } = createPkce();
   const nonce = crypto.randomUUID();
   const url = buildAuthUrl({
@@ -214,35 +222,61 @@ export async function startDeviceLogin(options: {
     base: options.base,
   });
 
-  options.onUrl?.(url);
-
-  const payload = await pollDeviceToken({
-    siteId: options.siteId,
-    nonce,
-    verifier,
-    intervalMs: options.intervalMs,
-    timeoutMs: options.timeoutMs,
-    fetchImpl: options.fetchImpl,
-    base: options.base,
-    signal: options.signal,
-  });
-
-  const credential = credentialFromPollPayload(payload, {
-    siteId: options.siteId,
-    machineId,
-  });
-  await options.store.write(options.siteId, credential);
-
   return {
     siteId: options.siteId,
     url,
     machineId,
+    async wait(waitSignal?: AbortSignal): Promise<StoredCredential> {
+      const effectiveSignal =
+        options.signal && waitSignal
+          ? AbortSignal.any([options.signal, waitSignal])
+          : (waitSignal ?? options.signal);
+      const payload = await pollDeviceToken({
+        siteId: options.siteId,
+        nonce,
+        verifier,
+        intervalMs: options.intervalMs,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.fetchImpl,
+        base: options.base,
+        signal: effectiveSignal,
+      });
+      return credentialFromPollPayload(payload, { siteId: options.siteId, machineId });
+    },
+  };
+}
+
+export async function startDeviceLogin(options: {
+  readonly siteId: SiteId;
+  readonly store: CredentialStore;
+  readonly machineIdPath?: string;
+  readonly intervalMs?: number;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: FetchLike;
+  readonly base?: string;
+  readonly signal?: AbortSignal;
+  readonly onUrl?: (url: string) => void;
+}): Promise<{
+  readonly siteId: SiteId;
+  readonly url: string;
+  readonly machineId: string;
+  readonly credential: StoredCredential;
+}> {
+  const session = await createDeviceLoginSession(options);
+  options.onUrl?.(session.url);
+  const credential = await session.wait(options.signal);
+  await options.store.write(options.siteId, credential);
+
+  return {
+    siteId: session.siteId,
+    url: session.url,
+    machineId: session.machineId,
     credential,
   };
 }
 
 function cancellableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new Error('login aborted'));
+  if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -250,7 +284,7 @@ function cancellableSleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new Error('login aborted'));
+      reject(abortError(signal));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });

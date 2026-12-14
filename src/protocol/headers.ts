@@ -1,5 +1,5 @@
 /**
- * Official QwenWork 2.0.2 HTTP header builders for:
+ * QwenWork HTTP header builders for:
  * - Gateway REST APIs (X-QwenWork-*)
  * - MaaS Model & Tool APIs (x-mm-* attribution + x-session-id)
  */
@@ -52,9 +52,7 @@ export interface MaasRequestHeaderParams {
   readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
-export function buildMaasRequestHeaders(
-  params: MaasRequestHeaderParams,
-): Record<string, string> {
+export function buildMaasRequestHeaders(params: MaasRequestHeaderParams): Record<string, string> {
   const requestId = params.requestId ?? crypto.randomUUID();
   const traceId = params.traceId ?? crypto.randomUUID().replaceAll('-', '');
 

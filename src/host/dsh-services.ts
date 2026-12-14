@@ -1,39 +1,37 @@
 /**
- * Structural interfaces for optional DSH runtime services accessed via
- * `ctx.get(...)` or `ctx.inject([...])`.
+ * Structural interfaces aligned with DSH 0.3 optional runtime services accessed
+ * via `ctx.get(...)` or `ctx.inject([...])`. Type-only imports from DSH peer
+ * packages keep compile-time alignment without adding mandatory runtime imports.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
+import type {
+  FileAttachmentRef,
+  ImageAttachmentRef,
+  ImageRequestTarget,
+  RequestImageAttachment,
+} from '@deepseek-ai/dsh-attachment';
 import type { Message } from '@deepseek-ai/dsh-llm';
+import type {
+  WebSearchProvider,
+  WebSearchRequest,
+  WebSearchResult,
+  WebSearchSource,
+} from '@deepseek-ai/dsh-web';
+import type { LoggerLike } from '../shared/logger.js';
 
-export interface ImageAttachmentRef {
-  readonly attachmentId: string;
-  readonly mediaType: string;
-  readonly bytes: number;
-  readonly width: number;
-  readonly height: number;
-  readonly name?: string;
-  readonly originalDimensions?: {
-    readonly width: number;
-    readonly height: number;
-  };
-}
-
-export interface ImageRequestTarget {
-  readonly width: number;
-  readonly height: number;
-  readonly maxImageBytes: number;
-  readonly imageTargetBytes: number;
-}
-
-export interface RequestImageAttachment {
-  readonly data: Uint8Array;
-  readonly bytes: number;
-  readonly mediaType: string;
-  readonly width: number;
-  readonly height: number;
-}
+export type {
+  FileAttachmentRef,
+  ImageAttachmentRef,
+  ImageRequestTarget,
+  LoggerLike,
+  RequestImageAttachment,
+  WebSearchProvider as OptionalWebSearchProvider,
+  WebSearchRequest as OptionalWebSearchRequest,
+  WebSearchResult as OptionalWebSearchResult,
+  WebSearchSource as OptionalWebSearchSource,
+};
 
 export interface OptionalPeerScope {
   readonly principal?: {
@@ -68,7 +66,9 @@ export interface OptionalCredentialsService {
   readRecord(key: string): Promise<OptionalCredentialRecord | undefined>;
   modifyRecord(
     key: string,
-    mutate: (current: OptionalCredentialRecord | undefined) => Promise<OptionalCredentialRecord | undefined>,
+    mutate: (
+      current: OptionalCredentialRecord | undefined,
+    ) => Promise<OptionalCredentialRecord | undefined>,
   ): Promise<OptionalCredentialRecord | undefined>;
   deleteRecord(key: string): Promise<void>;
 }
@@ -76,7 +76,10 @@ export interface OptionalCredentialsService {
 export interface OptionalConfigEditorService {
   edit(
     entry: unknown,
-    change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>,
+    change: (
+      current: Record<string, unknown>,
+      inherited: Record<string, unknown>,
+    ) => Record<string, unknown>,
   ): Promise<void>;
 }
 
@@ -87,6 +90,7 @@ export interface OptionalAttachmentsService {
     signal?: AbortSignal,
   ): Promise<RequestImageAttachment>;
   imageHostPath?(ref: ImageAttachmentRef): string | undefined;
+  fileHostPath?(ref: FileAttachmentRef): string | undefined;
 }
 
 export interface OptionalFsService {
@@ -130,66 +134,8 @@ export interface AgentLike {
   steer(message: Message): void;
 }
 
-export interface OptionalWebSearchRequest {
-  readonly query: string;
-  readonly maxResults?: number;
-  readonly llmProvider?: string;
-}
-
-export interface OptionalWebSearchSource {
-  readonly url: string;
-  readonly title?: string;
-  readonly snippet?: string;
-  readonly summary?: string;
-  readonly publishedAt?: string;
-}
-
-export interface OptionalWebSearchResult {
-  readonly content?: string;
-  readonly sources: readonly OptionalWebSearchSource[];
-  readonly truncated: boolean;
-}
-
-export interface OptionalWebSearchProvider {
-  readonly id: string;
-  readonly title?: string;
-  readonly description?: string | Readonly<{ readonly en: string; readonly [locale: string]: string }>;
-  available(): boolean;
-  ready?(llmProvider: string | undefined): Promise<boolean>;
-  search(request: OptionalWebSearchRequest, signal?: AbortSignal): Promise<OptionalWebSearchResult>;
-}
-
 export interface OptionalWebRuntime {
-  registerSearchProvider(provider: OptionalWebSearchProvider): () => void;
-}
-
-export interface OptionalCommandInvocation {
-  readonly rawInput: string;
-  readonly signal: AbortSignal;
-}
-
-export type OptionalCommandResult =
-  | { readonly kind: 'success'; readonly text?: string }
-  | { readonly kind: 'error'; readonly text: string };
-
-export interface OptionalCommandDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly input?: { readonly hint: string; readonly attachments?: boolean };
-  readonly handler: (
-    invocation: OptionalCommandInvocation,
-  ) => OptionalCommandResult | Promise<OptionalCommandResult>;
-}
-
-export interface OptionalCommandsService {
-  register(definition: OptionalCommandDefinition): () => void;
-}
-
-export interface LoggerLike {
-  debug?(...args: unknown[]): void;
-  info?(...args: unknown[]): void;
-  warn?(...args: unknown[]): void;
-  error?(...args: unknown[]): void;
+  registerSearchProvider(provider: WebSearchProvider): () => void;
 }
 
 export type HostContext = Context & {
@@ -201,10 +147,10 @@ export type HostContext = Context & {
   fs?: OptionalFsService;
   sessionProjections?: OptionalSessionProjectionRegistry;
   web?: OptionalWebRuntime;
-  commands?: OptionalCommandsService;
   get<T = unknown>(name: string): T | undefined;
-  effect(fn: () => (() => void) | void, label?: string): () => void;
-  on(event: string, listener: (...args: any[]) => unknown): () => void;
+  emit?(event: string, ...args: unknown[]): void;
+  effect(fn: () => (() => void) | undefined, label?: string): () => void;
+  on(event: string, listener: (...args: never[]) => unknown): () => void;
   inject(deps: readonly string[], callback: (ctx: HostContext) => void): unknown;
   fiber?: {
     readonly entry?: {

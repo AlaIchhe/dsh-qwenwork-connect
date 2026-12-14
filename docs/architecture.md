@@ -15,6 +15,13 @@ flowchart LR
     Runtime <-->|模型请求与流式响应| MaaS[MaaS 模型网关]
 ```
 
+## 模块边界
+
+- [站点运行时](../src/runtime/site-runtime.ts)是 Host 与独立调用方共用的入口。它管理登录和退出顺序，把凭据续期、账号与隐私、目录、模型网关和性能统计分别交给同目录下的模块。性能统计按站点和模型各保留最近 20 个样本，不作为账号额度使用。
+- [配置解析](../src/runtime/config.ts)与[模型偏好](../src/runtime/model-preferences.ts)采用声明式规格表统一负责默认值、单位换算、校验、局部写入与模型开关。[宿主配置](../src/host/config.ts)只负责 Schemastery 绑定。Core 与 CLI 不能导入 Host，构建时会检查依赖图并输出 `.d.ts` 类型声明。
+- [VPC 传输层](../src/runtime/transport.ts)按 TLS 配置（`caCertPath` + `insecureTls`）懒加载并复用单个 `undici.Agent`，同时服务同一 VPC 下的网关与 MaaS 多个端点，避免交替请求时反复重建连接池。
+- [客户端界面](../src/client/components/PluginCard.tsx)拆分为账号与额度（`AccountSection`）、多身份切换（`IdentitiesSection`）、模型管理（`ModelsSection`）与高级设置（`SettingsSection`），共用 `useAbortableActions` 卸载/切站取消保护与 [客户端状态库](../src/client/status-store.ts)。
+
 ## 站点、身份与登录状态
 
 [宿主入口](../src/host/index.ts)为每个启用的[站点](../src/shared/sites.ts)创建一个 `SiteRuntime`。国内版 `qwenwork` 和国际版 `qwenwork-intl` 共用适配器，但各自维护登录状态、模型目录、账号概览和会话缓存。
@@ -25,12 +32,16 @@ flowchart LR
 
 | 入口 | 凭据来源 | 如何判断是否已登录 |
 | --- | --- | --- |
-| [DSH 插件](../src/host/dsh-credential-store.ts) | 优先使用宿主 `credentials` 服务；仅当服务不存在时才使用文件 | 查看对应站点的「账号与额度」，或使用宿主提供的 `/qwenwork status` |
+| [DSH 插件](../src/host/dsh-credential-store.ts) | 优先使用宿主 `credentials` 服务；仅当服务不存在时才使用文件 | 查看对应站点的「账号与额度」或输入框旁的余额胶囊 |
 | [独立 CLI](../src/cli/login.ts) | 使用本地文件 | CLI 的 `status` 只反映它所读取的文件 |
+
+[宿主路由](../src/host/routes.ts)采用声明式路由表，严格要求 DSH 0.3 WebServer 鉴权通过的 `owner` 身份（拒绝缺失或非 `owner` 的 peer，返回 `403`），对不匹配的 HTTP 方法返回 `405` 与 `Allow` 响应头，并将客户端断开事件自动传播为请求级 `AbortSignal`。凭据文件损坏时会显式返回错误状态，不再静默伪装为未登录。
 
 因此，宿主启用了凭据服务时，即使其中没有该站点的登录记录，插件也不会自动导入 CLI 的登录状态。要在 DSH 中使用模型，应先在面板确认对应站点已登录。
 
 站点登录凭据和模型会话凭据承担不同职责。[会话管理器](../src/protocol/maas/session-broker.ts)按会话复用模型访问凭据，合并并发获取请求，并在后续请求到达时检查是否需要续期。它不依靠定时器在后台持续续期。
+
+同一运行时中，新的登录或退出会取消原先的登录流程。如果本地写入已经开始，退出操作会在它结束后再清除记录，不等待远端登录完成。切换身份或退出后，旧请求不能重新填充当前账号、目录或模型会话的缓存。
 
 ## 模型为什么会出现在选择器里
 
@@ -38,11 +49,13 @@ flowchart LR
 2. [目录解析器](../src/protocol/catalog/chat-modes-v2.ts)校验版本和条目，读取协议、图片支持、上下文档位、思考策略、计费倍率和促销信息。它会跳过上游停用的条目并按模型 ID 去重。遇到不支持的协议时，本次目录解析失败，不根据名称猜测协议。
 3. [适配器](../src/host/adapter.ts)再过滤本地停用的模型。设置面板仍能列出这些模型，便于重新启用。已有会话再次请求已停用的模型时，适配器会报错，不会自动换成其他模型。
 
-目录刷新遇到认证错误时会清空快照；其他刷新失败时可能仍看到上一次成功的目录。插件没有内置的固定模型清单。**支持某种协议不等于账号拥有该协议下所有模型的使用权。**
+[目录缓存](../src/runtime/site-catalog.ts)比较模型条目和子任务路由。仅拉取时间变化不会触发目录变更通知；图片能力、上下文档位或路由变化会触发。认证错误会清空快照，其他刷新失败时可能仍看到上一次成功的目录。插件没有内置的固定模型清单。**支持某种协议不等于账号拥有该协议下所有模型的使用权。**
 
 ## 一次对话请求如何执行
 
-适配器先根据提供方和模型 ID 定位目录条目，解析上下文窗口与推理选项，再由[消息与图片处理模块](../src/host/image-pipeline.ts)整理历史消息、工具调用和图片。普通对话使用所选模型；仅当 DSH 请求生成会话标题且目录提供有效的 `subtask_routing.title_generation` 时，才改用该子任务指定的模型和协议。
+适配器先根据提供方和模型 ID 定位目录条目，解析上下文窗口与推理选项，再由[消息与图片处理模块](../src/host/image-pipeline.ts)整理历史消息、工具调用、视觉图片以及 DSH 0.3 `FileBlock` 文件附件句柄。普通对话使用所选模型；仅当 DSH 请求生成会话标题且目录提供有效的 `subtask_routing.title_generation` 时，才改用该子任务指定的模型和协议。
+
+[请求节流器](../src/host/pacing.ts)在发往上游前按「站点 + 目标桶」检查配置的最小间隔与 429 冷却窗口（仅冻结被限流的桶，不拖累同站点其它模型），`providerRetryPolicy()` 默认将重试等待上限放宽至 60 秒以承接超过 DSH 默认 10 秒上限的 `Retry-After`。
 
 [驱动注册表](../src/protocol/drivers/index.ts)根据解析后的协议选择实现。每个驱动负责请求编码和流式事件解析，并保留下一轮工具调用可能需要的协议状态。
 
@@ -53,7 +66,7 @@ flowchart LR
 | [`openai/responses`](../src/protocol/drivers/openai-responses.ts) | 设置 `store: false`；推理模型可回放推理条目 ID 与加密内容。目录启用 `statelessReasoningSummary` 时跳过这些推理条目的回放。 |
 | [`gemini`](../src/protocol/drivers/gemini.ts) | 转换工具参数结构，按模型使用 `thinkingBudget` 或 `thinkingLevel`，并保留多轮调用所需的 `thoughtSignature`。 |
 
-运行时负责网络传输。[SSE 解析器](../src/protocol/sse.ts)先将字节流分帧，协议驱动再转换为统一事件。适配器把文本、推理、工具调用、用量和结束状态交回 DSH。这里的 `store: false` 是单个协议的请求选项，不代表账号的数据共享策略。
+[模型网关](../src/runtime/model-gateway.ts)负责请求与响应头超时。[SSE 解析器](../src/protocol/sse.ts)先将字节流分帧，协议驱动再转换为统一事件。心跳和不完整的字节片段不会重置进度计时器。收到 `[DONE]` 后不再等待连接关闭；提前结束消费也会释放读取器。[流组装器](../src/host/stream-assembly.ts)按工具调用槽位拼接增量，把文本、推理、工具调用、用量和结束状态交回 DSH。这里的 `store: false` 是单个协议的请求选项，不代表账号的数据共享策略。
 
 ## 如何解读状态和错误
 
@@ -66,6 +79,5 @@ flowchart LR
 
 ## 可选宿主能力
 
-- [斜杠命令](../src/host/commands.ts)依赖 `commands` 服务。`/qwenwork` 的 `status`、`refresh` 和 `ping` 子命令使用宿主中的站点运行时，不会调用独立 CLI。
-- [联网搜索](../src/host/web-search-provider.ts)依赖 `web` 服务。`qwenwork-web-search` 优先选择当前模型对应的已登录站点；若无法匹配，则使用启用顺序中首个有凭据的站点。双站点用户应留意搜索请求可能使用另一个账号。
-- [自动续跑](../src/host/stall-guard.ts)依赖 `sessionProjections` 服务。回合结束后，插件检查最后一条回复是否只描述下一步而未调用工具。满足条件时，它向代理发送继续提示，不直接执行工具。回合已中止、发生错误、存在待处理消息或达到续跑上限时不触发。
+- [联网搜索](../src/host/web-search-provider.ts)依赖 `web` 服务。`qwenwork-web-search` 优先选择当前模型对应的已登录站点；若无法匹配，则使用启用顺序中首个有凭据的站点，并以标准 DSH `HarnessError`（`WEB_PROVIDER_CREDENTIAL_MISSING` / `WEB_ABORTED` / `WEB_PROVIDER_ERROR`）回报异常。双站点用户应留意搜索请求可能使用另一个账号。
+- [自动续跑](../src/host/stall-guard.ts)依赖 `sessionProjections` 服务。在 DSH 0.3 的 `agent/turn-stopping` 阶段，插件检查本轮最后一条已记录的回复是否只描述下一步而未调用工具。满足条件时，它向代理发送继续提示，不直接执行工具。回合已中止、发生错误、存在待处理消息或达到续跑上限时不触发。自动提示引出的后续回合共用同一预算，收到新的用户输入才重置。

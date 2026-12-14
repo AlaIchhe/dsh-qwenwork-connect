@@ -3,7 +3,7 @@
  */
 
 import type { ApiProtocol } from './catalog.js';
-import { SITE_CN, normalizeSiteId, type SiteId } from './sites.js';
+import { normalizeSiteId, SITE_CN, type SiteId } from './sites.js';
 
 export const PLUGIN_PACKAGE_NAME = 'dsh-qwenwork-connect';
 export const PLUGIN_CORDIS_NAME = 'llm-qwenwork';
@@ -26,18 +26,14 @@ export const LOGIN_POLL_INTERVAL_MS = 2_000;
 export const LOGIN_WAIT_TIMEOUT_MS = 180_000;
 
 export function pathForSite(basePath: string, siteId: SiteId): string {
-  return siteId === SITE_CN
-    ? basePath
-    : `${basePath}?site=${encodeURIComponent(siteId)}`;
+  return siteId === SITE_CN ? basePath : `${basePath}?site=${encodeURIComponent(siteId)}`;
 }
 
 export function siteFromRequestUrl(rawUrl: string | undefined): SiteId {
   if (typeof rawUrl !== 'string' || rawUrl === '') return SITE_CN;
-  const qIndex = rawUrl.indexOf('?');
-  if (qIndex === -1) return SITE_CN;
   try {
-    const params = new URLSearchParams(rawUrl.slice(qIndex + 1));
-    return normalizeSiteId(params.get('site'), SITE_CN);
+    const parsed = new URL(rawUrl, 'http://localhost');
+    return normalizeSiteId(parsed.searchParams.get('site'), SITE_CN);
   } catch {
     return SITE_CN;
   }

@@ -2,6 +2,30 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.0.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v2.2.0...v3.0.0)
+
+### 破坏性变更与基线升级
+
+- 运行基线收口至 **DSH `^0.3.0-rc.1`** 与 **Node.js `>=24.22.3`**，放弃 DSH 0.2.x 旧版兼容（含 0.2.x `stall-guard` 兼容逻辑）。
+- 移除 `/qwenwork` 斜杠命令（`src/host/commands.ts`），相关状态查询、刷新与连通性探测统一由设置面板与独立 CLI 提供。
+- 移除未使用的底层协议辅助导出（`countAnthropicTokens`、`compactResponsesHistory`）。
+- 本地管理路由严格要求 DSH 0.3 WebServer 鉴权通过的 `owner` 身份（拒绝缺失或非 `owner` 的 peer 并返回 `403`），对不匹配的 HTTP 方法返回 `405` 与 `Allow` 响应头，并将客户端断开传播为请求级 `AbortSignal`。
+
+### 修复（含社区 Issue #18 / #19 / #20）
+
+- **修复 429 RPM 限流误判为 `QUOTA`（#18）**：在错误分类中将速率/并发限流判定置于余额/额度判定之前，仅在 HTTP 402 或明确余额/账单耗尽语义时归类为 `QUOTA`，同时过滤 `Retry-After: 0` 等非正延迟。
+- **修复构造期固化 `globalThis.fetch` 导致宿主级拦截失效（#19）**：`SiteRuntime`、传输层、`MaasSessionBroker`、`device-flow` 与通用请求管线全部改为逐次请求动态读取 `globalThis.fetch`。
+- **修复高频 429 限流中断（#20）**：将 `providerRetryPolicy()` 默认 `maxDelayMs` 从 10 秒放宽至 **60 秒**（支持通过 `retry.maxDelayMs` 热更新调整至最高 600 秒），并新增按「站点 + 目标桶」隔离的客户端请求节流与 429 冷却（`pacing.*`，支持 `targetIntervalsMs`、`targetAliases` 与 `cooldownBufferMs`，默认 `minIntervalMs: 0` 不拖慢高配额模型）。
+- **修复企业 VPC 多端点连接池抖动**：按 TLS 配置复用单个 `undici.Agent`，不再在网关与 MaaS 端点交替请求时反复销毁重建连接池。
+- **修复损坏凭据静默伪装为未登录**：凭据文件 JSON 损坏时显式上报 `status: 'unavailable'` 与 `SCHEMA_INVALID` 错误。
+
+### 界面与工程升级
+
+- 客户端全面升级适配 **`dsh-provider-ui@^1.0.0`**（`SettingsPage` / `SettingsTabs` / `SettingsGroup` / `SettingsRow` / `ModelList` / `SegmentedQuotaBar` / `ComposerQuotaPill`），启用 `settings.section` 与 `plugins.bundle.config` 双入口注册，并补齐组件卸载与切站请求取消保护。
+- 支持 DSH 0.3 `FileBlock` 文件附件文本句柄；`QwenWork Web Search` 统一以标准 `HarnessError` 错误码回报异常；模型「新」徽标支持中英文本地化。
+- 独立 CLI 统一经 `SiteRuntime` 执行，新增 `--json` 结构化输出与 `--ca-cert` / `--insecure-tls` VPC TLS 选项。
+- 发布包补齐 `dist/types/**/*.d.ts` 类型声明与插件详情页 `docs/DETAIL.md`；引入 Biome 代码检查，全量测试迁移至 TypeScript 并新增 `happy-dom` + React 19 组件测试。
+
 ## [v2.2.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v2.1.0...v2.2.0)
 
 ### 兼容性

@@ -1,13 +1,16 @@
-import { SITE_CN, type SiteId } from '../shared/sites.js';
+import type { UiMessages } from 'dsh-provider-ui';
+import { SITE_CN, type SiteId, siteOf } from '../shared/sites.js';
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
 
 export const zh: Record<string, string> = {
   title: '千问办公',
-  subtitle: 'QwenWork 2.5.2 MaaS 多协议直连（Anthropic / OpenAI / Gemini）',
+  subtitle: `QwenWork ${siteOf(SITE_CN).appVersion} MaaS 多协议直连（Anthropic / OpenAI / Gemini）`,
   siteCn: '国内版 .cn',
   siteIntl: '国际版 .ai',
+  siteSwitchAria: '选择千问办公站点',
   notSignedIn: '未登录',
+  statusUnavailable: '状态暂不可用',
   signedIn: '已登录',
   signedInAs: '已登录：{name}',
   loading: '正在读取状态…',
@@ -24,9 +27,7 @@ export const zh: Record<string, string> = {
   patLoggingIn: '正在验证 PAT…',
   logout: '退出登录',
   loggingOut: '正在退出…',
-  logoutConfirm: '确定要退出 {site} 的登录吗？该站点的本机凭据会被删除，可随时重新登录。',
   logoutFailed: '退出登录失败',
-  accountHeading: '账号与身份',
   organization: '组织',
   credits: '积分',
   walletsHeading: '钱包分桶',
@@ -46,8 +47,6 @@ export const zh: Record<string, string> = {
   pinging: '探测中…',
   pingOk: '网关正常（{ms} ms）· MaaS {maas}',
   pingFail: '探测失败：{error}',
-  models: '可选模型',
-  perfHeading: '上游速度',
   ttft: '首 token 延迟',
   speed: '输出速率',
   ms: '{value} 毫秒',
@@ -65,6 +64,7 @@ export const zh: Record<string, string> = {
   badgeDefault: '默认',
   badgeFrontier: '旗舰',
   badgeNew: '新',
+  freeRate: '免费',
   creditsUnavailable: '未登录',
   creditsDegraded: '积分暂不可用',
   composerTooltip: '千问办公剩余积分 · 在「设置 → 千问办公 → 账号与额度」查看详情',
@@ -87,6 +87,7 @@ export const zh: Record<string, string> = {
   settingsSave: '保存设置',
   settingsSaving: '保存中…',
   settingsReset: '恢复默认',
+  settingsResetHint: '将对话偏好草稿重置为默认值，仍需点击保存生效',
   settingsSaved: '设置已保存并生效',
   settingsSaveFailed: '保存设置失败',
   tabAccount: '账号与额度',
@@ -96,15 +97,23 @@ export const zh: Record<string, string> = {
   close: '关闭',
   discard: '放弃修改',
   noModels: '暂无可用模型',
+  noMatches: '未找到匹配的模型',
   searchModels: '搜索模型名称或 ID…',
+  showSecret: '显示',
+  hideSecret: '隐藏',
+  clear: '清空',
+  enabledLabel: '已启用',
+  unsavedChanges: '有未保存的更改',
 };
 
 export const en: Record<string, string> = {
   title: 'QwenWork',
-  subtitle: 'QwenWork 2.5.2 MaaS multi-protocol adapter (Anthropic / OpenAI / Gemini)',
+  subtitle: `QwenWork ${siteOf(SITE_CN).appVersion} MaaS multi-protocol adapter (Anthropic / OpenAI / Gemini)`,
   siteCn: 'China (.cn)',
   siteIntl: 'Global (.ai)',
+  siteSwitchAria: 'Select QwenWork site',
   notSignedIn: 'Not signed in',
+  statusUnavailable: 'Status unavailable',
   signedIn: 'Signed in',
   signedInAs: 'Signed in: {name}',
   loading: 'Reading status…',
@@ -112,7 +121,8 @@ export const en: Record<string, string> = {
   refreshing: 'Refreshing…',
   login: 'Browser Sign-in',
   loggingIn: 'Waiting for authorization…',
-  loginHint: 'Not signed in. Sign in with browser device flow or enter a Personal Access Token (PAT).',
+  loginHint:
+    'Not signed in. Sign in with browser device flow or enter a Personal Access Token (PAT).',
   loginWaiting: 'Authorization page opened; waiting for you to finish in the browser…',
   loginTimeout: 'Sign-in timed out. Please try again.',
   loginFailed: 'Sign-in failed',
@@ -121,10 +131,7 @@ export const en: Record<string, string> = {
   patLoggingIn: 'Exchanging PAT…',
   logout: 'Sign out',
   loggingOut: 'Signing out…',
-  logoutConfirm:
-    "Sign out of {site}? That site's local credentials will be removed; you can sign in again anytime.",
   logoutFailed: 'Sign-out failed',
-  accountHeading: 'Account & Identity',
   organization: 'Organization',
   credits: 'Credits',
   walletsHeading: 'Wallets',
@@ -144,8 +151,6 @@ export const en: Record<string, string> = {
   pinging: 'Probing…',
   pingOk: 'Gateway OK ({ms} ms) · MaaS {maas}',
   pingFail: 'Probe failed: {error}',
-  models: 'Available models',
-  perfHeading: 'Upstream speed',
   ttft: 'First token',
   speed: 'Output rate',
   ms: '{value} ms',
@@ -163,11 +168,13 @@ export const en: Record<string, string> = {
   badgeDefault: 'Default',
   badgeFrontier: 'Frontier',
   badgeNew: 'New',
+  freeRate: 'Free',
   creditsUnavailable: 'Signed out',
   creditsDegraded: 'Quota unavailable',
   composerTooltip: 'QwenWork credits remaining · see Settings → QwenWork → Account & Quota',
   settingsHeading: 'Chat Preferences',
-  settingsSubtitle: 'Hot-reloaded immediately; lower-level parameters remain configurable in plugin config',
+  settingsSubtitle:
+    'Hot-reloaded immediately; lower-level parameters remain configurable in plugin config',
   settingsScopeGlobal: 'Global',
   settingsContextTier: 'Context window tier',
   settingsContextTierHint: 'Applies to models with multi-tier windows to control long-session cost',
@@ -185,6 +192,7 @@ export const en: Record<string, string> = {
   settingsSave: 'Save settings',
   settingsSaving: 'Saving…',
   settingsReset: 'Reset defaults',
+  settingsResetHint: 'Reset chat preferences draft to defaults (save to apply)',
   settingsSaved: 'Settings saved and applied',
   settingsSaveFailed: 'Failed to save settings',
   tabAccount: 'Account & Quota',
@@ -194,8 +202,54 @@ export const en: Record<string, string> = {
   close: 'Close',
   discard: 'Discard',
   noModels: 'No models available',
+  noMatches: 'No matching models',
   searchModels: 'Search model name or ID…',
+  showSecret: 'Show',
+  hideSecret: 'Hide',
+  clear: 'Clear',
+  enabledLabel: 'Enabled',
+  unsavedChanges: 'Unsaved changes',
 };
+
+const fallbackTranslate: TranslateFn = (key, params) => {
+  let text = zh[key] ?? en[key] ?? key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return text;
+};
+
+let activeTranslator: TranslateFn | null = null;
+
+export function setClientTranslator(translator: TranslateFn | null): void {
+  activeTranslator = translator;
+}
+
+export function getClientTranslator(): TranslateFn {
+  return activeTranslator ?? fallbackTranslate;
+}
+
+export function buildUiMessages(t: TranslateFn): Partial<UiMessages> {
+  return {
+    showSecret: t('showSecret'),
+    hideSecret: t('hideSecret'),
+    close: t('close'),
+    save: t('settingsSave'),
+    discard: t('discard'),
+    saving: t('settingsSaving'),
+    unsavedChanges: t('unsavedChanges'),
+    refresh: t('refresh'),
+    refreshing: t('refreshing'),
+    searchModels: t('searchModels'),
+    noModels: t('noModels'),
+    noMatches: t('noMatches'),
+    clear: t('clear'),
+    enabled: t('enabledLabel'),
+    unavailable: t('creditsDegraded'),
+  };
+}
 
 export function siteLabel(t: TranslateFn, siteId: SiteId): string {
   return siteId === SITE_CN ? t('siteCn') : t('siteIntl');

@@ -9,8 +9,11 @@
  * - Disjoint DSH TokenUsage accounting (`promptTokenCount - cachedContentTokenCount`)
  */
 
+import type { ReasoningEffort } from '../../shared/catalog.js';
 import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
+import { modelDefaults, parseJsonRecord, replayPayload, toNonNegInt } from './common.js';
+import { convertJsonSchemaToGeminiOpenApiSchema } from './gemini-schema.js';
 import type {
   DriverContentPart,
   DriverEncodedRequest,
@@ -22,7 +25,6 @@ import type {
   NormalizedUsage,
   ProtocolDriver,
 } from './types.js';
-import type { ReasoningEffort } from '../../shared/catalog.js';
 
 export const GEMINI_CONTENTS_PATH = '/v1/contents';
 
@@ -74,142 +76,9 @@ interface GeminiReplayPayload {
   readonly parts: readonly GeminiPart[];
 }
 
-function isEmptyObjectSchema(schema: Record<string, unknown>): boolean {
-  if (schema.type !== 'object') return false;
-  const props = schema.properties;
-  const hasProps = isRecord(props) && Object.keys(props).length > 0;
-  return !hasProps && schema.additionalProperties === undefined;
-}
-
-/**
- * Convert JSON Schema to Gemini OpenAPI Schema subset (aligned with `@ai-sdk/google`).
- */
-export function convertJsonSchemaToGeminiOpenApiSchema(
-  schema: unknown,
-  isRoot = true,
-): Record<string, unknown> | undefined {
-  if (schema === null || schema === undefined) return undefined;
-  if (typeof schema === 'boolean') {
-    return { type: 'boolean', properties: {} };
-  }
-  if (!isRecord(schema)) return undefined;
-
-  if (isEmptyObjectSchema(schema)) {
-    if (isRoot) return undefined;
-    return typeof schema.description === 'string' && schema.description !== ''
-      ? { type: 'object', description: schema.description }
-      : { type: 'object' };
-  }
-
-  const out: Record<string, unknown> = {};
-  if (typeof schema.description === 'string' && schema.description !== '') {
-    out.description = schema.description;
-  }
-  if (Array.isArray(schema.required)) {
-    const req = schema.required.filter((item): item is string => typeof item === 'string');
-    if (req.length > 0) out.required = req;
-  }
-  if (typeof schema.format === 'string' && schema.format !== '') {
-    out.format = schema.format;
-  }
-  if (schema.const !== undefined) {
-    out.enum = [schema.const];
-  }
-
-  if (Array.isArray(schema.type)) {
-    const hasNull = schema.type.includes('null');
-    const nonNull = schema.type.filter(
-      (item): item is string => typeof item === 'string' && item !== 'null',
-    );
-    if (nonNull.length === 0) {
-      out.type = 'null';
-    } else if (nonNull.length === 1) {
-      out.type = nonNull[0];
-      if (hasNull) out.nullable = true;
-    } else {
-      out.anyOf = nonNull.map((t) => ({ type: t }));
-      if (hasNull) out.nullable = true;
-    }
-  } else if (typeof schema.type === 'string' && schema.type !== '') {
-    out.type = schema.type;
-  }
-
-  if (Array.isArray(schema.enum)) {
-    out.enum = schema.enum;
-  }
-
-  if (isRecord(schema.properties)) {
-    const props: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(schema.properties)) {
-      const converted = convertJsonSchemaToGeminiOpenApiSchema(val, false);
-      if (converted !== undefined) props[key] = converted;
-    }
-    out.properties = props;
-  }
-
-  if (schema.items !== undefined) {
-    out.items = Array.isArray(schema.items)
-      ? schema.items
-          .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-          .filter((item): item is Record<string, unknown> => item !== undefined)
-      : convertJsonSchemaToGeminiOpenApiSchema(schema.items, false);
-  }
-
-  if (Array.isArray(schema.allOf)) {
-    const allOf = schema.allOf
-      .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-      .filter((item): item is Record<string, unknown> => item !== undefined);
-    if (allOf.length > 0) out.allOf = allOf;
-  }
-
-  if (Array.isArray(schema.anyOf)) {
-    const hasNull = schema.anyOf.some((item) => isRecord(item) && item.type === 'null');
-    const nonNull = schema.anyOf.filter((item) => !(isRecord(item) && item.type === 'null'));
-    if (hasNull && nonNull.length === 1) {
-      const converted = convertJsonSchemaToGeminiOpenApiSchema(nonNull[0], false);
-      if (converted !== undefined) {
-        out.nullable = true;
-        Object.assign(out, converted);
-      }
-    } else {
-      const converted = nonNull
-        .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-        .filter((item): item is Record<string, unknown> => item !== undefined);
-      if (converted.length > 0) {
-        out.anyOf = converted;
-        if (hasNull) out.nullable = true;
-      }
-    }
-  }
-
-  if (Array.isArray(schema.oneOf)) {
-    const oneOf = schema.oneOf
-      .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-      .filter((item): item is Record<string, unknown> => item !== undefined);
-    if (oneOf.length > 0) out.oneOf = oneOf;
-  }
-
-  if (typeof schema.minLength === 'number' && Number.isFinite(schema.minLength)) {
-    out.minLength = schema.minLength;
-  }
-
-  return out;
-}
-
-function parseToolInput(rawArgs: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(rawArgs);
-    return isRecord(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function extractReplayParts(replayState: unknown): readonly GeminiPart[] | undefined {
-  if (!isRecord(replayState)) return undefined;
-  // Unwrap DSH ReplayEnvelope `{ response: ... }` if present, or accept direct payload.
-  const payload = isRecord(replayState.response) ? replayState.response : replayState;
-  if (payload.protocol !== 'gemini' || !Array.isArray(payload.parts) || payload.parts.length === 0) {
+  const payload = replayPayload(replayState, 'gemini');
+  if (!Array.isArray(payload?.parts) || payload.parts.length === 0) {
     return undefined;
   }
   const parts: GeminiPart[] = [];
@@ -314,7 +183,7 @@ function encodeMessages(messages: readonly DriverMessage[]): {
           functionCall: {
             ...(tc.id !== '' ? { id: tc.id } : {}),
             name: tc.name,
-            args: parseToolInput(tc.arguments),
+            args: parseJsonRecord(tc.arguments) ?? {},
           },
         });
       }
@@ -375,8 +244,7 @@ function buildThinkingConfig(
   effort: ReasoningEffort | undefined,
 ): Record<string, unknown> | undefined {
   if (!isReasoning) return undefined;
-  const lower = model.toLowerCase();
-  const isGemini25 = lower.includes('2.5');
+  const isGemini25 = model.toLowerCase().includes('2.5');
 
   if (isGemini25) {
     switch (effort) {
@@ -390,7 +258,6 @@ function buildThinkingConfig(
       case 'xhigh':
       case 'max':
         return { includeThoughts: true, thinkingBudget: 24576 };
-      case 'high':
       default:
         return { includeThoughts: true, thinkingBudget: 16000 };
     }
@@ -406,17 +273,9 @@ function buildThinkingConfig(
       return { includeThoughts: true, thinkingLevel: 'low' };
     case 'medium':
       return { includeThoughts: true, thinkingLevel: 'medium' };
-    case 'high':
-    case 'xhigh':
-    case 'max':
     default:
       return { includeThoughts: true, thinkingLevel: 'high' };
   }
-}
-
-function toNonNegInt(value: unknown): number | undefined {
-  const n = asFiniteNumber(value);
-  return n !== null && n >= 0 ? Math.round(n) : undefined;
 }
 
 function parseGeminiUsage(raw: unknown): NormalizedUsage | null {
@@ -466,20 +325,179 @@ function serializeFunctionCallArgs(args: unknown): string {
   return '{}';
 }
 
+class GeminiStreamParser implements DriverStreamParser {
+  private nextToolSlot = 0;
+  private hasToolCalls = false;
+  private latestUsage: NormalizedUsage | null = null;
+  private finishReason: DriverFinishReason | null = null;
+  private finished = false;
+  private hasThoughtSignature = false;
+  private readonly replayParts: GeminiPart[] = [];
+
+  private appendTextReplay(text: string, thought: boolean, signature: string | null): void {
+    if (signature !== null) this.hasThoughtSignature = true;
+    const prev = this.replayParts[this.replayParts.length - 1];
+    if (
+      prev !== undefined &&
+      'text' in prev &&
+      Boolean(prev.thought) === thought &&
+      (signature === null ||
+        prev.thoughtSignature === undefined ||
+        prev.thoughtSignature === signature)
+    ) {
+      prev.text += text;
+      if (signature !== null) prev.thoughtSignature = signature;
+      return;
+    }
+    if (text !== '' || signature !== null) {
+      this.replayParts.push({
+        text,
+        ...(thought ? { thought: true as const } : {}),
+        ...(signature !== null ? { thoughtSignature: signature } : {}),
+      });
+    }
+  }
+
+  private buildReplayState(): GeminiReplayPayload | undefined {
+    if (!this.hasThoughtSignature || this.replayParts.length === 0) return undefined;
+    return { protocol: 'gemini', parts: this.replayParts };
+  }
+
+  push(event: SseEvent): DriverStreamEvent[] {
+    const raw = event.data.trim();
+    if (raw === '' || raw === '[DONE]') return [];
+
+    const parsed = parseJsonRecord(raw);
+    if (parsed === null) return [];
+
+    if (isRecord(parsed.error)) {
+      const err = parsed.error;
+      const status = asFiniteNumber(err.code) ?? undefined;
+      const message = asNonEmptyString(err.message) ?? 'Gemini upstream stream error';
+      const code = asNonEmptyString(err.status) ?? undefined;
+      return [
+        {
+          kind: 'error',
+          error: {
+            ...(status !== undefined ? { status } : {}),
+            message,
+            ...(code !== undefined ? { code } : {}),
+          },
+        },
+      ];
+    }
+
+    const out: DriverStreamEvent[] = [];
+
+    const usage = parseGeminiUsage(parsed.usageMetadata);
+    if (usage !== null) {
+      this.latestUsage = usage;
+      out.push({ kind: 'usage', usage });
+    }
+
+    const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
+    const first = isRecord(candidates[0]) ? candidates[0] : null;
+    if (first === null) return out;
+
+    const content = isRecord(first.content) ? first.content : null;
+    const parts = content !== null && Array.isArray(content.parts) ? content.parts : [];
+
+    for (const rawPart of parts) {
+      if (!isRecord(rawPart)) continue;
+      const signature = asNonEmptyString(rawPart.thoughtSignature);
+
+      if (typeof rawPart.text === 'string') {
+        const isThought = rawPart.thought === true;
+        this.appendTextReplay(rawPart.text, isThought, signature);
+        if (rawPart.text.length > 0) {
+          out.push({
+            kind: isThought ? 'reasoning-delta' : 'text-delta',
+            text: rawPart.text,
+          });
+        }
+        continue;
+      }
+
+      if (isRecord(rawPart.functionCall)) {
+        const fc = rawPart.functionCall;
+        const name = asNonEmptyString(fc.name);
+        if (name === null) continue;
+        const slotIndex = this.nextToolSlot++;
+        const id = asNonEmptyString(fc.id) ?? `gemini_call_${slotIndex}`;
+        const argsJson = serializeFunctionCallArgs(fc.args);
+        const argsObj = isRecord(fc.args) ? { ...fc.args } : (parseJsonRecord(argsJson) ?? {});
+
+        if (signature !== null) this.hasThoughtSignature = true;
+        this.replayParts.push({
+          functionCall: { id, name, args: argsObj },
+          ...(signature !== null ? { thoughtSignature: signature } : {}),
+        });
+
+        this.hasToolCalls = true;
+        out.push({
+          kind: 'tool-call-delta',
+          slotIndex,
+          id,
+          name,
+          argumentsDelta: argsJson,
+        });
+      }
+    }
+
+    const rawFinish = asNonEmptyString(first.finishReason);
+    if (rawFinish !== null) {
+      if (
+        rawFinish === 'MALFORMED_FUNCTION_CALL' &&
+        !this.hasToolCalls &&
+        this.replayParts.length === 0
+      ) {
+        out.push({
+          kind: 'error',
+          error: {
+            message:
+              asNonEmptyString(first.finishMessage) ?? 'Gemini returned MALFORMED_FUNCTION_CALL',
+            code: 'MALFORMED_FUNCTION_CALL',
+          },
+        });
+        this.finished = true;
+        return out;
+      }
+      this.finishReason = mapGeminiFinishReason(rawFinish, this.hasToolCalls);
+    }
+
+    return out;
+  }
+
+  finish(): DriverStreamEvent[] {
+    if (this.finished) return [];
+    this.finished = true;
+    const out: DriverStreamEvent[] = [];
+    if (this.latestUsage !== null) {
+      out.push({ kind: 'usage', usage: this.latestUsage });
+    }
+    if (this.finishReason !== null) {
+      const replayState = this.buildReplayState();
+      out.push({
+        kind: 'finish',
+        reason: this.finishReason,
+        ...(replayState !== undefined ? { replayState } : {}),
+      });
+    }
+    return out;
+  }
+}
+
 export const geminiGenerateContentDriver: ProtocolDriver = {
   protocol: 'gemini',
 
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
     const { systemInstruction, contents } = encodeMessages(input.messages);
 
-    const generationConfig: Record<string, unknown> = {};
-    if (isRecord(input.modelParams) && isRecord(input.modelParams.generationConfig)) {
-      for (const [k, v] of Object.entries(input.modelParams.generationConfig)) {
-        if (!PROTECTED_GENERATION_KEYS.has(k) && v !== undefined) {
-          generationConfig[k] = v;
-        }
-      }
-    }
+    const rawGenConfig =
+      isRecord(input.modelParams) && isRecord(input.modelParams.generationConfig)
+        ? input.modelParams.generationConfig
+        : undefined;
+    const generationConfig = modelDefaults(rawGenConfig, PROTECTED_GENERATION_KEYS);
     if (typeof input.maxOutputTokens === 'number' && input.maxOutputTokens > 0) {
       generationConfig.maxOutputTokens = input.maxOutputTokens;
     }
@@ -498,12 +516,11 @@ export const geminiGenerateContentDriver: ProtocolDriver = {
       generationConfig.thinkingConfig = thinkingConfig;
     }
 
-    const body: Record<string, unknown> = {
-      model: input.model,
-      stream: true,
-      ...(systemInstruction !== undefined ? { systemInstruction } : {}),
-      contents,
-    };
+    const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
+    body.model = input.model;
+    body.stream = true;
+    if (systemInstruction !== undefined) body.systemInstruction = systemInstruction;
+    body.contents = contents;
 
     if (Object.keys(generationConfig).length > 0) {
       body.generationConfig = generationConfig;
@@ -524,14 +541,6 @@ export const geminiGenerateContentDriver: ProtocolDriver = {
       ];
     }
 
-    if (isRecord(input.modelParams)) {
-      for (const [k, v] of Object.entries(input.modelParams)) {
-        if (!PROTECTED_KEYS.has(k) && v !== undefined && !(k in body)) {
-          body[k] = v;
-        }
-      }
-    }
-
     return {
       path: GEMINI_CONTENTS_PATH,
       headers: {},
@@ -540,167 +549,8 @@ export const geminiGenerateContentDriver: ProtocolDriver = {
   },
 
   createStreamParser(): DriverStreamParser {
-    let nextToolSlot = 0;
-    let hasToolCalls = false;
-    let latestUsage: NormalizedUsage | null = null;
-    let finishReason: DriverFinishReason | null = null;
-    let finished = false;
-    let hasThoughtSignature = false;
-    const replayParts: GeminiPart[] = [];
-
-    const appendTextReplay = (text: string, thought: boolean, signature: string | null) => {
-      if (signature !== null) hasThoughtSignature = true;
-      const prev = replayParts[replayParts.length - 1];
-      if (
-        prev !== undefined &&
-        'text' in prev &&
-        Boolean(prev.thought) === thought &&
-        (signature === null || prev.thoughtSignature === undefined || prev.thoughtSignature === signature)
-      ) {
-        prev.text += text;
-        if (signature !== null) prev.thoughtSignature = signature;
-        return;
-      }
-      if (text !== '' || signature !== null) {
-        replayParts.push({
-          text,
-          ...(thought ? { thought: true as const } : {}),
-          ...(signature !== null ? { thoughtSignature: signature } : {}),
-        });
-      }
-    };
-
-    const buildReplayState = (): GeminiReplayPayload | undefined => {
-      if (!hasThoughtSignature || replayParts.length === 0) return undefined;
-      return {
-        protocol: 'gemini',
-        parts: replayParts,
-      };
-    };
-
-    return {
-      push(event: SseEvent): DriverStreamEvent[] {
-        const raw = event.data.trim();
-        if (raw === '' || raw === '[DONE]') return [];
-
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          return [];
-        }
-        if (!isRecord(parsed)) return [];
-
-        if (isRecord(parsed.error)) {
-          const err = parsed.error;
-          const status = asFiniteNumber(err.code) ?? undefined;
-          const message = asNonEmptyString(err.message) ?? 'Gemini upstream stream error';
-          const code = asNonEmptyString(err.status) ?? undefined;
-          return [
-            {
-              kind: 'error',
-              error: {
-                ...(status !== undefined ? { status } : {}),
-                message,
-                ...(code !== undefined ? { code } : {}),
-              },
-            },
-          ];
-        }
-
-        const out: DriverStreamEvent[] = [];
-
-        const usage = parseGeminiUsage(parsed.usageMetadata);
-        if (usage !== null) {
-          latestUsage = usage;
-          out.push({ kind: 'usage', usage });
-        }
-
-        const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
-        const first = isRecord(candidates[0]) ? candidates[0] : null;
-        if (first === null) return out;
-
-        const content = isRecord(first.content) ? first.content : null;
-        const parts = content !== null && Array.isArray(content.parts) ? content.parts : [];
-
-        for (const rawPart of parts) {
-          if (!isRecord(rawPart)) continue;
-          const signature = asNonEmptyString(rawPart.thoughtSignature);
-
-          if (typeof rawPart.text === 'string') {
-            const isThought = rawPart.thought === true;
-            appendTextReplay(rawPart.text, isThought, signature);
-            if (rawPart.text.length > 0) {
-              out.push({
-                kind: isThought ? 'reasoning-delta' : 'text-delta',
-                text: rawPart.text,
-              });
-            }
-            continue;
-          }
-
-          if (isRecord(rawPart.functionCall)) {
-            const fc = rawPart.functionCall;
-            const name = asNonEmptyString(fc.name);
-            if (name === null) continue;
-            const slotIndex = nextToolSlot++;
-            const id = asNonEmptyString(fc.id) ?? `gemini_call_${slotIndex}`;
-            const argsJson = serializeFunctionCallArgs(fc.args);
-            const argsObj = isRecord(fc.args) ? { ...fc.args } : parseToolInput(argsJson);
-
-            if (signature !== null) hasThoughtSignature = true;
-            replayParts.push({
-              functionCall: { id, name, args: argsObj },
-              ...(signature !== null ? { thoughtSignature: signature } : {}),
-            });
-
-            hasToolCalls = true;
-            out.push({
-              kind: 'tool-call-delta',
-              slotIndex,
-              id,
-              name,
-              argumentsDelta: argsJson,
-            });
-          }
-        }
-
-        const rawFinish = asNonEmptyString(first.finishReason);
-        if (rawFinish !== null) {
-          if (rawFinish === 'MALFORMED_FUNCTION_CALL' && !hasToolCalls && replayParts.length === 0) {
-            out.push({
-              kind: 'error',
-              error: {
-                message: asNonEmptyString(first.finishMessage) ?? 'Gemini returned MALFORMED_FUNCTION_CALL',
-                code: 'MALFORMED_FUNCTION_CALL',
-              },
-            });
-            finished = true;
-            return out;
-          }
-          finishReason = mapGeminiFinishReason(rawFinish, hasToolCalls);
-        }
-
-        return out;
-      },
-
-      finish(): DriverStreamEvent[] {
-        if (finished) return [];
-        finished = true;
-        const out: DriverStreamEvent[] = [];
-        if (latestUsage !== null) {
-          out.push({ kind: 'usage', usage: latestUsage });
-        }
-        if (finishReason !== null) {
-          const replayState = buildReplayState();
-          out.push({
-            kind: 'finish',
-            reason: finishReason,
-            ...(replayState !== undefined ? { replayState } : {}),
-          });
-        }
-        return out;
-      },
-    };
+    return new GeminiStreamParser();
   },
 };
+
+export { convertJsonSchemaToGeminiOpenApiSchema };

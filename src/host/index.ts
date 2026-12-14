@@ -1,11 +1,12 @@
 /**
- * DSH Host plugin entry point for dsh-qwenwork-connect (v2.0.0).
+ * DSH 0.3 Host plugin entry point for dsh-qwenwork-connect.
  *
  * Registers:
- * - Per-site SiteRuntime instances (cn & intl, pure QwenWork 2.0.2 MaaS + chat-modes-v2)
- * - Native QwenWorkLlmAdapter (direct Anthropic Messages / OpenAI Chat / Responses streaming)
+ * - Per-site SiteRuntime instances (cn & intl, MaaS + chat-modes-v2)
+ * - Native QwenWorkLlmAdapter (Anthropic Messages / OpenAI Chat / Responses / Gemini)
  * - Configurable provider directory entries
  * - Unified WebServer prefix routes (`/plugins/dsh-qwenwork-connect/*`)
+ * - Managed MaaS web search provider (`ctx.web`)
  * - Session-projection-backed stall guard
  */
 
@@ -14,8 +15,7 @@ import { SiteRuntime } from '../runtime/site-runtime.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
 import { QwenWorkLlmAdapter } from './adapter.js';
-import { registerQwenWorkCommand } from './commands.js';
-import { Config, readPluginConfig } from './config.js';
+import { Config, readPluginConfig, unwrapVolatileConfig } from './config.js';
 import { DshCredentialStore } from './dsh-credential-store.js';
 import type {
   HostContext,
@@ -34,9 +34,10 @@ export { Config };
 
 export function apply(ctx: HostContext, config?: unknown): void {
   const initialConfig = readPluginConfig(config);
+  const readPlainConfig = () => unwrapVolatileConfig(config);
 
-  const credentialStore = new DshCredentialStore(
-    () => ctx.get?.<OptionalCredentialsService>('credentials'),
+  const credentialStore = new DshCredentialStore(() =>
+    ctx.get?.<OptionalCredentialsService>('credentials'),
   );
   const tracer = new DebugTracer(() => readPluginConfig(config).debugTrace);
 
@@ -50,10 +51,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
       if (siteId !== undefined) {
         const provider = runtimes.get(siteId)?.site.provider;
         if (provider !== undefined) {
-          (ctx as { emit?: (event: string, ...args: unknown[]) => void }).emit?.(
-            'llm/models-updated',
-            provider,
-          );
+          ctx.emit?.('llm/models-updated', provider);
         }
       }
     } catch (error) {
@@ -71,9 +69,9 @@ export function apply(ctx: HostContext, config?: unknown): void {
       const runtime = new SiteRuntime({
         siteId,
         store: credentialStore,
-        rawConfig: config,
+        rawConfig: readPlainConfig,
         logger: ctx.logger,
-        onCatalogChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
+        onCatalogChanged: publishModelsChanged,
       });
       runtime.startBackgroundCatalogSync();
       runtimes.set(siteId, runtime);
@@ -88,16 +86,19 @@ export function apply(ctx: HostContext, config?: unknown): void {
     }
   }
 
-  ctx.effect(() => () => {
-    for (const runtime of runtimes.values()) {
-      try {
-        runtime.dispose();
-      } catch {
-        /* ignore cleanup errors */
+  ctx.effect(
+    () => () => {
+      for (const runtime of runtimes.values()) {
+        try {
+          runtime.dispose();
+        } catch {
+          /* ignore cleanup errors */
+        }
       }
-    }
-    runtimes.clear();
-  }, 'dsh-qwenwork-connect: site runtimes');
+      runtimes.clear();
+    },
+    'dsh-qwenwork-connect: site runtimes',
+  );
 
   const providers = [...runtimes.values()].map((r) => r.site.provider);
   if (providers.length > 0) {
@@ -124,14 +125,17 @@ export function apply(ctx: HostContext, config?: unknown): void {
       }
 
       directoryHandle = releaseDirectory;
-      ctx.effect(() => () => {
-        directoryHandle = null;
-        releaseAdapter();
-        releaseDirectory();
-      }, 'dsh-qwenwork-connect: llm adapter & directory');
+      ctx.effect(
+        () => () => {
+          directoryHandle = null;
+          releaseAdapter();
+          releaseDirectory();
+        },
+        'dsh-qwenwork-connect: llm adapter & directory',
+      );
 
       ctx.logger?.info?.(
-        `dsh-qwenwork-connect v2: native MaaS LlmAdapter registered (${providers.join(', ')})`,
+        `dsh-qwenwork-connect: native MaaS LlmAdapter registered (${providers.join(', ')})`,
       );
     } catch (error) {
       ctx.logger?.error?.('dsh-qwenwork-connect: LLM adapter registration failed', error);
@@ -153,7 +157,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
       rootCtx: ctx,
       rawConfig: config,
       runtimes,
-      onModelsChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
+      onModelsChanged: publishModelsChanged,
       logger: ctx.logger,
     });
   });
@@ -162,49 +166,32 @@ export function apply(ctx: HostContext, config?: unknown): void {
     ctx.inject(['web'], (webCtx) => {
       registerQwenWorkWebSearch(webCtx, runtimes, ctx.logger);
     });
-    ctx.inject(['commands'], (cmdCtx) => {
-      registerQwenWorkCommand(cmdCtx, {
-        runtimes,
-        onModelsChanged: (changedSiteId) => publishModelsChanged(changedSiteId),
-        logger: ctx.logger,
-      });
+    ctx.inject(['sessionProjections'], (guardCtx) => {
+      try {
+        guardCtx.effect(
+          () => installStallGuard(guardCtx, { rawConfig: config, providers, logger: ctx.logger }),
+          'dsh-qwenwork-connect: stall-guard',
+        );
+      } catch (error) {
+        ctx.logger?.warn?.('dsh-qwenwork-connect: stall-guard installation failed', error);
+      }
     });
-  }
-
-  if (providers.length > 0) {
-    try {
-      const disposeGuard = installStallGuard(ctx, {
-        rawConfig: config,
-        providers,
-        logger: ctx.logger,
-      });
-      ctx.effect(() => disposeGuard, 'dsh-qwenwork-connect: stall-guard');
-    } catch (error) {
-      ctx.logger?.warn?.('dsh-qwenwork-connect: stall-guard installation failed', error);
-    }
   }
 }
 
 export {
-  QwenWorkLlmAdapter,
-  SiteRuntime,
-  DshCredentialStore,
-  installStallGuard,
-};
-export { createPluginRoutesHandler } from './routes.js';
-export {
-  QWENWORK_WEB_SEARCH_PROVIDER_ID,
-  createQwenWorkWebSearchProvider,
-} from './web-search-provider.js';
-export {
-  QWENWORK_COMMAND_NAME,
-  createQwenWorkCommand,
-} from './commands.js';
-export {
-  SETTINGS_BOUNDS,
   defaultSettingsSnapshot,
   nextSettingsRawConfig,
   readPluginConfig,
+  SETTINGS_BOUNDS,
   settingsSnapshotOf,
   validateSettingsPatch,
 } from './config.js';
+export type { HostContext } from './dsh-services.js';
+export { createPluginRoutesHandler } from './routes.js';
+export type { StallProjectionState } from './stall-guard.js';
+export {
+  createQwenWorkWebSearchProvider,
+  QWENWORK_WEB_SEARCH_PROVIDER_ID,
+} from './web-search-provider.js';
+export { DshCredentialStore, installStallGuard, QwenWorkLlmAdapter, SiteRuntime };

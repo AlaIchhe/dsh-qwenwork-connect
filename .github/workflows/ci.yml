@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['22', '24']
+        node: ['24']
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -34,16 +34,19 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Lint & format check
+        run: npm run lint
+
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build bundles
+      - name: Build bundles & declarations
         run: npm run build
 
       - name: Verify repo & package contracts
         run: npm run verify
 
-      - name: Run offline unit & bundle tests
+      - name: Run offline unit & component tests
         env:
           CI: 'true'
         run: npm test

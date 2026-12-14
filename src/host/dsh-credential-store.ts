@@ -4,9 +4,9 @@
  */
 
 import {
+  type CredentialStore,
   FileCredentialStore,
   normalizeCredential,
-  type CredentialStore,
   type StoredCredential,
 } from '../protocol/auth/credentials.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
@@ -51,10 +51,13 @@ export class DshCredentialStore implements CredentialStore {
       await this.standaloneStore.write(siteId, credential);
       return;
     }
-    await svc.modifyRecord(recordKeyForSite(siteId), async (): Promise<OptionalGrantRecord> => ({
-      kind: 'grant',
-      payload: credential,
-    }));
+    await svc.modifyRecord(
+      recordKeyForSite(siteId),
+      async (): Promise<OptionalGrantRecord> => ({
+        kind: 'grant',
+        payload: credential,
+      }),
+    );
   }
 
   async update(
@@ -69,7 +72,9 @@ export class DshCredentialStore implements CredentialStore {
     let result: StoredCredential | undefined;
     await svc.modifyRecord(
       key,
-      async (existing: OptionalCredentialRecord | undefined): Promise<OptionalGrantRecord | undefined> => {
+      async (
+        existing: OptionalCredentialRecord | undefined,
+      ): Promise<OptionalGrantRecord | undefined> => {
         const current =
           existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
             ? normalizeCredential(existing.payload, siteId)

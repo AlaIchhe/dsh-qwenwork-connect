@@ -1,8 +1,9 @@
 /**
- * Bounded Web Fetch response reading and adapter envelope unwrapping helpers.
+ * Bounded Web Fetch response reading, timestamp/expiry helpers, and adapter envelope unwrapping.
  */
 
 import { QwenError, QwenErrorCode, redactSecrets } from './errors.js';
+import { withRequestTimeout } from './request-timeout.js';
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
@@ -16,44 +17,53 @@ export async function readResponseText(
   response: Response,
   options: ReadResponseTextOptions = {},
 ): Promise<string> {
+  const { body } = response;
+  if (!body) return '';
+  const { signal, timeoutMs } = options;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-  if (!response.body) return '';
-
-  const ac = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  if (typeof options.timeoutMs === 'number' && options.timeoutMs > 0) {
-    timer = setTimeout(
-      () => ac.abort(new DOMException(`response body timeout after ${options.timeoutMs}ms`, 'TimeoutError')),
-      options.timeoutMs,
+  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+    return withRequestTimeout({ label: 'response body', signal, timeoutMs }, (deadline) =>
+      readBody(body, maxBytes, deadline),
     );
   }
-  const signal = options.signal ? AbortSignal.any([options.signal, ac.signal]) : ac.signal;
-  const reader = response.body.getReader();
+  return readBody(body, maxBytes, signal);
+}
+
+async function readBody(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let total = 0;
   let out = '';
 
   const onAbort = () => {
-    void reader.cancel(signal.reason).catch(() => undefined);
+    void reader.cancel(signal?.reason).catch(() => undefined);
   };
-  if (signal.aborted) {
+  if (signal?.aborted) {
     onAbort();
   } else {
-    signal.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
   }
 
   try {
     while (true) {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const { value, done } = await reader.read();
+      // cancel() resolves a pending read with done=true, not a rejection.
+      signal?.throwIfAborted();
       if (done) break;
       if (value !== undefined) {
         total += value.byteLength;
         if (total > maxBytes) {
-          throw new QwenError(
+          const error = new QwenError(
             QwenErrorCode.API_ERROR,
             `响应体超过 ${maxBytes} 字节上限，已中止读取。`,
           );
+          void reader.cancel(error).catch(() => undefined);
+          throw error;
         }
         out += decoder.decode(value, { stream: true });
       }
@@ -61,8 +71,7 @@ export async function readResponseText(
     out += decoder.decode();
     return out;
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    signal.removeEventListener('abort', onAbort);
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 }
@@ -93,20 +102,28 @@ export function parsePositiveSeconds(value: unknown): number | null {
   return null;
 }
 
-export function normalizeTimestampIso(value: unknown): string | null {
+export function numericTimestampMs(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    const ms = value > 1e12 ? value : value * 1000;
-    return new Date(ms).toISOString();
+    return value > 1e12 ? value : value * 1000;
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (trimmed === '') return null;
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const num = Number(trimmed);
       if (Number.isFinite(num) && num > 0) {
-        return new Date(num > 1e12 ? num : num * 1000).toISOString();
+        return num > 1e12 ? num : num * 1000;
       }
     }
+  }
+  return null;
+}
+
+export function normalizeTimestampIso(value: unknown): string | null {
+  const ms = numericTimestampMs(value);
+  if (ms !== null) return new Date(ms).toISOString();
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
     const parsed = Date.parse(trimmed);
     if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
   }
@@ -117,6 +134,55 @@ export function futureIsoOrNull(iso: string | null, now = Date.now()): string | 
   if (iso === null) return null;
   const ts = Date.parse(iso);
   return Number.isFinite(ts) && ts > now ? iso : null;
+}
+
+export interface TokenExpiries {
+  readonly expiresAt: string | null;
+  readonly refreshTokenExpiresAt: string | null;
+}
+
+/**
+ * Resolve access-token and refresh-token ISO expiry timestamps from snake/camel
+ * gateway payloads plus optional JWT `exp` claim fallback.
+ */
+export function resolveTokenExpiries(
+  sources: readonly Record<string, unknown>[],
+  jwtExp: unknown,
+  now = Date.now(),
+): TokenExpiries {
+  const pick = (...keys: string[]): unknown => {
+    for (const src of sources) {
+      for (const key of keys) {
+        if (src[key] !== undefined && src[key] !== null) return src[key];
+      }
+    }
+    return undefined;
+  };
+
+  const explicitExpiresAt = normalizeTimestampIso(pick('expires_at', 'expiresAt'));
+  const expiresInSec = parsePositiveSeconds(pick('expires_in', 'expiresIn'));
+  const relativeExpiresAt =
+    expiresInSec !== null ? new Date(now + expiresInSec * 1000).toISOString() : null;
+  const jwtExpiresAt = normalizeTimestampIso(jwtExp);
+
+  const expiresAt =
+    futureIsoOrNull(explicitExpiresAt, now) ??
+    futureIsoOrNull(relativeExpiresAt, now) ??
+    futureIsoOrNull(jwtExpiresAt, now);
+
+  const explicitRefreshAt = normalizeTimestampIso(
+    pick('refresh_token_expires_at', 'refreshTokenExpiresAt'),
+  );
+  const refreshInSec = parsePositiveSeconds(
+    pick('refresh_token_expires_in', 'refreshTokenExpiresIn'),
+  );
+  const relativeRefreshAt =
+    refreshInSec !== null ? new Date(now + refreshInSec * 1000).toISOString() : null;
+
+  const refreshTokenExpiresAt =
+    futureIsoOrNull(explicitRefreshAt, now) ?? futureIsoOrNull(relativeRefreshAt, now);
+
+  return { expiresAt, refreshTokenExpiresAt };
 }
 
 /**
@@ -140,7 +206,13 @@ export function unwrapAdapterData(payload: unknown, operation: string): Record<s
 }
 
 export function pickRequestId(headers: Headers): string | undefined {
-  for (const name of ['x-mm-trace-id', 'x-request-id', 'x-qoder-request-id', 'request-id', 'x-trace-id']) {
+  for (const name of [
+    'x-mm-trace-id',
+    'x-request-id',
+    'x-qoder-request-id',
+    'request-id',
+    'x-trace-id',
+  ]) {
     const value = headers.get(name);
     if (value !== null && value.trim() !== '') return value.trim();
   }
