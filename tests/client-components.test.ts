@@ -483,8 +483,11 @@ test('IdentitiesSection loads identities and switches via SettingsGroup/Settings
   assert.ok(seen.some((u) => u.startsWith(IDENTITIES_SWITCH_PATH)));
 });
 
-test('client apply() registers dual-seat settings, icon, and composer quota slots via dsh-provider-ui v1.0', () => {
-  const registeredSlots: string[] = [];
+test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer quota slots via dsh-provider-ui', () => {
+  const registered: Array<{
+    options: { name: string; id?: string; key?: string; order?: number };
+    component: unknown;
+  }> = [];
   const disposers: Array<() => void> = [];
   const disposedSlots: string[] = [];
 
@@ -499,23 +502,37 @@ test('client apply() registers dual-seat settings, icon, and composer quota slot
       bind: () => translateEn,
     },
     slots: {
-      register(slot: string) {
-        registeredSlots.push(slot);
+      register(
+        options: { name: string; id?: string; key?: string; order?: number },
+        component: unknown,
+      ) {
+        assert.equal(typeof options, 'object');
+        assert.equal(typeof options.name, 'string');
+        assert.equal(typeof component, 'function');
+        registered.push({ options, component });
         return () => {
-          disposedSlots.push(slot);
+          disposedSlots.push(options.name);
         };
       },
     },
   };
 
   applyClientPlugin(fakeCtx);
-  assert.deepEqual(registeredSlots.sort(), [
+  const slotNames = registered.map((entry) => entry.options.name).sort();
+  assert.deepEqual(slotNames, [
     'conversation.input.right',
     'plugins.bundle.config',
     'settings.section',
     'settings.section.icon',
   ]);
 
+  const byName = new Map(registered.map((entry) => [entry.options.name, entry.options]));
+  assert.equal(byName.get('settings.section')?.id, 'qwenwork');
+  assert.equal(byName.get('settings.section.icon')?.id, 'qwenwork');
+  assert.equal(byName.get('plugins.bundle.config')?.key, 'dsh-qwenwork-connect');
+  assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
+  assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
+
   for (const dispose of disposers) dispose();
-  assert.deepEqual(disposedSlots.sort(), registeredSlots.sort());
+  assert.deepEqual(disposedSlots.sort(), slotNames);
 });

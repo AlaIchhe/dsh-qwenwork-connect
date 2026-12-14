@@ -2,6 +2,13 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.0.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.0.0...v3.0.1)
+
+### 修复
+
+- **修复 DSH 0.3 设置页与插件配置页不显示的问题**：升级依赖至 `dsh-provider-ui@^1.0.1`，对齐 DSH 0.3 `slots.register(options, component)` 注册契约与 `useTheme(selector)` 标准 Hook，恢复设置侧栏入口、插件详情配置页与输入框配额胶囊的正常注册与渲染。
+- **对齐客户端单测槽位契约**：更新 `tests/client-components.test.ts` 的 `slots.register` mock，严格校验 DSH 0.3 两参数注册签名与 `id`/`key` 选项约束。
+
 ## [v3.0.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v2.2.0...v3.0.0)
 
 ### 破坏性变更与基线升级
