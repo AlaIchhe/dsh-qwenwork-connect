@@ -276,6 +276,24 @@ export function classifyUpstreamFailure(
     };
   }
 
+  // A 429 that names a request rate is a transient throttle even when the error
+  // code also mentions quota: the QwenWork gateway reports per-minute RPM limits
+  // as `code: "quota_exceeded"` with `requests_per_minute … at user scope`, which
+  // the QUOTA branch below would otherwise claim as a terminal balance error.
+  if (
+    status === 429 &&
+    /requests_per_minute|requests_per_second|per_minute|per_second|\brpm\b|rate_limit|too_many_requests|频繁/.test(
+      combined,
+    )
+  ) {
+    return {
+      llmCode: 'RATE_LIMIT',
+      message: failure.message,
+      status,
+      retryAfterMs: failure.retryAfterMs,
+    };
+  }
+
   if (
     status === 402 ||
     /quota_exceeded|insufficient_quota|insufficient_balance|balance_insufficient|credit.*exhaust|额度不足|余额不足|点数不足|配额不足/.test(

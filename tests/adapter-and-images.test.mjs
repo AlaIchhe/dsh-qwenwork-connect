@@ -340,6 +340,11 @@ test('QwenWorkLlmAdapter maps upstream failures to DSH built-in codes (including
     { status: 503, body: { message: 'service unavailable' }, expectCode: 'SERVER' },
     { status: 402, body: { error: { code: 'insufficient_quota', message: '账户额度不足' } }, expectCode: 'QUOTA' },
     { status: 429, body: { error: { type: 'rate_limit_error', message: 'too many requests' } }, expectCode: 'RATE_LIMIT' },
+    // The gateway reports user-scope RPM limits with code `quota_exceeded`, so the
+    // rate signal has to win over the QUOTA branch or the round is not retried.
+    { status: 429, body: { error: { code: 'quota_exceeded', message: 'requests_per_minute quota exceeded at user scope' } }, expectCode: 'RATE_LIMIT' },
+    // A 429 carrying no rate signal keeps the balance classification.
+    { status: 429, body: { error: { code: 'quota_exceeded', message: 'quota exhausted, please recharge' } }, expectCode: 'QUOTA' },
   ];
 
   for (const { status, body, expectCode } of cases) {
