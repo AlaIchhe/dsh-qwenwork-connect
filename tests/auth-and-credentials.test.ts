@@ -151,6 +151,25 @@ test('exchangePersonalAccessToken calls /api/v1/jobToken/exchange and normalizes
   assert.equal(cred.refreshToken, 'rt-pat');
 });
 
+test('personal identity is independent of organization membership and appears only once', () => {
+  const current = normalizeCredential({ token: 'fixture', accountTarget: 'c' }, 'cn');
+  const personal = { user_id: 'personal-1' };
+  for (const identities of [[], [personal]]) {
+    const [item, ...rest] = parseIdentitiesPayload({ c_site_user: personal, identities }, current);
+    assert.equal(rest.length, 0);
+    assert.equal(item?.userId, 'personal-1');
+    assert.equal(item?.target, 'c');
+    assert.equal(item?.current, true);
+    assert.equal(item?.orgId, null);
+    assert.equal(item?.teamId, null);
+  }
+  assert.deepEqual(parseIdentitiesPayload({ c_site_user: null, identities: [] }, current), []);
+  assert.equal(parseIdentitiesPayload({ identities: [personal] }, current)[0]?.target, 'c');
+  assert.throws(() => parseIdentitiesPayload({ c_site_user: personal }, current), {
+    code: QwenErrorCode.SCHEMA_INVALID,
+  });
+});
+
 test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching', async () => {
   const current = normalizeCredential(
     {
@@ -161,42 +180,27 @@ test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching',
     'cn',
   );
 
-  const list = parseIdentitiesPayload(
-    {
-      identities: [
-        {
-          user_id: 'u1',
-          username: 'Alice',
-          org_id: 'org-a',
-          org_name: 'Org A',
-          team_id: 'team-a',
-          org_type: 'enterprise',
-          status: 'active',
-          has_active_plan: true,
-        },
-        {
-          user_id: 'u2',
-          username: 'Alice',
-          org_id: null,
-          team_id: null,
-          org_type: 'personal',
-          status: 'active',
-          has_active_plan: true,
-        },
-      ],
+  const directory = {
+    code: 'ok',
+    data: {
+      c_site_user: { user_id: 'u2' },
+      identities: [{ org_id: 'org-a', team_id: 'team-a', status: 'active' }],
     },
-    current,
-  );
+  };
+  const list = parseIdentitiesPayload(directory, current);
   assert.equal(list.length, 2);
-  assert.equal(list[0]?.current, true);
-  assert.equal(list[1]?.target, 'c');
+  assert.equal(list[0]?.target, 'c');
+  assert.equal(list[0]?.status, 'active');
+  assert.equal(list[0]?.current, false);
+  assert.equal(list[1]?.target, 'biz');
+  assert.equal(list[1]?.current, true);
 
   const switchedToken = fakeJwt({ user_id: 'u2', username: 'Alice' });
   const next = await switchAuthIdentity({
     siteId: 'cn',
     endpoint: 'https://gateway.qwenwork.cn',
     credential: current,
-    target: { target: 'c' },
+    target: { target: list[0]!.target },
     fetchImpl: async (url, init) => {
       assert.equal(url, 'https://gateway.qwenwork.cn/api/v1/adapter/auth/switch');
       assert.deepEqual(JSON.parse(String(init?.body)), { target: 'c' });
@@ -209,6 +213,10 @@ test('parseIdentitiesPayload and switchAuthIdentity handle multi-org switching',
   assert.equal(next.accountTarget, 'c');
   assert.equal(next.user.organizationId, null);
   assert.equal(next.user.id, 'u2');
+  assert.deepEqual(
+    parseIdentitiesPayload(directory, next).map((item) => item.current),
+    [true, false],
+  );
 });
 
 test('SiteRuntime resolves missing biz teamId via account-context before proactive refresh and persists it', async () => {

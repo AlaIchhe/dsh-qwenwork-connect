@@ -125,6 +125,11 @@ export function apply(ctx: HostContext, config?: unknown): void {
       }
 
       directoryHandle = releaseDirectory;
+      // DSH captures the retry policy on route registration. Loader commits
+      // all volatile refs before notifying this fiber; keep the same adapter.
+      ctx.on('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
+        if (paths.some(([key]) => key === 'retry')) releaseAdapter.replace(providers);
+      });
       ctx.effect(
         () => () => {
           directoryHandle = null;

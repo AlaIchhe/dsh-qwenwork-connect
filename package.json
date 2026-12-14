@@ -96,6 +96,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.2.0",
     "@deepseek-ai/dsh-attachment": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-config-editor": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-credentials": "^0.3.0-rc.1",

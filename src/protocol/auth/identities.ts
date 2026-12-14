@@ -25,15 +25,34 @@ export function parseIdentitiesPayload(
   payload: unknown,
   currentCredential: StoredCredential,
 ): IdentityItem[] {
-  const root = isRecord(payload) ? payload : {};
-  const data = isRecord(root.data) ? root.data : root;
-  const rawList = Array.isArray(data.identities) ? data.identities : [];
+  const data = unwrapAdapterData(payload, 'auth.identities');
+  if (!Array.isArray(data.identities)) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '身份目录响应缺少 identities 数组。');
+  }
 
   const out: IdentityItem[] = [];
-  for (const raw of rawList) {
+  // QwenWork 2.5.2 fetchOAuthIdentities: the personal target is a sibling
+  // of the organization list. Switching to it needs only { target: 'c' }.
+  const personal = isRecord(data.c_site_user) ? data.c_site_user : null;
+  if (personal) {
+    const userId = asNonEmptyString(personal.user_id) ?? '';
+    out.push({
+      target: 'c',
+      userId,
+      username: asNonEmptyString(personal.username) ?? asNonEmptyString(personal.name) ?? userId,
+      orgId: null,
+      orgName: null,
+      teamId: null,
+      teamName: null,
+      role: null,
+      status: 'active',
+      hasActivePlan: personal.has_active_plan === true,
+      current: currentCredential.accountTarget === 'c',
+    });
+  }
+  for (const raw of data.identities) {
     if (!isRecord(raw)) continue;
     const userId = asNonEmptyString(raw.user_id) ?? asNonEmptyString(raw.userId);
-    if (userId === null) continue;
     const orgId = asNonEmptyString(raw.org_id) ?? asNonEmptyString(raw.orgId);
     const teamId = asNonEmptyString(raw.team_id) ?? asNonEmptyString(raw.teamId);
     const orgType = asNonEmptyString(raw.org_type) ?? asNonEmptyString(raw.orgType);
@@ -42,19 +61,26 @@ export function parseIdentitiesPayload(
         ? 'c'
         : 'biz';
 
+    if (target === 'c' && (personal || !userId)) continue;
+    if (target === 'biz' && (!orgId || !teamId)) continue;
+
     const current =
-      currentCredential.user.id === userId &&
+      (userId === null || currentCredential.user.id === userId) &&
       currentCredential.accountTarget === target &&
       (target === 'c' ||
-        currentCredential.user.organizationId === orgId ||
-        (teamId !== null && currentCredential.user.teamId === teamId));
+        (currentCredential.user.teamId !== null
+          ? currentCredential.user.teamId === teamId
+          : currentCredential.user.organizationId === orgId));
 
     out.push({
       target,
-      userId,
-      username: asNonEmptyString(raw.username) ?? asNonEmptyString(raw.name) ?? userId,
+      userId: userId ?? '',
+      username: asNonEmptyString(raw.username) ?? asNonEmptyString(raw.name) ?? userId ?? '',
       orgId,
-      orgName: asNonEmptyString(raw.org_name) ?? asNonEmptyString(raw.orgName),
+      orgName:
+        asNonEmptyString(raw.org_name) ??
+        asNonEmptyString(raw.orgName) ??
+        asNonEmptyString(raw.team_name),
       teamId,
       teamName: asNonEmptyString(raw.team_name) ?? asNonEmptyString(raw.teamName),
       role: asNonEmptyString(raw.role),

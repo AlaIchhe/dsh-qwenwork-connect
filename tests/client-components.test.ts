@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { normalizeCredential, parseIdentitiesPayload } from 'dsh-qwenwork-connect/core';
 import { build } from 'esbuild';
 import { Window } from 'happy-dom';
 import React, { act } from 'react';
@@ -420,35 +421,38 @@ test('QuotaBar renders v1.0 QuotaProgressBar and SegmentedQuotaBar for wallet bu
   assert.match(container.textContent ?? '', /2026-12-28T00:00:00Z/);
 });
 
-test('IdentitiesSection loads identities and switches via SettingsGroup/SettingsRow', async (t) => {
+test('IdentitiesSection switches from an organization to the separate personal identity', async (t) => {
   const { container, root } = setupDom(t);
   let switchedCount = 0;
-  const seen: string[] = [];
-
-  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
-    const u = String(url);
-    seen.push(u);
-    if (u.startsWith(IDENTITIES_PATH)) {
-      return Response.json({
-        siteId: 'cn',
-        identities: [
-          { userId: 'u1', target: 'c', status: 'active', current: true },
-          {
-            userId: 'u2',
-            target: 'biz',
-            orgId: 'org-1',
-            orgName: 'Acme Corp',
-            teamId: 'team-1',
-            status: 'active',
-            current: false,
-          },
-        ],
-      });
+  const identities = parseIdentitiesPayload(
+    {
+      c_site_user: { user_id: 'u1' },
+      identities: [
+        {
+          user_id: 'u2',
+          org_id: 'org-1',
+          org_name: 'Acme Corp',
+          team_id: 'team-1',
+          status: 'active',
+        },
+      ],
+    },
+    normalizeCredential(
+      { token: 'fixture', user: { id: 'u2', organizationId: 'org-1', teamId: 'team-1' } },
+      'cn',
+    ),
+  );
+  const switches: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const { pathname } = new URL(String(url), 'https://dsh.local');
+    if (pathname === IDENTITIES_PATH && init?.method === 'GET') {
+      return Response.json({ siteId: 'cn', identities });
     }
-    if (u.startsWith(IDENTITIES_SWITCH_PATH)) {
+    if (pathname === IDENTITIES_SWITCH_PATH && init?.method === 'POST') {
+      switches.push(JSON.parse(String(init.body)));
       return Response.json({ ok: true, siteId: 'cn' });
     }
-    return Response.json({});
+    throw new Error(`Unexpected request: ${url}`);
   });
 
   await act(async () => {
@@ -480,7 +484,7 @@ test('IdentitiesSection loads identities and switches via SettingsGroup/Settings
     switchBtn.click();
   });
   assert.equal(switchedCount, 1);
-  assert.ok(seen.some((u) => u.startsWith(IDENTITIES_SWITCH_PATH)));
+  assert.deepEqual(switches, [{ target: 'c' }]);
 });
 
 test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer quota slots via dsh-provider-ui', () => {

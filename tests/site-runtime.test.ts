@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -115,8 +116,16 @@ test('logout waits for a pending local login write, not a later catalog request'
     store,
     machineIdPath: join(dir, 'id'),
     fetchImpl: async (url) => {
-      calls.push(new URL(String(url)).pathname);
-      return Response.json({ token: 'fixture-only' });
+      const { pathname, searchParams } = new URL(String(url));
+      calls.push(pathname);
+      return Response.json({
+        token: 'fixture-only',
+        nonce: searchParams.get('nonce'),
+        code_challenge: createHash('sha256')
+          .update(searchParams.get('verifier')!)
+          .digest('base64url'),
+        code_challenge_method: 'S256',
+      });
     },
   });
   t.after(() => runtime.dispose());
@@ -303,6 +312,47 @@ test('createSiteTransport and SiteRuntime resolve globalThis.fetch dynamically a
   assert.equal(patchedCalls.length, 2);
 });
 
+test('device login rejects missing or mismatched poll bindings before storing a credential', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'qwc-binding-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createMemoryStore();
+  let reply: Record<string, unknown> = {};
+  let attempts = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store,
+    machineIdPath: join(dir, 'id'),
+    fetchImpl: async () => {
+      attempts++;
+      return Response.json(reply);
+    },
+  });
+  t.after(() => runtime.dispose());
+  for (const field of ['nonce', 'code_challenge', 'code_challenge_method']) {
+    for (const invalid of [undefined, 'wrong']) {
+      attempts = 0;
+      await assert.rejects(
+        runtime.loginWithDeviceFlow({
+          onUrl(url) {
+            const { searchParams } = new URL(url);
+            reply = {
+              token: 'not-for-this-login',
+              nonce: searchParams.get('nonce'),
+              code_challenge: searchParams.get('challenge'),
+              code_challenge_method: 'S256',
+              [field]: invalid,
+            };
+          },
+        }),
+        { code: QwenErrorCode.SCHEMA_INVALID, retryable: false },
+      );
+      assert.equal(attempts, 1);
+      assert.equal(store.value, undefined);
+    }
+  }
+});
+
 test('pollDeviceToken resolves globalThis.fetch dynamically on each polling attempt', async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => {
@@ -315,7 +365,13 @@ test('pollDeviceToken resolves globalThis.fetch dynamically on each polling atte
     firstCalls += 1;
     globalThis.fetch = (async () => {
       secondCalls += 1;
-      return Response.json({ token: 'late-patched-token' });
+      // RFC 7636 Appendix B: independent S256 test vector.
+      return Response.json({
+        token: 'late-patched-token',
+        nonce: 'nonce-1',
+        code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+        code_challenge_method: 'S256',
+      });
     }) as typeof globalThis.fetch;
     return new Response('', { status: 404 });
   }) as typeof globalThis.fetch;
@@ -323,7 +379,7 @@ test('pollDeviceToken resolves globalThis.fetch dynamically on each polling atte
   const payload = await pollDeviceToken({
     siteId: 'cn',
     nonce: 'nonce-1',
-    verifier: 'verifier-1',
+    verifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
     intervalMs: 1,
     timeoutMs: 5_000,
     base: 'https://example.invalid',

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { LlmAdapter, StreamChunk } from '@deepseek-ai/dsh-llm';
+import { Context } from '@deepseek-ai/cordis';
+import { Loader } from '@deepseek-ai/cordis-plugin-loader';
+import { type LlmAdapter, LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import * as plugin from 'dsh-qwenwork-connect';
 import {
   QwenWorkLlmAdapter,
   readPluginConfig,
@@ -218,27 +221,47 @@ test('readPluginConfig resolves retry and pacing defaults, clamps bounds, and fi
   assert.deepEqual(messy.pacing.targetAliases, { 'glm-5.2-high': 'glm-5.2' });
 });
 
-test('providerRetryPolicy raises default maxDelayMs to 60s and tracks live volatile config updates', () => {
-  let retryCfg = { maxDelayMs: 120_000 };
-  const runtime = {
-    siteId: 'cn',
-    site: { label: 'cn' },
-    config: () => readPluginConfig({ retry: { get: () => retryCfg } }),
-  } as unknown as SiteRuntime;
-  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
-
-  const first = adapter.providerRetryPolicy('qwenwork');
+test('Loader volatile updates refresh DSH retry snapshots without remounting the plugin', async (t) => {
+  const ctx = new Context();
+  t.after(async () => {
+    await ctx.fiber.dispose();
+  });
+  const llm = new LlmRuntime(ctx);
+  await ctx.plugin(Loader).await();
+  // Only suppress background I/O. Use the real schema, loader event and LLM registry.
+  const starts = t.mock.method(
+    plugin.SiteRuntime.prototype,
+    'startBackgroundCatalogSync',
+    () => {},
+  );
+  ctx.loader.builtins.qwenwork = plugin;
+  const id = await ctx.loader.root.create({
+    name: 'cordis:qwenwork',
+    config: { retry: { maxDelayMs: 120_000 } },
+  });
+  const entry = ctx.loader.store[id]!;
+  await entry.fiber!.await();
+  const first = llm.providerRetryPolicy('qwenwork');
   assert.equal(first.mode, 'normal');
   assert.equal(first.maxDelayMs, 120_000);
   assert.equal(first.initialDelayMs, 500);
-  assert.equal(adapter.providerRetryPolicy('qwenwork'), first);
-
-  retryCfg = { maxDelayMs: 180_000 };
-  const updated = adapter.providerRetryPolicy('qwenwork');
-  assert.equal(updated.maxDelayMs, 180_000);
-
-  const fallback = new QwenWorkLlmAdapter({ runtimes: new Map() }).providerRetryPolicy('qwenwork');
-  assert.equal(fallback.maxDelayMs, 60_000);
+  let replacements = 0;
+  ctx.on('llm/adapters-updated', () => {
+    replacements++;
+  });
+  await entry.update({ config: { retry: { maxDelayMs: 120_000 }, pacing: { enabled: false } } });
+  assert.equal(replacements, 0);
+  await entry.update({ config: { retry: { maxDelayMs: 180_000 } } });
+  assert.equal(replacements, 1);
+  assert.equal(first.maxDelayMs, 120_000);
+  for (const provider of ['qwenwork', 'qwenwork-intl']) {
+    assert.equal(llm.providerRetryPolicy(provider).maxDelayMs, 180_000);
+  }
+  await entry.update({ config: {} });
+  assert.equal(llm.providerRetryPolicy('qwenwork').maxDelayMs, 60_000);
+  assert.equal(starts.mock.callCount(), 2);
+  await entry.update({ disabled: true });
+  assert.deepEqual(llm.listProviders(), []);
 });
 
 test('adapter paces per target bucket, isolates 429 cooldowns, honors aliases, and maps abort to LlmError ABORTED', async () => {

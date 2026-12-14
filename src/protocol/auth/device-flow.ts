@@ -22,10 +22,13 @@ export interface PkcePair {
   readonly challenge: string;
 }
 
+function pkceChallenge(verifier: string): string {
+  return crypto.createHash('sha256').update(verifier).digest('base64url');
+}
+
 export function createPkce(): PkcePair {
   const verifier = crypto.randomBytes(48).toString('base64url');
-  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-  return { verifier, challenge };
+  return { verifier, challenge: pkceChallenge(verifier) };
 }
 
 export function buildAuthUrl(params: {
@@ -49,6 +52,9 @@ export function buildAuthUrl(params: {
 
 export interface DevicePollPayload {
   readonly token: string;
+  readonly nonce: string;
+  readonly code_challenge: string;
+  readonly code_challenge_method: 'S256';
   readonly refresh_token?: string;
   readonly refreshToken?: string;
   readonly expires_at?: string | number;
@@ -91,6 +97,7 @@ export async function pollDeviceToken(options: {
     signal,
   } = options;
 
+  const challenge = pkceChallenge(verifier);
   const qs = new URLSearchParams({ nonce, verifier, challenge_method: 'S256' });
   const url = `${base}/api/v1/deviceToken/poll?${qs.toString()}`;
   const deadline = Date.now() + timeoutMs;
@@ -132,7 +139,18 @@ export async function pollDeviceToken(options: {
       } catch {
         /* pending non-JSON payload */
       }
-      if (typeof body.token === 'string' && body.token.length > 0) {
+      if (typeof body?.token === 'string' && body.token.length > 0) {
+        // A token for a different login is a terminal error, not a pending poll.
+        if (
+          body.nonce !== nonce ||
+          body.code_challenge !== challenge ||
+          body.code_challenge_method !== 'S256'
+        ) {
+          throw new QwenError(
+            QwenErrorCode.SCHEMA_INVALID,
+            '设备登录响应与本次授权不匹配，请重新登录。',
+          );
+        }
         return body as DevicePollPayload;
       }
     } else if (response.status !== 404) {
