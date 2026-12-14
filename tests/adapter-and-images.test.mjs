@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   QwenWorkLlmAdapter,
   SiteRuntime,
+  readPluginConfig,
+  SETTINGS_BOUNDS,
 } from '../dist/host/index.js';
 import { normalizeCredential } from '../dist/core/index.js';
 
@@ -540,5 +542,182 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
     assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'Short Title'));
   } finally {
     runtime.dispose();
+  }
+});
+
+const drain = async (iterable) => {
+  for await (const _chunk of iterable) {
+    // Consumed for its side effects only.
+  }
+};
+
+// Every model request answers with an error status: pacing happens before the request is
+// opened, so the timestamps alone prove which bucket was waiting.
+function createPacingHarness(rawConfig, onRequest) {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u1', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-1',
+      loginDeviceId: 'dev-1',
+    },
+    'cn',
+  );
+  let mintCount = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/desktop/chat-modes')) {
+      return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
+    }
+    if (u.endsWith('/api/desktop-sessions')) {
+      mintCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          access_token: `t2-key-${mintCount}`,
+          base_url: 'https://api9.qwenwork.cn',
+          session_id: body.session_id ?? 'sess-pacing',
+          ttl_ms: 3_600_000,
+          expires_at_ms: Date.now() + 3_600_000,
+        }),
+        { status: 201 },
+      );
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    const at = Date.now();
+    const status = onRequest?.(body.model, at) ?? 400;
+    if (status === 429) {
+      return new Response(
+        JSON.stringify({
+          error: { code: 'rate_limit_exceeded', message: 'Too Many Requests' },
+        }),
+        { status: 429, headers: { 'retry-after': '1' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ error: { type: 'invalid_request_error', message: 'pacing probe stop' } }),
+      { status: 400 },
+    );
+  };
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(cred),
+    rawConfig: {},
+    fetchImpl,
+  });
+  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]), rawConfig });
+  const call = (model) =>
+    drain(
+      adapter.stream({
+        provider: 'qwenwork',
+        model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+      }),
+    );
+  return { runtime, adapter, call };
+}
+
+test('readPluginConfig defaults, clamps and filters the retry/pacing groups', () => {
+  const base = readPluginConfig({});
+  assert.equal(base.retry.maxDelayMs, 60_000);
+  assert.deepEqual(base.pacing, {
+    enabled: true,
+    minIntervalMs: 2_500,
+    cooldownBufferMs: 500,
+    targetIntervalsMs: {},
+    targetAliases: {},
+  });
+
+  const messy = readPluginConfig({
+    retry: { maxDelayMs: 1 },
+    pacing: {
+      minIntervalMs: 24 * 60 * 60 * 1000,
+      cooldownBufferMs: -5,
+      targetIntervalsMs: { 'qwen3.6-flash': 90_000, nan: Number.NaN, blank: 100 },
+      targetAliases: { 'glm-5.2-high': ' glm-5.2 ', empty: '   ', numeric: 7 },
+    },
+  });
+  assert.equal(messy.retry.maxDelayMs, SETTINGS_BOUNDS.minRetryMaxDelayMs);
+  assert.equal(messy.pacing.minIntervalMs, SETTINGS_BOUNDS.maxPacingIntervalMs);
+  assert.equal(messy.pacing.cooldownBufferMs, 0);
+  assert.deepEqual(messy.pacing.targetIntervalsMs, {
+    'qwen3.6-flash': SETTINGS_BOUNDS.maxPacingIntervalMs,
+    blank: 100,
+  });
+  assert.equal(messy.pacing.targetIntervalsMs.nan, undefined);
+  assert.deepEqual(messy.pacing.targetAliases, { 'glm-5.2-high': 'glm-5.2' });
+});
+
+test('providerRetryPolicy honours retry.maxDelayMs instead of the built-in 10s ceiling', () => {
+  const raised = new QwenWorkLlmAdapter({
+    runtimes: new Map(),
+    rawConfig: { retry: { maxDelayMs: 180_000 } },
+  }).providerRetryPolicy('qwenwork');
+  assert.equal(raised.mode, 'normal');
+  assert.equal(raised.maxDelayMs, 180_000);
+  assert.equal(raised.initialDelayMs, 500);
+
+  const fallback = new QwenWorkLlmAdapter({ runtimes: new Map() }).providerRetryPolicy('qwenwork');
+  assert.equal(fallback.maxDelayMs, 60_000);
+});
+
+test('pacing spaces each target bucket and freezes only that bucket after a 429', async () => {
+  const stamps = [];
+  let flashCalls = 0;
+  const { runtime, call } = createPacingHarness(
+    {
+      pacing: {
+        minIntervalMs: 400,
+        cooldownBufferMs: 100,
+        targetIntervalsMs: { flash: 900 },
+      },
+    },
+    (model, at) => {
+      stamps.push({ model, at });
+      if (model === 'flash' && (flashCalls += 1) === 1) return 429;
+      return 400;
+    },
+  );
+
+  try {
+    await assert.rejects(() => call('flash')); // F1: rate limited, bucket blocked for Retry-After + buffer
+    await assert.rejects(() => call('qwen4-max')); // M1: other bucket runs immediately
+    await assert.rejects(() => call('qwen4-max')); // M2: own interval applies
+    await assert.rejects(() => call('flash')); // F2: waits out the cooldown
+    await assert.rejects(() => call('flash')); // F3: own per-target interval applies
+
+    const [f1, m1, m2, f2, f3] = stamps;
+    assert.deepEqual(stamps.map((s) => s.model), ['flash', 'qwen4-max', 'qwen4-max', 'flash', 'flash']);
+    // The flash cooldown must not hold back an unrelated model on the same site.
+    assert.ok(m1.at - f1.at < 400, `expected no cross-bucket wait, got ${m1.at - f1.at}ms`);
+    assert.ok(m2.at - m1.at >= 350, `expected global interval, got ${m2.at - m1.at}ms`);
+    assert.ok(f2.at - f1.at >= 1000, `expected Retry-After cooldown, got ${f2.at - f1.at}ms`);
+    assert.ok(f3.at - f2.at >= 850, `expected per-target interval, got ${f3.at - f2.at}ms`);
+    assert.ok(f3.at - f2.at < 1000, `per-target interval should not add a cooldown, got ${f3.at - f2.at}ms`);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('pacing.targetAliases merges models into one bucket and enabled=false parks the state', async () => {
+  const merged = createPacingHarness({
+    pacing: { minIntervalMs: 0, targetAliases: { flash: 'qwen4-max' } },
+  });
+  try {
+    await assert.rejects(() => merged.call('qwen4-max'));
+    await assert.rejects(() => merged.call('flash'));
+    assert.deepEqual([...merged.adapter.pacingState.keys()], ['cn::qwen4-max']);
+  } finally {
+    merged.runtime.dispose();
+  }
+
+  const off = createPacingHarness({ pacing: { enabled: false, minIntervalMs: 60_000 } });
+  try {
+    const started = Date.now();
+    await assert.rejects(() => off.call('qwen4-max'));
+    await assert.rejects(() => off.call('qwen4-max'));
+    assert.ok(Date.now() - started < 500, 'disabled pacing must not wait');
+    assert.equal(off.adapter.pacingState.size, 0);
+  } finally {
+    off.runtime.dispose();
   }
 });

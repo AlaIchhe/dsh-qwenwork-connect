@@ -36,6 +36,11 @@ export const DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_IMAGE_MAX_COUNT = 10;
 export const DEFAULT_IMAGE_PIXEL_BUDGET = 4_194_304; // 2048 x 2048
 
+/** Retry ceiling and client-side pacing defaults (see QwenWorkLlmAdapter). */
+export const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
+export const DEFAULT_PACING_MIN_INTERVAL_MS = 2_500;
+export const DEFAULT_PACING_COOLDOWN_BUFFER_MS = 500;
+
 export const SETTINGS_BOUNDS = Object.freeze({
   minOutputTokens: 256,
   maxOutputTokens: HARD_MAX_OUTPUT_TOKENS,
@@ -52,6 +57,10 @@ export const SETTINGS_BOUNDS = Object.freeze({
   maxImageCount: 64,
   minImagePixels: 262_144, // 512 x 512
   maxImagePixels: 32_000_000, // QwenWork 2.5.2 native 32MP ceiling
+  minRetryMaxDelayMs: 10_000,
+  maxRetryMaxDelayMs: 600_000,
+  maxPacingIntervalMs: 60_000,
+  maxPacingBufferMs: 60_000,
   maxPathLength: 1024,
 });
 
@@ -119,6 +128,30 @@ export const Config = z.object({
     .default({ enabled: true, maxContinues: DEFAULT_MAX_AUTO_CONTINUES })
     .volatile()
     .description('「只说不做」自动续跑守卫开关与单轮最大续跑次数'),
+  retry: z
+    .object({
+      maxDelayMs: z.number().default(DEFAULT_RETRY_MAX_DELAY_MS),
+    })
+    .default({ maxDelayMs: DEFAULT_RETRY_MAX_DELAY_MS })
+    .volatile()
+    .description('上游请求重试的单次最长等待（毫秒），默认 60000；用于覆盖 Retry-After 大于内置 10s 上限的情况'),
+  pacing: z
+    .object({
+      enabled: z.boolean().default(true),
+      minIntervalMs: z.number().default(DEFAULT_PACING_MIN_INTERVAL_MS),
+      cooldownBufferMs: z.number().default(DEFAULT_PACING_COOLDOWN_BUFFER_MS),
+      targetIntervalsMs: z.dict(z.number()).default({}),
+      targetAliases: z.dict(z.string()).default({}),
+    })
+    .default({
+      enabled: true,
+      minIntervalMs: DEFAULT_PACING_MIN_INTERVAL_MS,
+      cooldownBufferMs: DEFAULT_PACING_COOLDOWN_BUFFER_MS,
+      targetIntervalsMs: {},
+      targetAliases: {},
+    })
+    .volatile()
+    .description('客户端请求节流：按上游限流桶 target 设定相邻请求最小间隔与 429 冷却缓冲；targetAliases 把多个模型 id 归并到同一桶'),
   debugTrace: z
     .object({
       enabled: z.boolean().default(false),
@@ -155,6 +188,16 @@ export interface ResolvedPluginConfig {
     readonly enabled: boolean;
     readonly maxContinues: number;
   };
+  readonly retry: {
+    readonly maxDelayMs: number;
+  };
+  readonly pacing: {
+    readonly enabled: boolean;
+    readonly minIntervalMs: number;
+    readonly cooldownBufferMs: number;
+    readonly targetIntervalsMs: Readonly<Record<string, number>>;
+    readonly targetAliases: Readonly<Record<string, string>>;
+  };
   readonly debugTrace: {
     readonly enabled: boolean;
     readonly logPath: string;
@@ -182,6 +225,29 @@ function asRecord(value: unknown): Record<string, unknown> {
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+/** Keeps non-empty keys with a finite non-negative integer value, clamped to `max`. */
+function clampedNumberRecord(value: unknown, max: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [rawKey, rawValue] of Object.entries(asRecord(value))) {
+    const key = rawKey.trim();
+    if (!key || typeof rawValue !== 'number' || !Number.isFinite(rawValue)) continue;
+    out[key] = Math.max(0, Math.min(max, Math.round(rawValue)));
+  }
+  return out;
+}
+
+/** Keeps pairs whose key and value are both non-empty strings. */
+function stringRecord(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(asRecord(value))) {
+    const key = rawKey.trim();
+    const target = typeof rawValue === 'string' ? rawValue.trim() : '';
+    if (!key || !target) continue;
+    out[key] = target;
+  }
+  return out;
 }
 
 function parseMaxOutputTokens(value: unknown): number {
@@ -228,6 +294,8 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   const timeouts = asRecord(rec.timeouts);
   const vpc = asRecord(rec.vpc);
   const stall = asRecord(rec.stallGuard);
+  const retry = asRecord(rec.retry);
+  const pacing = asRecord(rec.pacing);
   const trace = asRecord(rec.debugTrace);
 
   const maxPerImageBytes = clampInt(
@@ -301,6 +369,34 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
         0,
         SETTINGS_BOUNDS.maxStallContinues,
       ),
+    },
+    retry: {
+      maxDelayMs: clampInt(
+        retry.maxDelayMs,
+        DEFAULT_RETRY_MAX_DELAY_MS,
+        SETTINGS_BOUNDS.minRetryMaxDelayMs,
+        SETTINGS_BOUNDS.maxRetryMaxDelayMs,
+      ),
+    },
+    pacing: {
+      enabled: pacing.enabled !== false,
+      minIntervalMs: clampInt(
+        pacing.minIntervalMs,
+        DEFAULT_PACING_MIN_INTERVAL_MS,
+        0,
+        SETTINGS_BOUNDS.maxPacingIntervalMs,
+      ),
+      cooldownBufferMs: clampInt(
+        pacing.cooldownBufferMs,
+        DEFAULT_PACING_COOLDOWN_BUFFER_MS,
+        0,
+        SETTINGS_BOUNDS.maxPacingBufferMs,
+      ),
+      targetIntervalsMs: clampedNumberRecord(
+        pacing.targetIntervalsMs,
+        SETTINGS_BOUNDS.maxPacingIntervalMs,
+      ),
+      targetAliases: stringRecord(pacing.targetAliases),
     },
     debugTrace: {
       enabled: trace.enabled === true,

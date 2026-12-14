@@ -50,6 +50,7 @@ import {
   type ReasoningEffort,
 } from '../shared/catalog.js';
 import { siteIdOfProvider, type SiteId } from '../shared/sites.js';
+import { readPluginConfig } from './config.js';
 import type {
   ImageAttachmentRef,
   ImageRequestTarget,
@@ -95,27 +96,65 @@ interface ResolvedCallContext {
   readonly configuredMaxOutputTokens: number;
 }
 
+/** Cooldown applied to a bucket when a 429 carries no usable `Retry-After`. */
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
+
+/** Waits `ms`, rejecting with an AbortError if `signal` fires first. */
+function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export interface QwenWorkAdapterOptions {
   readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
+  /** Raw plugin Config. Pacing is re-read per request so `.volatile()` edits apply without restart. */
+  readonly rawConfig?: unknown;
   readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   readonly getFs?: () => OptionalFsService | undefined;
   readonly tracer?: DebugTracer;
 }
 
+interface PacingBucketState {
+  lastStartAt: number;
+  blockedUntil: number;
+}
+
 export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
+  private readonly rawConfig: unknown;
   private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   private readonly getFs?: () => OptionalFsService | undefined;
   private readonly tracer?: DebugTracer;
   private readonly retryPolicy: ResolvedRetryPolicy;
+  private readonly pacingState = new Map<string, PacingBucketState>();
 
   constructor(options: QwenWorkAdapterOptions) {
     super();
     this.runtimes = options.runtimes;
+    this.rawConfig = options.rawConfig;
     this.getAttachments = options.getAttachments;
     this.getFs = options.getFs;
     this.tracer = options.tracer;
-    this.retryPolicy = resolveRetryPolicy(undefined, 'dsh-qwenwork-connect retryPolicy');
+    // The core snapshots providerRetryPolicy() when the adapter is registered, so the retry
+    // ceiling is captured here; pacing settings are read live because they are `.volatile()`.
+    const retry = readPluginConfig(options.rawConfig).retry;
+    this.retryPolicy = resolveRetryPolicy(
+      {
+        mode: 'normal',
+        maxRetries: 5,
+        backoff: { initialDelayMs: 500, maxDelayMs: retry.maxDelayMs, jitterRatio: 0.1 },
+      },
+      'dsh-qwenwork-connect retryPolicy',
+    );
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -128,6 +167,80 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
   override providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
     return this.retryPolicy;
+  }
+
+  /** Upstream rate limits are counted per target bucket, so every bucket paces on its own clock. */
+  private pacingBucket(model: string): string {
+    const aliases = readPluginConfig(this.rawConfig).pacing.targetAliases;
+    return aliases[model] ?? model ?? 'default';
+  }
+
+  private pacingStateFor(siteId: SiteId, model: string): PacingBucketState {
+    const key = `${siteId}::${this.pacingBucket(model)}`;
+    const state = this.pacingState.get(key);
+    if (state !== undefined) return state;
+    const created: PacingBucketState = { lastStartAt: 0, blockedUntil: 0 };
+    this.pacingState.set(key, created);
+    return created;
+  }
+
+  private pacingIntervalMs(model: string): number {
+    const pacing = readPluginConfig(this.rawConfig).pacing;
+    const perTarget = pacing.targetIntervalsMs;
+    const bucket = this.pacingBucket(model);
+    const override =
+      typeof perTarget[bucket] === 'number'
+        ? perTarget[bucket]
+        : typeof perTarget[model] === 'number'
+          ? perTarget[model]
+          : undefined;
+    return override ?? pacing.minIntervalMs;
+  }
+
+  /**
+   * Sleeps until the bucket's previous request is one interval away and any 429 cooldown has
+   * expired. Buckets that never hit a limit are spaced by their own interval only, so a busy
+   * model cannot delay another model on the same site.
+   */
+  private async paceRequest(
+    siteId: SiteId,
+    model: string,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const pacing = readPluginConfig(this.rawConfig).pacing;
+    if (!pacing.enabled) return;
+    const state = this.pacingStateFor(siteId, model);
+    const intervalMs = this.pacingIntervalMs(model);
+    for (;;) {
+      signal?.throwIfAborted();
+      const now = Date.now();
+      const nextAllowedAt = Math.max(state.lastStartAt + intervalMs, state.blockedUntil);
+      if (now >= nextAllowedAt) {
+        state.lastStartAt = now;
+        return;
+      }
+      // Re-check in short slices so a config edit to the interval or cooldown takes effect.
+      await abortableSleep(Math.min(nextAllowedAt - now, 1000), signal);
+    }
+  }
+
+  /** A rate-limited response blocks only its own bucket, for `Retry-After` plus the buffer. */
+  private noteRateLimit(
+    siteId: SiteId,
+    failure: ClassifiedUpstreamFailure,
+    model: string,
+  ): void {
+    if (failure.llmCode !== 'RATE_LIMIT') return;
+    const pacing = readPluginConfig(this.rawConfig).pacing;
+    const state = this.pacingStateFor(siteId, model);
+    const retryAfterMs =
+      typeof failure.retryAfterMs === 'number' && failure.retryAfterMs > 0
+        ? failure.retryAfterMs
+        : DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+    state.blockedUntil = Math.max(
+      state.blockedUntil,
+      Date.now() + retryAfterMs + pacing.cooldownBufferMs,
+    );
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
@@ -353,6 +466,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? titleSubtask.requestOverrides
         : entry.modelParams;
 
+    await this.paceRequest(runtime.siteId, effectiveModel, options.signal);
+
     try {
       const { response, requestId, events } = await runtime.openModelStream({
         protocol: effectiveProtocol,
@@ -406,6 +521,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...parsed,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         });
+        this.noteRateLimit(runtime.siteId, failure, effectiveModel);
         throw upstreamLlmError(failure, upstreamRequestId);
       }
 
@@ -447,6 +563,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (event.kind === 'error') {
           const afterOutput = outputChars > 0 || thinkingChars > 0 || toolBlocks.size > 0;
           const failure = classifyUpstreamFailure(event.error, { afterOutput });
+          this.noteRateLimit(runtime.siteId, failure, effectiveModel);
           throw upstreamLlmError(failure, upstreamRequestId);
         }
 

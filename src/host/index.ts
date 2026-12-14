@@ -104,6 +104,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
     try {
       const adapter = new QwenWorkLlmAdapter({
         runtimes,
+        rawConfig: config,
         getAttachments: () => {
           const svc = ctx.get?.<OptionalAttachmentsService>('attachments');
           return svc !== undefined && typeof svc.readImageRequest === 'function' ? svc : undefined;

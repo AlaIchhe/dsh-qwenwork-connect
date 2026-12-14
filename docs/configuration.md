@@ -71,6 +71,37 @@ timeouts:
 | `timeouts.firstContentMs` | `90000` | 收到响应头后等待首个有效流事件，范围同上 |
 | `timeouts.idleMs` | `300000` | 后续有效流事件间的最长空闲时间，范围同上 |
 
+### 重试与限流缓冲
+
+上游按 target（即模型 id）分桶计数 RPM/RPS，429 响应会带上 `Retry-After` 头与 `x-mm-quota-metric` 明细。插件在两个方向上配合它：放宽重试等待，以及在客户端主动留出余量。
+
+| 字段 | 默认值 | 含义与范围 |
+| --- | --- | --- |
+| `retry.maxDelayMs` | `60000` | 重试退避的单次最长等待，10,000–600,000 毫秒。DSH 内置上限为 10 秒，上游 `Retry-After` 更长时需调大，否则等待会被截断 |
+| `pacing.enabled` | `true` | 是否启用客户端节流 |
+| `pacing.minIntervalMs` | `2500` | 同一 target 桶内相邻请求的最小间隔，0–60,000 毫秒 |
+| `pacing.cooldownBufferMs` | `500` | 命中 429 后叠加在 `Retry-After` 之上的缓冲，0–60,000 毫秒 |
+| `pacing.targetIntervalsMs` | `{}` | 按模型 id 覆盖最小间隔，值 0–60,000 毫秒 |
+| `pacing.targetAliases` | `{}` | 把多个模型 id 归并到同一桶，例如共享配额的 `-high` 变体 |
+
+```yaml
+retry:
+  maxDelayMs: 120000
+pacing:
+  minIntervalMs: 1000
+  cooldownBufferMs: 500
+  targetIntervalsMs:
+    qwen3.8-flash: 15500
+  targetAliases:
+    flash: qwen3.8-flash
+    qwen3.7-max-high: qwen3.7-max
+    glm-5.2-high: glm-5.2
+```
+
+`targetIntervalsMs` 的取值按上游 429 响应体里的 `details.limit` 反推即可：`60000 / limit` 再加一点余量。例如个人基础版实测免费促销 target `qwen3.8-flash` 为 4 RPM（滑窗 60 秒，`Retry-After` 随窗口递减），配 15500 毫秒可稳定在 3.9 RPM；而同一账号下 `deepseek-flash` 实测 ≥70 RPM，所以不建议把全局 `minIntervalMs` 调到 15 秒一刀切，否则付费模型会被无谓拖慢。
+
+节流按「站点 + 桶」独立计时，一个模型打满自己的间隔不会拖延同一站点的其它模型。命中 429 只冻结该桶 `Retry-After + cooldownBufferMs`（无 `Retry-After` 时按 60 秒），冷却结束后仍需满足最小间隔。两组字段都是 `volatile` 的插件配置，修改后由宿主重读，无需重启；把 `pacing.enabled` 设为 `false` 即完全交给宿主的重试策略。
+
 ### 企业网络与诊断
 
 | 字段 | 默认值 | 用途 |
