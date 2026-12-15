@@ -2,6 +2,22 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.1.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.0.1...v3.1.0)
+
+### 界面与适配
+
+- **适配 `dsh-provider-ui@^1.1.0`**：升级客户端 UI 组件库至 `1.1.0`（`peerDependencies.react` 对齐 `^19.3.1`），适配 `ctx.inject(['slots', 'theme', 'uiResponsive'])` + `slots.inject` 生命周期、`DshSettingsPageProps` 双入口联合契约与插件内嵌配置只读态（`readOnly`），补齐 `confirm`/`disabled`/`stale` 内置文案中英文覆写，以及输入框配额胶囊加载态中性 `idle` 色调。
+- **重构三页设置界面并清理噪声**：
+  - 共享顶栏移除冗余副标题与双层切站条，保留「标题 + 切站器」单行顶栏，并为「账号与额度」「模型」「高级设置」3 个 Tab 补充线性图标及加载/错误兜底提示。
+  - 账号页去除外层 `<Card>` 套娃与手写分隔线，改用原生扁平 `SettingsGroup` / `SettingsRow` 布局；移除 `MaaS` 地址、连通性探测开发按钮与实测性能分组；精简积分进度条与额度明细（隐藏 0 余额项、单桶不重复画分条、格式化重置时间）；修复身份切换区重复标题并去除内部 `target` / 原始状态枚举泄露。
+  - 模型页移除顶部 `chat-modes-v2` 提示、每行底层协议标签（`Anthropic` / `OpenAI` / `Responses` / `Gemini`）及冗余营销标签，仅保留规格摘要与默认/促销徽标。
+  - 高级设置页将上下文窗口档位 4 选 1 统一为 `SegmentedControl`，精简只读数据共享策略为单状态 Tag + 描述，移除矛盾的“恢复默认”行、误用的警告 `note` 及底部配置文件脚注。
+
+### 修复
+
+- **模型选择器去重促销徽标（#25）**：`formatModelDisplayName()` 不再将 `promotion.badge` 拼入模型显示名，统一交由 `LlmModelInfo.badge` 通道渲染，避免模型选择器出现双份促销标签。
+- **加固设备码登录与个人身份切换**：校验设备码登录轮询绑定，拒绝未绑定或错绑凭据落盘；在多身份目录中恢复独立的个人版身份（`c_site_user`）展示与切换；Cordis Loader 热更新配置时同步刷新 DSH 重试策略快照。
+
 ## [v3.0.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.0.0...v3.0.1)
 
 ### 修复
