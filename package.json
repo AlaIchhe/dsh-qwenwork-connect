@@ -64,7 +64,7 @@
     "@deepseek-ai/dsh-session-projection": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-web": "^0.3.0-rc.1",
     "@deepseek-ai/schemastery": "^3.20.0",
-    "react": "^19.0.0",
+    "react": "^19.3.1",
     "zod": "^4.0.0"
   },
   "peerDependenciesMeta": {
@@ -109,7 +109,7 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "dsh-provider-ui": "^1.0.1",
+    "dsh-provider-ui": "^1.1.0",
     "esbuild": "^0.28.0",
     "happy-dom": "^21.0.4",
     "react": "^19.3.1",

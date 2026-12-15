@@ -6,11 +6,6 @@ const CAPTION_STYLE: CSSProperties = {
   lineHeight: 1.45,
 };
 
-const DIVIDER_STYLE: CSSProperties = {
-  paddingTop: 8,
-  borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18))',
-};
-
 export function Caption(props: {
   readonly tabular?: boolean;
   readonly style?: CSSProperties;
@@ -28,9 +23,4 @@ export function Caption(props: {
       {children}
     </div>
   );
-}
-
-export function DividedBlock(props: { readonly gap?: number; readonly children: ReactNode }) {
-  const { gap = 6, children } = props;
-  return <div style={{ display: 'grid', gap, ...DIVIDER_STYLE }}>{children}</div>;
 }

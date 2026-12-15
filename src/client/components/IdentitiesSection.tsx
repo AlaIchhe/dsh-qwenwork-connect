@@ -1,4 +1,4 @@
-import { Button, Notice, Row, SettingsGroup, SettingsRow, Stack, Tag } from 'dsh-provider-ui';
+import { Button, Notice, Row, SettingsGroup, SettingsRow, Tag } from 'dsh-provider-ui';
 import { useEffect, useState } from 'react';
 import {
   IDENTITIES_PATH,
@@ -10,6 +10,7 @@ import type { SiteId } from '../../shared/sites.js';
 import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
+import { Caption } from './Layout.js';
 
 function identityKey(item: IdentityItem): string {
   return `${item.target}:${item.userId}:${item.teamId ?? ''}`;
@@ -79,58 +80,68 @@ export function IdentitiesSection(props: {
   };
 
   return (
-    <Stack gap="8px">
-      <SettingsGroup title={t('identitiesHeading')}>
-        <SettingsRow
-          title={t('identitiesHeading')}
-          control={
-            <Button
-              size="sm"
-              loading={loading}
-              disabled={switchingKey !== null || disabled}
-              onClick={() => {
-                void handleLoad();
-              }}
-            >
-              {loading ? t('loadingIdentities') : t('loadIdentities')}
-            </Button>
-          }
-        />
-        {identities?.map((item) => {
-          const key = identityKey(item);
-          const isSwitching = switchingKey === key;
-          return (
-            <SettingsRow
-              key={key}
-              sub
-              title={item.orgName ?? t('identityPersonal')}
-              aside={
+    <SettingsGroup title={t('identitiesHeading')}>
+      <SettingsRow
+        title={t('identitiesRowTitle')}
+        control={
+          <Button
+            size="sm"
+            variant="subtle"
+            loading={loading}
+            disabled={switchingKey !== null || disabled}
+            onClick={() => {
+              void handleLoad();
+            }}
+          >
+            {loading ? t('loadingIdentities') : t('loadIdentities')}
+          </Button>
+        }
+      />
+      {identities?.length === 0 ? (
+        <Caption style={{ paddingTop: 6 }}>{t('identitiesEmpty')}</Caption>
+      ) : null}
+      {identities?.map((item) => {
+        const key = identityKey(item);
+        const isSwitching = switchingKey === key;
+        const hasStatusTag = item.current || item.status !== 'active';
+        return (
+          <SettingsRow
+            key={key}
+            sub
+            title={item.orgName || t('identityPersonal')}
+            aside={
+              hasStatusTag ? (
                 <Row gap="6px">
-                  <Tag tone={item.current ? 'brand' : 'default'}>
-                    {item.current ? t('identityCurrent') : item.target}
-                  </Tag>
-                  {item.status !== 'active' ? <Tag tone="warn">{item.status}</Tag> : null}
+                  {item.current ? <Tag tone="brand">{t('identityCurrent')}</Tag> : null}
+                  {item.status !== 'active' ? (
+                    <Tag tone="warn">{t('identityUnavailable')}</Tag>
+                  ) : null}
                 </Row>
-              }
-              control={
-                !item.current && item.status === 'active' ? (
-                  <Button
-                    size="sm"
-                    loading={isSwitching}
-                    disabled={(busy && !isSwitching) || disabled}
-                    onClick={() => {
-                      void handleSwitch(item);
-                    }}
-                  >
-                    {isSwitching ? t('identitySwitching') : t('identitySwitch')}
-                  </Button>
-                ) : undefined
-              }
-            />
-          );
-        })}
-      </SettingsGroup>
-      {error ? <Notice kind="error">{error}</Notice> : null}
-    </Stack>
+              ) : undefined
+            }
+            control={
+              !item.current && item.status === 'active' ? (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  loading={isSwitching}
+                  disabled={(busy && !isSwitching) || disabled}
+                  onClick={() => {
+                    void handleSwitch(item);
+                  }}
+                >
+                  {isSwitching ? t('identitySwitching') : t('identitySwitch')}
+                </Button>
+              ) : undefined
+            }
+          />
+        );
+      })}
+      {error ? (
+        <Notice kind="error" style={{ marginTop: 8 }}>
+          {error}
+        </Notice>
+      ) : null}
+    </SettingsGroup>
   );
 }

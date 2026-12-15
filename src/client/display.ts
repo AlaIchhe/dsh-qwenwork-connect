@@ -45,3 +45,15 @@ export function modelMeta(model: CardModelItem, t: TranslateFn): string {
     .filter(Boolean)
     .join(' · ');
 }
+
+export function modelSpecs(model: CardModelItem, t: TranslateFn): string {
+  const context = formatContextWindow(model.contextWindow);
+  const rate = formatBillingRate(model.rate);
+  return [
+    context,
+    model.supportsImages ? t('visionLabel') : undefined,
+    model.rate === 0 ? t('freeRate') : rate,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}

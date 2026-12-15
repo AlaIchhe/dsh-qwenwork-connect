@@ -156,6 +156,12 @@ test('PluginCard renders signed-out PAT login flow and switches sites cleanly', 
   assert.match(container.textContent ?? '', /QwenWork/);
   assert.match(container.textContent ?? '', /Browser Sign-in/);
   assert.match(container.textContent ?? '', /PAT Sign-in/);
+  // Header has title + site switcher only (no filler subtitle); no Card wrapper; all 3 tabs have icons.
+  assert.equal(container.querySelector('.dp2-settings-description'), null);
+  assert.ok(container.querySelector('.dp2-settings-header-actions'));
+  assert.equal(container.querySelector('.dp2-card'), null);
+  assert.equal(container.querySelectorAll('.dp2-settings-tab-icon svg').length, 3);
+  assert.doesNotMatch(container.textContent ?? '', /Connectivity probe|MaaS/);
 
   // Switch to Global (.ai) site tab
   const intlTab = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -201,7 +207,6 @@ function SettingsHarness(props: {
 
   return React.createElement(SettingsSection, {
     siteId: 'cn',
-    siteLabel: 'China (.cn)',
     signedIn: true,
     dataPolicy: policy,
     settings,
@@ -284,12 +289,14 @@ test('SettingsSection toggles dataPolicy and saves global preferences through Di
   assert.deepEqual(calls[0], { url: DATA_POLICY_PATH, body: { mode: 'shared' } });
 
   // Select 400K context window tier chip and click Save settings
-  const chip400k = Array.from(container.querySelectorAll('button')).find(
-    (b) => b.textContent?.trim() === '400K',
-  );
-  assert.ok(chip400k, 'expected 400K chip button');
+  assert.equal(container.querySelector('.dp2-chip'), null);
+  assert.equal(container.querySelector('.dp2-settings-row-note'), null);
+  const tier400k = Array.from(
+    container.querySelectorAll('[role="radiogroup"] button[role="radio"]'),
+  ).find((b) => b.textContent?.trim() === '400K');
+  assert.ok(tier400k, 'expected 400K SegmentedControl radio button');
   await act(async () => {
-    chip400k.click();
+    (tier400k as unknown as { click(): void }).click();
   });
 
   const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -303,6 +310,48 @@ test('SettingsSection toggles dataPolicy and saves global preferences through Di
   assert.equal(settingsUpdates, 1);
   assert.deepEqual(calls[1], { url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } });
   assert.match(container.textContent ?? '', /Settings saved and applied/);
+});
+
+function ReadOnlyDataPolicyHarness() {
+  const editor = useSettingsEditor(translateEn);
+  return React.createElement(SettingsSection, {
+    siteId: 'cn',
+    signedIn: true,
+    dataPolicy: { mode: 'private', modifiable: false, userType: 'org' },
+    settings: {
+      maxOutputTokens: 0,
+      contextWindowTier: 0,
+      stallGuardEnabled: true,
+      stallGuardMaxContinues: 2,
+      headerTimeoutSec: 300,
+      firstContentTimeoutSec: 90,
+      idleTimeoutSec: 600,
+      imageMaxTotalMiB: 12,
+      imageMaxPerImageMiB: 4,
+      imageMaxCount: 10,
+      imageMaxPixels: 0,
+      vpcCaCertPath: '',
+      vpcInsecureTls: false,
+      debugTraceEnabled: false,
+      debugTraceLogPath: '',
+    },
+    editor,
+    onSaved: () => undefined,
+    onDataPolicyChanged: () => undefined,
+    t: translateEn,
+  });
+}
+
+test('SettingsSection renders read-only data policy with a single status tag and description', async (t) => {
+  const { container, root } = setupDom(t);
+  await act(async () => {
+    root.render(React.createElement(ReadOnlyDataPolicyHarness));
+  });
+
+  const privacyGroup = container.querySelector('.dp2-settings-group');
+  assert.ok(privacyGroup);
+  assert.equal(privacyGroup.querySelectorAll('.dp2-tag').length, 1);
+  assert.match(privacyGroup.textContent ?? '', /Managed by organization admin/);
 });
 
 test('ComposerCredits hides for unrelated providers and renders formatted balance for QwenWork', async (t) => {
@@ -387,6 +436,9 @@ test('ModelsSection adapts to v1.0 ModelList, prevents disabling the last enable
   assert.equal(switches.length, 2);
   assert.equal(switches[0]?.hasAttribute('disabled'), true);
   assert.equal(switches[1]?.hasAttribute('disabled'), false);
+  // Protocol wire format tags and internal chat-modes-v2 hints are omitted from user-facing model rows.
+  assert.doesNotMatch(container.textContent ?? '', /Anthropic|OpenAI|chat-modes-v2/);
+  assert.match(container.textContent ?? '', /1M · Vision/);
 
   await act(async () => {
     (switches[1] as unknown as { click(): void }).click();
@@ -418,7 +470,8 @@ test('QuotaBar renders v1.0 QuotaProgressBar and SegmentedQuotaBar for wallet bu
   assert.match(container.textContent ?? '', /Daily/);
   assert.match(container.textContent ?? '', /Monthly/);
   assert.match(container.textContent ?? '', /Long-term/);
-  assert.match(container.textContent ?? '', /2026-12-28T00:00:00Z/);
+  assert.match(container.textContent ?? '', /Next reset:/);
+  assert.doesNotMatch(container.textContent ?? '', /T00:00:00Z/);
 });
 
 test('IdentitiesSection switches from an organization to the separate personal identity', async (t) => {
@@ -471,10 +524,21 @@ test('IdentitiesSection switches from an organization to the separate personal i
     b.textContent?.includes('Load identities'),
   );
   assert.ok(loadBtn);
+  const groupTitle = container.querySelector('.dp2-settings-group-title')?.textContent?.trim();
+  const rowTitle = container.querySelector('.dp2-settings-row-title')?.textContent?.trim();
+  assert.ok(
+    groupTitle && rowTitle && groupTitle !== rowTitle,
+    'group and row headings must not duplicate',
+  );
   await act(async () => {
     loadBtn.click();
   });
   assert.match(container.textContent ?? '', /Acme Corp/);
+  // Non-current identities must not leak raw backend target codes ('c'/'b') as tags.
+  const identityTags = Array.from(container.querySelectorAll('.dp2-tag')).map((el) =>
+    el.textContent?.trim(),
+  );
+  assert.deepEqual(identityTags, ['Current']);
 
   const switchBtn = Array.from(container.querySelectorAll('button')).find(
     (b) => b.textContent?.trim() === 'Switch',
@@ -487,13 +551,71 @@ test('IdentitiesSection switches from an organization to the separate personal i
   assert.deepEqual(switches, [{ target: 'c' }]);
 });
 
+test('PluginCard respects read-only host form state in embedded plugin config view', async (t) => {
+  const { container, root } = setupDom(t);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ siteId: 'cn', status: 'signed-out', models: [] }),
+  );
+
+  await act(async () => {
+    root.render(
+      React.createElement(PluginCard, {
+        t: translateEn,
+        view: 'page',
+        form: {
+          state: {
+            status: 'ready',
+            value: {},
+            base: {},
+            user: {},
+            revision: 1,
+            writable: false,
+          },
+          mutate: async () => false,
+        },
+      }),
+    );
+  });
+
+  const page = container.querySelector('.dp2-settings-page');
+  assert.equal(page?.getAttribute('data-readonly'), 'true');
+  const fieldset = container.querySelector('fieldset.dp2-settings-fieldset');
+  assert.equal(fieldset?.hasAttribute('disabled'), true);
+});
+
 test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer quota slots via dsh-provider-ui', () => {
+  const injectedDeps: string[][] = [];
+  const injectedSlots: string[] = [];
   const registered: Array<{
     options: { name: string; id?: string; key?: string; order?: number };
     component: unknown;
   }> = [];
   const disposers: Array<() => void> = [];
   const disposedSlots: string[] = [];
+  const disposedInjections: string[] = [];
+
+  const slots = {
+    inject(name: string, callback: () => () => void) {
+      injectedSlots.push(name);
+      const unregister = callback();
+      return () => {
+        disposedInjections.push(name);
+        unregister();
+      };
+    },
+    register(
+      options: { name: string; id?: string; key?: string; order?: number },
+      component: unknown,
+    ) {
+      assert.equal(typeof options, 'object');
+      assert.equal(typeof options.name, 'string');
+      assert.equal(typeof component, 'function');
+      registered.push({ options, component });
+      return () => {
+        disposedSlots.push(options.name);
+      };
+    },
+  };
 
   const fakeCtx = {
     effect(fn: () => (() => void) | undefined) {
@@ -501,27 +623,22 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
       if (typeof d === 'function') disposers.push(d);
       return () => d?.();
     },
+    inject(deps: string[], callback: (scope: { slots: typeof slots }) => () => void) {
+      injectedDeps.push([...deps]);
+      const cleanup = callback({ slots });
+      return { dispose: cleanup };
+    },
     locale: {
       register: () => () => undefined,
       bind: () => translateEn,
     },
-    slots: {
-      register(
-        options: { name: string; id?: string; key?: string; order?: number },
-        component: unknown,
-      ) {
-        assert.equal(typeof options, 'object');
-        assert.equal(typeof options.name, 'string');
-        assert.equal(typeof component, 'function');
-        registered.push({ options, component });
-        return () => {
-          disposedSlots.push(options.name);
-        };
-      },
-    },
   };
 
   applyClientPlugin(fakeCtx);
+  assert.deepEqual(injectedDeps, [
+    ['slots', 'theme', 'uiResponsive'],
+    ['slots', 'theme', 'uiResponsive'],
+  ]);
   const slotNames = registered.map((entry) => entry.options.name).sort();
   assert.deepEqual(slotNames, [
     'conversation.input.right',
@@ -529,6 +646,7 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
     'settings.section',
     'settings.section.icon',
   ]);
+  assert.deepEqual(injectedSlots.sort(), slotNames);
 
   const byName = new Map(registered.map((entry) => [entry.options.name, entry.options]));
   assert.equal(byName.get('settings.section')?.id, 'qwenwork');
@@ -537,6 +655,13 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
   assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
 
+  // Bundle config slot renders only for view === 'page'
+  const bundleConfigComponent = registered.find(
+    (entry) => entry.options.name === 'plugins.bundle.config',
+  )?.component as (props: { view: string }) => unknown;
+  assert.equal(bundleConfigComponent({ view: 'summary' }), null);
+
   for (const dispose of disposers) dispose();
   assert.deepEqual(disposedSlots.sort(), slotNames);
+  assert.deepEqual(disposedInjections.sort(), slotNames);
 });

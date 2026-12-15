@@ -22,37 +22,112 @@ import { errorMessage, requestJson } from '../request.js';
 import { fetchSiteStatus, patchSiteStatus, useSiteStatus } from '../store.js';
 import { AccountSection } from './AccountSection.js';
 import { IdentitiesSection } from './IdentitiesSection.js';
+import { Caption } from './Layout.js';
 import { ModelsSection } from './ModelsSection.js';
 import { SettingsSection, useSettingsEditor } from './SettingsSection.js';
 
 type Tab = 'account' | 'models' | 'advanced';
 
-export interface PluginCardProps
-  extends DshSettingsSectionProps,
-    Partial<Omit<DshPluginConfigViewProps, 'close'>> {
-  readonly t?: TranslateFn;
-  readonly initialSite?: SiteId;
-  readonly initialState?: SiteStatusResponse | null;
+function AccountTabIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="5.25" r="2.75" />
+      <path d="M2.75 13.5c.6-2.4 2.65-3.75 5.25-3.75s4.65 1.35 5.25 3.75" />
+    </svg>
+  );
 }
+
+function ModelsTabIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.25L13.75 5.25L8 8.25L2.25 5.25L8 2.25Z" />
+      <path d="M2.25 8L8 11L13.75 8" />
+      <path d="M2.25 10.75L8 13.75L13.75 10.75" />
+    </svg>
+  );
+}
+
+function AdvancedTabIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 4.25h1.5m3 0h6.5" />
+      <circle cx="5.5" cy="4.25" r="1.5" />
+      <path d="M2.5 8h6.5m3 0h1.5" />
+      <circle cx="10.5" cy="8" r="1.5" />
+      <path d="M2.5 11.75h2.5m3 0h5.5" />
+      <circle cx="6.5" cy="11.75" r="1.5" />
+    </svg>
+  );
+}
+
+export type PluginCardProps = Partial<DshSettingsSectionProps> &
+  Partial<DshPluginConfigViewProps> & {
+    readonly t?: TranslateFn;
+    readonly initialSite?: SiteId;
+    readonly initialState?: SiteStatusResponse | null;
+  };
 
 export function PluginCard(props: PluginCardProps) {
   const t = props.t ?? getClientTranslator();
   const [tab, setTab] = useState<Tab>('account');
   const [activeSite, setActiveSite] = useState<SiteId>(props.initialSite ?? SITE_CN);
   const editor = useSettingsEditor(t);
+  const writable = props.form ? props.form.state.writable : true;
 
   // A new site must never inherit pending actions, credentials or notices from another.
   return (
-    <SitePanel
-      key={activeSite}
-      t={t}
-      initialState={props.initialState}
-      activeSite={activeSite}
-      setActiveSite={setActiveSite}
-      tab={tab}
-      setTab={setTab}
-      editor={editor}
-    />
+    <SettingsPage
+      title={t('title')}
+      readOnly={!writable}
+      actions={
+        <SegmentedControl
+          ariaLabel={t('siteSwitchAria')}
+          value={activeSite}
+          onChange={setActiveSite}
+          options={SITE_IDS.map((id) => ({ value: id, label: siteLabel(t, id) }))}
+        />
+      }
+    >
+      <SitePanel
+        key={activeSite}
+        t={t}
+        initialState={props.initialState}
+        activeSite={activeSite}
+        tab={tab}
+        setTab={setTab}
+        editor={editor}
+      />
+    </SettingsPage>
   );
 }
 
@@ -60,12 +135,11 @@ function SitePanel(props: {
   readonly t: TranslateFn;
   readonly initialState?: SiteStatusResponse | null;
   readonly activeSite: SiteId;
-  readonly setActiveSite: (value: SiteId) => void;
   readonly tab: Tab;
   readonly setTab: (value: Tab) => void;
   readonly editor: ReturnType<typeof useSettingsEditor>;
 }) {
-  const { t, activeSite, setActiveSite, tab, setTab } = props;
+  const { t, activeSite, tab, setTab } = props;
   const actions = useAbortableActions();
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
@@ -145,7 +219,7 @@ function SitePanel(props: {
   const signedIn = state?.status === 'signed-in';
 
   const accountContent = (
-    <Stack gap="12px">
+    <>
       <AccountSection
         siteId={activeSite}
         state={state}
@@ -167,63 +241,74 @@ function SitePanel(props: {
           t={t}
         />
       ) : null}
-    </Stack>
+    </>
   );
 
   const modelsContent = (
     <Stack gap="10px">
       {toggleError ? <Notice kind="error">{toggleError}</Notice> : null}
-      <ModelsSection
-        models={state?.models ?? []}
-        busy={toggleBusy}
-        refreshing={refreshBusy}
-        onRefresh={() => {
-          void handleRefresh();
-        }}
-        onToggle={(model) => {
-          void handleToggleModel(model);
-        }}
-        t={t}
-      />
+      {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
+      {state === null ? (
+        <Caption>{t('loading')}</Caption>
+      ) : (
+        <ModelsSection
+          models={state.models ?? []}
+          busy={toggleBusy}
+          refreshing={refreshBusy}
+          onRefresh={() => {
+            void handleRefresh();
+          }}
+          onToggle={(model) => {
+            void handleToggleModel(model);
+          }}
+          t={t}
+        />
+      )}
     </Stack>
   );
 
-  const advancedContent = state?.settings ? (
-    <SettingsSection
-      siteId={activeSite}
-      siteLabel={siteLabel(t, activeSite)}
-      signedIn={signedIn}
-      dataPolicy={state.dataPolicy}
-      settings={state.settings}
-      editor={props.editor}
-      onSaved={handleSettingsSaved}
-      onDataPolicyChanged={handleDataPolicyChanged}
-      t={t}
-    />
-  ) : null;
+  const advancedContent =
+    state === null ? (
+      <Caption>{t('loading')}</Caption>
+    ) : state.settings ? (
+      <SettingsSection
+        siteId={activeSite}
+        signedIn={signedIn}
+        dataPolicy={state.dataPolicy}
+        settings={state.settings}
+        editor={props.editor}
+        onSaved={handleSettingsSaved}
+        onDataPolicyChanged={handleDataPolicyChanged}
+        t={t}
+      />
+    ) : state.error ? (
+      <Notice kind="warn">{state.error.message}</Notice>
+    ) : null;
 
   return (
-    <SettingsPage
-      title={t('title')}
-      description={t('subtitle')}
-      actions={
-        <SegmentedControl
-          ariaLabel={t('siteSwitchAria')}
-          value={activeSite}
-          onChange={setActiveSite}
-          options={SITE_IDS.map((id) => ({ value: id, label: siteLabel(t, id) }))}
-        />
-      }
-    >
-      <SettingsTabs
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'account', label: t('tabAccount'), content: accountContent },
-          { id: 'models', label: t('tabModels'), content: modelsContent },
-          { id: 'advanced', label: t('tabAdvanced'), content: advancedContent },
-        ]}
-      />
-    </SettingsPage>
+    <SettingsTabs
+      value={tab}
+      onChange={setTab}
+      tabs={[
+        {
+          id: 'account',
+          label: t('tabAccount'),
+          icon: <AccountTabIcon />,
+          content: accountContent,
+        },
+        {
+          id: 'models',
+          label: t('tabModels'),
+          icon: <ModelsTabIcon />,
+          content: modelsContent,
+        },
+        {
+          id: 'advanced',
+          label: t('tabAdvanced'),
+          icon: <AdvancedTabIcon />,
+          content: advancedContent,
+        },
+      ]}
+    />
   );
 }

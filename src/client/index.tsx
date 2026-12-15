@@ -1,5 +1,5 @@
 /**
- * DSH Client plugin entry point (dsh-provider-ui v1.0).
+ * DSH Client plugin entry point (dsh-provider-ui v1.1).
  */
 
 import {
@@ -14,13 +14,14 @@ import { PluginCard } from './components/PluginCard.js';
 import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from './i18n.js';
 
 interface ClientContext extends DshClientContext {
+  readonly effect?: (callback: () => (() => void) | undefined) => () => void;
   readonly locale: {
     register(namespace: string, bundles: Record<string, Record<string, string>>): () => void;
     bind(namespace: string): TranslateFn;
   };
 }
 
-function QwenWorkSectionIcon({ size }: DshSettingsSectionIconProps) {
+function QwenWorkSectionIcon({ size, active }: DshSettingsSectionIconProps) {
   return (
     <svg
       width={size}
@@ -29,7 +30,7 @@ function QwenWorkSectionIcon({ size }: DshSettingsSectionIconProps) {
       fill="none"
       aria-hidden="true"
       stroke="currentColor"
-      strokeWidth="5.2"
+      strokeWidth={active ? '5.6' : '5.0'}
       strokeLinecap="round"
     >
       <path d="M26.5 16C26.5 10.4 22.8 7 16.8 7S7 10.8 7 16.8S10.4 26.5 16 26.5" />
@@ -51,32 +52,33 @@ export function apply(ctx: ClientContext): void {
       return () => setClientTranslator(null);
     });
 
-    ctx.effect?.(() =>
-      registerProviderSettings(
-        ctx,
-        {
-          id: 'qwenwork',
-          order: 44,
-          label: () => t('title'),
-          icon: QwenWorkSectionIcon,
-          bundleKey: PLUGIN_PACKAGE_NAME,
-          messages: () => buildUiMessages(t),
-        },
-        PluginCard,
-      ),
+    const disposeSettings = registerProviderSettings(
+      ctx,
+      {
+        id: 'qwenwork',
+        order: 44,
+        label: () => t('title'),
+        icon: QwenWorkSectionIcon,
+        bundleKey: PLUGIN_PACKAGE_NAME,
+        messages: () => buildUiMessages(t),
+      },
+      PluginCard,
     );
 
-    ctx.effect?.(() =>
-      registerComposerQuotaSlot(
-        ctx,
-        {
-          id: 'dsh-qwenwork-connect-composer-credits',
-          order: 1004,
-          messages: () => buildUiMessages(t),
-        },
-        ComposerCredits,
-      ),
+    const disposeComposer = registerComposerQuotaSlot(
+      ctx,
+      {
+        id: 'dsh-qwenwork-connect-composer-credits',
+        order: 1004,
+        messages: () => buildUiMessages(t),
+      },
+      ComposerCredits,
     );
+
+    ctx.effect?.(() => () => {
+      disposeComposer();
+      disposeSettings();
+    });
   } catch (error) {
     console.error('[dsh-qwenwork-connect] client plugin failed to load:', error);
   }

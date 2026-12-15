@@ -12,7 +12,6 @@ import { useAbortableActions } from '../hooks.js';
 import { formatNumber, getClientTranslator, siteLabel, type TranslateFn } from '../i18n.js';
 import { fetchSiteStatus, useSiteStatus } from '../store.js';
 import { Caption } from './Layout.js';
-import { PerfSection } from './PerfSection.js';
 import { QuotaBar } from './QuotaBar.js';
 
 interface ModelSelectionProjection {
@@ -52,11 +51,20 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       ? formatNumber(credits)
       : percent !== undefined
         ? `${percent}%`
-        : state?.status === 'signed-out'
-          ? t('creditsUnavailable')
-          : t('creditsDegraded');
+        : state === null
+          ? '…'
+          : state.status === 'signed-out'
+            ? t('creditsUnavailable')
+            : t('creditsDegraded');
 
-  const tone = !hasQuota ? 'warn' : percent !== undefined ? resolveQuotaTone(percent) : 'ok';
+  const tone =
+    state === null
+      ? 'idle'
+      : !hasQuota
+        ? 'warn'
+        : percent !== undefined
+          ? resolveQuotaTone(percent)
+          : 'ok';
   const siteText = siteLabel(t, activeSite);
 
   const handleRefresh = async () => {
@@ -94,7 +102,6 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           {state?.error?.message ? <Caption>{state.error.message}</Caption> : null}
         </Stack>
       )}
-      {state?.perf !== undefined ? <PerfSection perf={state.perf} t={t} /> : null}
     </ComposerQuotaPill>
   );
 }

@@ -1,9 +1,7 @@
 import {
-  Button,
-  Chip,
   DirtyBar,
   Notice,
-  Row,
+  SegmentedControl,
   SettingsGroup,
   SettingsRow,
   Stack,
@@ -23,7 +21,7 @@ import type { SiteId } from '../../shared/sites.js';
 import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
-import { DEFAULT_UI_DRAFT, settingsChanges, type UiChanges } from '../settings-draft.js';
+import { settingsChanges, type UiChanges } from '../settings-draft.js';
 
 const CONTEXT_TIERS = [
   { value: 0, labelKey: 'settingsContextDefault' },
@@ -73,7 +71,6 @@ export function useSettingsEditor(t: TranslateFn) {
 
 export function SettingsSection(props: {
   readonly siteId: SiteId;
-  readonly siteLabel: string;
   readonly signedIn: boolean;
   readonly dataPolicy?: DataPolicyState;
   readonly settings: PluginSettingsSnapshot;
@@ -82,16 +79,13 @@ export function SettingsSection(props: {
   readonly onDataPolicyChanged: (next: DataPolicyState) => void;
   readonly t: TranslateFn;
 }) {
-  const { siteId, siteLabel, signedIn, dataPolicy, settings, onSaved, onDataPolicyChanged, t } =
-    props;
+  const { siteId, signedIn, dataPolicy, settings, onSaved, onDataPolicyChanged, t } = props;
 
   const actions = useAbortableActions();
   const { changes, saving, error, savedNotice, edit, save } = props.editor;
   const patch = settingsChanges(settings, changes);
   const draft = { ...settings, ...patch };
-  const isDefaultDraft =
-    draft.contextWindowTier === DEFAULT_UI_DRAFT.contextWindowTier &&
-    draft.stallGuardEnabled === DEFAULT_UI_DRAFT.stallGuardEnabled;
+  const dirty = Object.keys(patch).length > 0;
 
   const [policyBusy, setPolicyBusy] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
@@ -121,71 +115,72 @@ export function SettingsSection(props: {
     }
   };
 
+  const customTiers = Array.from(
+    new Set([settings.contextWindowTier, draft.contextWindowTier]),
+  ).filter((value) => !CONTEXT_TIERS.some((tier) => tier.value === value));
+
+  const tierOptions = [
+    ...CONTEXT_TIERS.map((tier) => ({
+      value: String(tier.value),
+      label: 'labelKey' in tier ? t(tier.labelKey) : tier.label,
+    })),
+    ...customTiers.map((value) => ({
+      value: String(value),
+      label: value.toLocaleString(),
+    })),
+  ];
+
   return (
-    <Stack gap="12px">
+    <>
       {signedIn && dataPolicy ? (
-        <Stack gap="8px">
-          <SettingsGroup title={t('privacyHeading')}>
-            {dataPolicy.modifiable ? (
-              <SettingsRow
-                title={t('privacyDataSharingSwitch')}
-                description={t('privacyDataSharingHint')}
-                aside={<Tag tone="default">{siteLabel}</Tag>}
-                control={
-                  <Switch
-                    checked={dataPolicy.mode === 'shared'}
-                    disabled={policyBusy}
-                    aria-label={t('privacyDataSharingSwitch')}
-                    onChange={(checked) => {
-                      void handleToggleDataPolicy(checked);
-                    }}
-                  />
-                }
-              />
-            ) : (
-              <SettingsRow
-                title={t('privacyDataSharing')}
-                aside={<Tag tone="default">{siteLabel}</Tag>}
-                control={
-                  <Row gap="6px" wrap>
-                    <Tag tone={dataPolicy.mode === 'private' ? 'ok' : 'warn'}>
-                      {dataPolicy.mode === 'private'
-                        ? t('privacyModePrivate')
-                        : t('privacyModeShared')}
-                    </Tag>
-                    <Tag tone="default">{t('privacyTeamManaged')}</Tag>
-                  </Row>
-                }
-              />
-            )}
-          </SettingsGroup>
-          {policyError ? <Notice kind="error">{policyError}</Notice> : null}
-        </Stack>
+        <SettingsGroup title={t('privacyHeading')}>
+          {dataPolicy.modifiable ? (
+            <SettingsRow
+              title={t('privacyDataSharingSwitch')}
+              description={t('privacyDataSharingHint')}
+              control={
+                <Switch
+                  checked={dataPolicy.mode === 'shared'}
+                  disabled={policyBusy}
+                  aria-label={t('privacyDataSharingSwitch')}
+                  onChange={(checked) => {
+                    void handleToggleDataPolicy(checked);
+                  }}
+                />
+              }
+            />
+          ) : (
+            <SettingsRow
+              title={t('privacyDataSharing')}
+              description={t('privacyTeamManaged')}
+              control={
+                <Tag tone={dataPolicy.mode === 'private' ? 'ok' : 'warn'}>
+                  {dataPolicy.mode === 'private' ? t('privacyModePrivate') : t('privacyModeShared')}
+                </Tag>
+              }
+            />
+          )}
+          {policyError ? (
+            <Notice kind="error" style={{ marginTop: 8 }}>
+              {policyError}
+            </Notice>
+          ) : null}
+        </SettingsGroup>
       ) : null}
 
       <SettingsGroup title={t('settingsHeading')}>
         <SettingsRow
-          layout="block"
           title={t('settingsContextTier')}
           description={t('settingsContextTierHint')}
-          aside={<Tag tone="default">{t('settingsScopeGlobal')}</Tag>}
+          controlWidth="wide"
           control={
-            <Row gap="6px" wrap>
-              {CONTEXT_TIERS.map((tier) => (
-                <Chip
-                  key={tier.value}
-                  type="button"
-                  disabled={saving}
-                  active={draft.contextWindowTier === tier.value}
-                  onClick={() => updateDraft({ contextWindowTier: tier.value })}
-                >
-                  {'labelKey' in tier ? t(tier.labelKey) : tier.label}
-                </Chip>
-              ))}
-              {!CONTEXT_TIERS.some((tier) => tier.value === draft.contextWindowTier) ? (
-                <Tag tone="default">{draft.contextWindowTier.toLocaleString()}</Tag>
-              ) : null}
-            </Row>
+            <SegmentedControl
+              ariaLabel={t('settingsContextTier')}
+              value={String(draft.contextWindowTier)}
+              disabled={saving}
+              onChange={(value) => updateDraft({ contextWindowTier: Number(value) })}
+              options={tierOptions}
+            />
           }
         />
 
@@ -201,39 +196,26 @@ export function SettingsSection(props: {
             />
           }
         />
-
-        <SettingsRow
-          sub
-          title={t('settingsReset')}
-          description={t('settingsResetHint')}
-          note={t('settingsSubtitle')}
-          control={
-            <Button
-              size="sm"
-              variant="subtle"
-              disabled={saving || isDefaultDraft}
-              onClick={() => edit(settingsChanges(settings, DEFAULT_UI_DRAFT))}
-            >
-              {t('settingsReset')}
-            </Button>
-          }
-        />
       </SettingsGroup>
 
-      {error ? <Notice kind="error">{error}</Notice> : null}
-      {savedNotice ? <Notice kind="ok">{t('settingsSaved')}</Notice> : null}
+      {error || savedNotice || dirty ? (
+        <Stack gap="10px" style={{ marginTop: 10 }}>
+          {error ? <Notice kind="error">{error}</Notice> : null}
+          {savedNotice ? <Notice kind="ok">{t('settingsSaved')}</Notice> : null}
 
-      <DirtyBar
-        dirty={Object.keys(patch).length > 0}
-        saving={saving}
-        saveLabel={t('settingsSave')}
-        savingLabel={t('settingsSaving')}
-        discardLabel={t('discard')}
-        onSave={() => {
-          void save(patch, onSaved);
-        }}
-        onDiscard={() => edit({})}
-      />
-    </Stack>
+          <DirtyBar
+            dirty={dirty}
+            saving={saving}
+            saveLabel={t('settingsSave')}
+            savingLabel={t('settingsSaving')}
+            discardLabel={t('discard')}
+            onSave={() => {
+              void save(patch, onSaved);
+            }}
+            onDiscard={() => edit({})}
+          />
+        </Stack>
+      ) : null}
+    </>
   );
 }
