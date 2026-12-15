@@ -65,7 +65,8 @@ export const zh: Record<string, string> = {
   privacyHeading: '账号隐私',
   privacyDataSharing: '数据共享',
   privacyDataSharingSwitch: '共享对话数据',
-  privacyDataSharingHint: '允许用于改进服务，关闭即隐私模式',
+  privacyDataSharingHint:
+    '开启后，千问办公可能收集此后提交的提示词、上下文及相关使用数据，用于改进产品和服务；关闭后，仅用于提供和个性化当前服务。',
   privacyModePrivate: '隐私保护',
   privacyModeShared: '允许共享',
   privacyTeamManaged: '由企业管理员统一管控',
@@ -156,7 +157,8 @@ export const en: Record<string, string> = {
   privacyHeading: 'Account Privacy',
   privacyDataSharing: 'Data sharing',
   privacyDataSharingSwitch: 'Share conversations',
-  privacyDataSharingHint: 'Allow using chats to improve services; off = private mode',
+  privacyDataSharingHint:
+    'When enabled, QwenWork may collect the prompts, context, and related usage data submitted thereafter to improve products and services; when disabled, they are used only to provide and personalize the current service.',
   privacyModePrivate: 'Private',
   privacyModeShared: 'Shared',
   privacyTeamManaged: 'Managed by organization admin',
