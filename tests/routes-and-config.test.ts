@@ -199,6 +199,8 @@ test('all settings round-trip through their units, keeping unknown fields and un
     vpcInsecureTls: false,
     debugTraceEnabled: true,
     debugTraceLogPath: '/example/log',
+    billingSyncSessionTitle: false,
+    billingMergeWindowMin: 60,
   };
   const validated = validateSettingsPatch(settings, defaultSettingsSnapshot());
   assert.ok(validated.ok);

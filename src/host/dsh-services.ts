@@ -118,9 +118,18 @@ export interface SessionLikeEvent {
 }
 
 export interface SessionLike {
+  readonly id?: string;
   snapshotEvents?(): readonly SessionLikeEvent[];
   eventAt?(seq: number): SessionLikeEvent | undefined;
   readonly seq?: number;
+}
+
+export interface OptionalSessionsService {
+  get(sessionId: string): SessionLike | undefined;
+}
+
+export interface OptionalSessionTitleService {
+  get(session: unknown): { readonly title?: string } | undefined;
 }
 
 export interface InboxLike {
@@ -146,6 +155,8 @@ export type HostContext = Context & {
   attachments?: OptionalAttachmentsService;
   fs?: OptionalFsService;
   sessionProjections?: OptionalSessionProjectionRegistry;
+  sessions?: OptionalSessionsService;
+  sessionTitle?: OptionalSessionTitleService;
   web?: OptionalWebRuntime;
   get<T = unknown>(name: string): T | undefined;
   emit?(event: string, ...args: unknown[]): void;

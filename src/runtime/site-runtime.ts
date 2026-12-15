@@ -2,13 +2,17 @@
 import type { AccountOverview } from '../protocol/account/account-api.js';
 import {
   type CredentialStore,
+  deriveIdentityScopeKey,
   resolveGatewayOrigin,
   type StoredCredential,
 } from '../protocol/auth/credentials.js';
 import { createDeviceLoginSession } from '../protocol/auth/device-flow.js';
 import type { SwitchIdentityTarget } from '../protocol/auth/identities.js';
 import { isAuthQwenError, isQwenError, QwenErrorCode, redactSecrets } from '../protocol/errors.js';
-import type { FetchLike } from '../protocol/request.js';
+import { buildGatewayClientHeaders } from '../protocol/headers.js';
+import { isRecord } from '../protocol/http.js';
+import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
+import { type FetchLike, requestJson } from '../protocol/request.js';
 import type { WebSearchResponse } from '../protocol/tools/web-search.js';
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from '../shared/catalog.js';
 import type {
@@ -53,6 +57,16 @@ export interface SiteRuntimeOptions {
 
 type LoginSlot = Omit<LoginStatusResponse, 'siteId' | 'siteLabel'>;
 const IDLE: LoginSlot = { phase: 'idle', url: null, error: null, account: null };
+const MAX_SESSION_TITLE_CODE_POINTS = 50;
+
+function normalizeQwenSessionTitle(raw: string): string {
+  const withoutControlCharacters = Array.from(raw, (character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code <= 0x1f || code === 0x7f ? ' ' : character;
+  }).join('');
+  const cleaned = withoutControlCharacters.replace(/\s+/g, ' ').trim();
+  return Array.from(cleaned).slice(0, MAX_SESSION_TITLE_CODE_POINTS).join('');
+}
 
 export class SiteRuntime {
   readonly siteId: SiteId;
@@ -66,6 +80,8 @@ export class SiteRuntime {
   private login: LoginSlot = IDLE;
   private loginController?: AbortController;
   private identityWrites = Promise.resolve();
+  private readonly sessionCreatedAt = new Map<string, string>();
+  private readonly sessionTitleSynced = new Map<string, string>();
   private disposed = false;
 
   constructor(private readonly options: SiteRuntimeOptions) {
@@ -142,6 +158,83 @@ export class SiteRuntime {
 
   openModelStream(options: OpenModelStreamOptions): Promise<OpenModelStreamResult> {
     return this.gateway.openModelStream(options);
+  }
+
+  /**
+   * Mirror a DSH session title to the QwenWork desktop session record so the
+   * billing page can display the real conversation name instead of its
+   * fallback label. Best-effort: failures never affect the chat request.
+   */
+  async syncSessionTitle(sessionId: string, title: string): Promise<boolean> {
+    if (!this.config().billing.syncSessionTitle) return false;
+    const uuid = normalizeDesktopSessionUuid(sessionId);
+    const name = normalizeQwenSessionTitle(title);
+    if (uuid === undefined || name === '') return false;
+
+    try {
+      const credential = await this.credentials.getValidCredential();
+      const endpoint = resolveGatewayOrigin(credential, this.siteId);
+      const fetchImpl = this.transport.forEndpoint(endpoint);
+      const identityKey = deriveIdentityScopeKey(credential, endpoint);
+      const cacheKey = `${identityKey}:${uuid}`;
+      if (this.sessionTitleSynced.get(cacheKey) === name) return true;
+      const headers = {
+        ...buildGatewayClientHeaders(this.site, { token: credential.token }),
+        'Content-Type': 'application/json',
+        'x-client-source': 'desktop',
+      };
+
+      const report = (createdAt: string) =>
+        requestJson({
+          label: 'syncSessionTitle',
+          operation: '同步千问办公会话标题',
+          url: `${endpoint}/api/desktop-sessions/report`,
+          init: {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              session_id: uuid,
+              session_name: name,
+              created_at: createdAt,
+              updated_at: new Date().toISOString(),
+            }),
+          },
+          fetchImpl,
+        });
+
+      const nowIso = new Date().toISOString();
+      const createdAt = this.sessionCreatedAt.get(cacheKey) ?? nowIso;
+      try {
+        await report(createdAt);
+        this.sessionCreatedAt.set(cacheKey, createdAt);
+        this.sessionTitleSynced.set(cacheKey, name);
+        return true;
+      } catch (error) {
+        if (!isQwenError(error) || error.status !== 409) throw error;
+      }
+
+      // `desktop-sessions/report` is create-or-update keyed by session_id plus
+      // created_at. Read the server's timestamp, then update the existing row.
+      const existing = await requestJson({
+        label: 'readSessionTitle',
+        operation: '读取千问办公会话记录',
+        url: `${endpoint}/api/chat-sessions/${uuid}`,
+        init: { method: 'GET', headers },
+        fetchImpl,
+      });
+      const record = isRecord(existing.data) ? existing.data : undefined;
+      const serverCreatedAt =
+        typeof record?.created_at === 'string' && record.created_at.trim() !== ''
+          ? record.created_at
+          : nowIso;
+      await report(serverCreatedAt);
+      this.sessionCreatedAt.set(cacheKey, serverCreatedAt);
+      this.sessionTitleSynced.set(cacheKey, name);
+      return true;
+    } catch (error) {
+      this.options.logger?.debug?.('dsh-qwenwork-connect: 会话标题同步失败', error);
+      return false;
+    }
   }
 
   runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {

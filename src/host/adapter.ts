@@ -30,6 +30,7 @@ import {
   redactSecrets,
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
+import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
@@ -83,6 +84,17 @@ function checkAbort(signal?: AbortSignal): void {
   }
 }
 
+function deterministicRequestId(key: string): string {
+  const hex = crypto.createHash('sha256').update(key).digest('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
+}
+
 function modelInfo(
   provider: string,
   entry: ModelCatalogEntry,
@@ -104,6 +116,8 @@ export interface QwenWorkAdapterOptions {
   readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   readonly getFs?: () => OptionalFsService | undefined;
   readonly tracer?: DebugTracer;
+  /** Notify the host that this DSH session currently uses a QwenWork site. */
+  readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => void;
 }
 
 export class QwenWorkLlmAdapter extends LlmAdapter {
@@ -111,6 +125,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   private readonly getFs?: () => OptionalFsService | undefined;
   private readonly tracer?: DebugTracer;
+  private readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => void;
   private readonly pacer = new RequestPacer();
   private cachedRetryPolicy?: { readonly maxDelayMs: number; readonly policy: ResolvedRetryPolicy };
 
@@ -120,6 +135,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     this.getAttachments = options.getAttachments;
     this.getFs = options.getFs;
     this.tracer = options.tracer;
+    this.onSessionUsed = options.onSessionUsed;
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -337,6 +353,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       options.sessionId !== undefined && String(options.sessionId) !== ''
         ? String(options.sessionId)
         : crypto.randomUUID();
+    const hasExplicitSession = options.sessionId !== undefined && String(options.sessionId) !== '';
+    if (hasExplicitSession) this.onSessionUsed?.(runtime.siteId, sessionId);
 
     const maxOutputTokens =
       typeof options.maxTokens === 'number' && options.maxTokens > 0
@@ -363,6 +381,17 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       model: effectiveModel,
       protocol: effectiveProtocol,
     };
+    const mergeWindowMs = cfg.billing.mergeWindowMs;
+    const normalizedSession = normalizeDesktopSessionUuid(sessionId);
+    const mergeRequestId =
+      hasExplicitSession &&
+      mergeWindowMs > 0 &&
+      options.purpose !== 'session-title' &&
+      normalizedSession !== undefined
+        ? deterministicRequestId(
+            `dsh-qwenwork-turn:${runtime.siteId}:${normalizedSession}:${Math.floor(Date.now() / mergeWindowMs)}`,
+          )
+        : undefined;
     this.tracer?.record('request-start', {
       ...traceTarget,
       sessionId,
@@ -397,6 +426,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...(effectiveModelParams !== undefined ? { modelParams: effectiveModelParams } : {}),
         },
         sessionId,
+        ...(mergeRequestId !== undefined ? { requestId: mergeRequestId } : {}),
         taskType: options.purpose,
         signal: options.signal,
         headerTimeoutMs: cfg.timeouts.headerMs,

@@ -24,6 +24,7 @@ import type {
   OptionalFsService,
 } from './dsh-services.js';
 import { registerPluginRoutes } from './routes.js';
+import { installSessionTitleSync } from './session-title-sync.js';
 import { installStallGuard } from './stall-guard.js';
 import { DebugTracer } from './trace.js';
 import { registerQwenWorkWebSearch } from './web-search-provider.js';
@@ -100,6 +101,12 @@ export function apply(ctx: HostContext, config?: unknown): void {
     'dsh-qwenwork-connect: site runtimes',
   );
 
+  const sessionTitleSync = installSessionTitleSync(ctx, {
+    runtimes,
+    logger: ctx.logger,
+  });
+  ctx.effect(() => () => sessionTitleSync.dispose(), 'dsh-qwenwork-connect: session title sync');
+
   const providers = [...runtimes.values()].map((r) => r.site.provider);
   if (providers.length > 0) {
     try {
@@ -111,6 +118,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
         },
         getFs: () => ctx.get?.<OptionalFsService>('fs'),
         tracer,
+        onSessionUsed: (siteId, sessionId) => sessionTitleSync.remember(siteId, sessionId),
       });
 
       const releaseAdapter = ctx.llm.registerAdapter(providers, adapter);

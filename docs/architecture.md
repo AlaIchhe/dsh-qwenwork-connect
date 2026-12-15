@@ -68,6 +68,8 @@ flowchart LR
 
 [模型网关](../src/runtime/model-gateway.ts)负责请求与响应头超时。[SSE 解析器](../src/protocol/sse.ts)先将字节流分帧，协议驱动再转换为统一事件。心跳和不完整的字节片段不会重置进度计时器。收到 `[DONE]` 后不再等待连接关闭；提前结束消费也会释放读取器。[流组装器](../src/host/stream-assembly.ts)按工具调用槽位拼接增量，把文本、推理、工具调用、用量和结束状态交回 DSH。这里的 `store: false` 是单个协议的请求选项，不代表账号的数据共享策略。
 
+账单归集发生在模型请求发出前：[适配器](../src/host/adapter.ts)将 DSH 会话 ID 映射为桌面会话 UUID，并按 `billing.mergeWindowMs` 生成窗口内稳定的 `x-mm-client-request-id`，使千问办公能够把同一会话的多次扣费聚合为一条记录。标题变化由[会话标题同步器](../src/host/session-title-sync.ts)缓存，并在该会话下一次请求时经[站点运行时](../src/runtime/site-runtime.ts)上报；上报冲突时读取远端会话时间后重试，失败不阻断对话。
+
 ## 如何解读状态和错误
 
 | 现象 | 对应的判断依据 |
