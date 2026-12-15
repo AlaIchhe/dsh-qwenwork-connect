@@ -193,9 +193,8 @@ export function formatModelDisplayName(
   const parts = [entry.shortName || entry.id];
   const rate = formatBillingRate(entry.billingRate, locale);
   if (rate !== '') parts.push(rate);
-  if (entry.promotion?.active && entry.promotion.badge) {
-    parts.push(entry.promotion.badge);
-  }
+  // Promotion text is delivered through `resolveModelBadge` (LlmModelInfo.badge), which a
+  // selector renders beside the name; baking it in here would show the same label twice.
   if (entry.isDefault === true) parts.push(locale === 'en' ? 'Default' : '默认');
   if (entry.isNew === true) parts.push(locale === 'en' ? 'New' : '新');
   return parts.join(' · ');

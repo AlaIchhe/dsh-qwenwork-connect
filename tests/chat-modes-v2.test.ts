@@ -6,6 +6,7 @@ import {
   parseChatModesV2Payload,
   QwenError,
   QwenErrorCode,
+  resolveModelBadge,
   resolveModelReasoningOptions,
 } from 'dsh-qwenwork-connect/core';
 
@@ -104,7 +105,8 @@ test('parseChatModesV2Payload parses models, thinking_policy, promotion, and sub
   assert.equal(ling.originalBillingRate, 1.0);
   assert.equal(ling.promotion?.active, true);
   assert.equal(ling.promotion?.badge, '限时1折');
-  assert.match(formatModelDisplayName(ling), /限时1折/);
+  assert.doesNotMatch(formatModelDisplayName(ling), /限时1折/);
+  assert.deepEqual(resolveModelBadge(ling), { text: '限时1折', tone: 'success' });
   assert.match(describeModel(qwen4), /Anthropic/);
   assert.match(describeModel(ling), /OpenAI Chat/);
 
