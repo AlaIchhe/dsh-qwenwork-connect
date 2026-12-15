@@ -2,6 +2,12 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.1.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.0...v3.1.1)
+
+### 界面与适配
+
+- **适配 `dsh-provider-ui@^1.1.1`**：升级客户端 UI 组件库至 `1.1.1`。模型列表行不再在显示名下方额外渲染原始模型 ID，减少设置页视觉噪声；补充组件测试校验原始 ID 不再展示，其余设置页、配额与槽位行为保持不变。
+
 ## [v3.1.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.0.1...v3.1.0)
 
 ### 界面与适配

@@ -397,7 +397,7 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
   assert.match(container.textContent ?? '', /1,500/);
 });
 
-test('ModelsSection adapts to v1.0 ModelList, prevents disabling the last enabled model, and toggles enabled models', async (t) => {
+test('ModelsSection adapts to ModelList, prevents disabling the last enabled model, and toggles enabled models', async (t) => {
   const { container, root } = setupDom(t);
   const toggled: string[] = [];
 
@@ -439,6 +439,9 @@ test('ModelsSection adapts to v1.0 ModelList, prevents disabling the last enable
   // Protocol wire format tags and internal chat-modes-v2 hints are omitted from user-facing model rows.
   assert.doesNotMatch(container.textContent ?? '', /Anthropic|OpenAI|chat-modes-v2/);
   assert.match(container.textContent ?? '', /1M · Vision/);
+  // dsh-provider-ui 1.1.1 no longer renders raw model ids under display names.
+  assert.equal(container.querySelector('.dp2-model-row-id'), null);
+  assert.doesNotMatch(container.textContent ?? '', /qwen4-max/);
 
   await act(async () => {
     (switches[1] as unknown as { click(): void }).click();
@@ -446,7 +449,7 @@ test('ModelsSection adapts to v1.0 ModelList, prevents disabling the last enable
   assert.deepEqual(toggled, ['flash']);
 });
 
-test('QuotaBar renders v1.0 QuotaProgressBar and SegmentedQuotaBar for wallet buckets', async (t) => {
+test('QuotaBar renders QuotaProgressBar and SegmentedQuotaBar for wallet buckets', async (t) => {
   const { container, root } = setupDom(t);
   await act(async () => {
     root.render(
