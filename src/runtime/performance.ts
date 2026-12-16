@@ -28,7 +28,7 @@ export class SitePerformance {
 
   summary(modelId?: string): PerfSummary | undefined {
     const samples = modelId !== undefined ? this.byModel.get(modelId) : this.all;
-    if (!samples || samples.length === 0) return undefined;
+    if (samples === undefined || samples.length === 0) return undefined;
     const count = samples.length;
     const sumTtft = samples.reduce((acc, s) => acc + s.ttftMs, 0);
     const sumSpeed = samples.reduce((acc, s) => acc + s.charsPerSec, 0);

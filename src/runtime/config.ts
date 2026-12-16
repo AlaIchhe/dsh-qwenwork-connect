@@ -344,13 +344,16 @@ function resolveField(spec: FieldSpec, raw: unknown): number | boolean | string 
 export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   const rec = asPlainRecord(raw);
 
-  const rawSites = Array.isArray(rec.enabledSites) ? rec.enabledSites : SITE_IDS;
-  const parsedSites: SiteId[] = [];
-  for (const item of rawSites) {
-    const id = parseSiteId(item);
-    if (id !== undefined && !parsedSites.includes(id)) parsedSites.push(id);
+  const rawSites = rec.enabledSites;
+  const enabledSites: SiteId[] = [];
+  if (Array.isArray(rawSites)) {
+    for (const item of rawSites) {
+      const id = parseSiteId(item);
+      if (id !== undefined && !enabledSites.includes(id)) enabledSites.push(id);
+    }
+  } else {
+    enabledSites.push(...SITE_IDS);
   }
-  const enabledSites: readonly SiteId[] = parsedSites.length > 0 ? parsedSites : [...SITE_IDS];
 
   const disabledModels: Record<string, readonly string[]> = {};
   const rawDisabled = asPlainRecord(rec[PREFS_CONFIG_FIELD]);

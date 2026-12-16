@@ -2,6 +2,30 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.2.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.2...v3.2.0)
+
+### 界面与交互
+
+- **模型开关改为乐观更新**：设置页「模型」中勾选或取消模型立即生效，不再等待保存请求返回，也不会在保存期间禁用整组开关。写入请求按顺序合并最新目标状态，失败时自动回滚并显示错误。
+- **移除“至少保留一个启用模型”限制**：客户端与宿主路由不再阻止停用最后一个模型；`enabledSites: []` 现在也真正表示不启用任何站点。停用模型只是从模型选择器中隐藏，可在设置页随时重新启用。
+- **停用模型不再拒绝旧会话请求**：移除适配器的 `isDisabled` 检查；已选中被停用模型的旧会话会继续请求原模型，行为与 `dsh-antigravity-acp` 一致。
+
+### 模型目录与兼容
+
+- **对齐 QwenWork 客户端目录解析**：`chat-modes-v2` 解析允许 `schema_version` 变化并以 v2 语义解析，接受空模型目录，未知协议字段回退到 `openai/chat-completions`；仍跳过上游停用、无效与重复条目。
+- **凭据与附件错误不再静默吞掉**：`hasCredential()` 传播凭据存储错误，图片/文件路径解析传播附件错误，便于在设置页与模型选择器中看到真实故障。
+
+### 工程与清理
+
+- 删除 `FileCredentialStore` 的符号链接/硬链接拒绝检查及对应错误码，与 DSH 本地凭据存储的信任模型保持一致。
+- 精简 SSE 解析、性能统计、附件服务能力探测及 Cordis/Node 必然存在方法上的多余防御式判断；同步更新相关文档与测试。
+
+## [v3.1.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.1...v3.1.2)
+
+### 界面与适配
+
+- **适配 `dsh-provider-ui@^1.1.2`**：升级客户端 UI 组件库至 `1.1.2`。恢复输入框配额胶囊（`ComposerQuotaPill`）内置迷你进度条展示（在额度有效时按 `percent` 自动渲染，未登录/不可用时自动隐藏），同步获得 `Field` 与浮层组件无障碍标签修复；补充组件测试校验胶囊内进度条渲染与未登录隐藏行为。
+
 ## [v3.1.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.0...v3.1.1)
 
 ### 界面与适配

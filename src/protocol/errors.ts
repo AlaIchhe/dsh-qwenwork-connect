@@ -30,7 +30,6 @@ export const QwenErrorCode = Object.freeze({
   SCHEMA_INVALID: 'SCHEMA_INVALID',
   TLS_CERTIFICATE: 'TLS_CERTIFICATE',
   SSE_OVERFLOW: 'SSE_OVERFLOW',
-  CREDENTIAL_UNSAFE_FILE: 'CREDENTIAL_UNSAFE_FILE',
   LOGIN_TIMEOUT: 'LOGIN_TIMEOUT',
 } as const);
 
@@ -90,8 +89,6 @@ function defaultRecovery(code: QwenErrorCodeValue): string {
       return '请配置 vpc.caCertPath 指定企业根证书，或在受控内网显式开启 vpc.insecureTls。';
     case QwenErrorCode.SSE_OVERFLOW:
       return '上游单个 SSE 事件超过 8 MiB 上限，请减少单次图片体积或拆分请求。';
-    case QwenErrorCode.CREDENTIAL_UNSAFE_FILE:
-      return '凭据文件不得为符号链接或硬链接，请移除后重新登录。';
     case QwenErrorCode.LOGIN_TIMEOUT:
       return '浏览器授权已超时，请重新发起登录。';
     default:

@@ -35,7 +35,7 @@ test('FileCredentialStore reports a failed mutation once and resumes queued upda
   await new Promise((resolve) => setImmediate(resolve));
 });
 
-test('FileCredentialStore rejects symlink and hardlink credential files', async () => {
+test('FileCredentialStore reads credentials through symlink or hardlink paths', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qw-cred-test-'));
   try {
     const target = path.join(dir, 'real.json');
@@ -52,23 +52,14 @@ test('FileCredentialStore rejects symlink and hardlink credential files', async 
       'cn',
     );
     await store.write('cn', cred);
-    const loaded = await store.read('cn');
-    assert.equal(loaded?.user.id, 'u1');
+    assert.equal((await store.read('cn'))?.user.id, 'u1');
 
     await fs.symlink(target, symlinkPath);
-    const symStore = new FileCredentialStore({ pathForSite: () => symlinkPath });
-    await assert.rejects(
-      () => symStore.read('cn'),
-      (err: unknown) =>
-        err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
-    );
-
     await fs.link(target, hardlinkPath);
-    await assert.rejects(
-      () => store.read('cn'),
-      (err: unknown) =>
-        err instanceof QwenError && err.code === QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
-    );
+    const symStore = new FileCredentialStore({ pathForSite: () => symlinkPath });
+    const hardStore = new FileCredentialStore({ pathForSite: () => hardlinkPath });
+    assert.equal((await symStore.read('cn'))?.user.id, 'u1');
+    assert.equal((await hardStore.read('cn'))?.user.id, 'u1');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

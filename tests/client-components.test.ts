@@ -71,6 +71,7 @@ const {
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
   LOGIN_PAT_PATH,
+  MODELS_TOGGLE_PATH,
   PING_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
@@ -356,15 +357,21 @@ test('SettingsSection renders read-only data policy with a single status tag and
 
 test('ComposerCredits hides for unrelated providers and renders formatted balance for QwenWork', async (t) => {
   const { container, root } = setupDom(t);
-  t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    if (String(url).includes('site=intl')) {
+      return Response.json({
+        siteId: 'intl',
+        status: 'signed-out',
+      });
+    }
+    return Response.json({
       siteId: 'cn',
       status: 'signed-in',
       tierName: 'Enterprise',
       remaining: 1500,
       total: 2000,
-    }),
-  );
+    });
+  });
 
   // Unrelated provider -> renders nothing
   await act(async () => {
@@ -395,11 +402,31 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
   });
   assert.match(container.textContent ?? '', /China \(\.cn\)/);
   assert.match(container.textContent ?? '', /1,500/);
+  // dsh-provider-ui@1.1.2 renders an inline mini progress bar derived from `percent` inside the pill.
+  const miniBars = container.querySelectorAll('.dp2-quota-pill-bars .dp2-quota-mini-bar');
+  assert.equal(miniBars.length, 1);
+  const miniFill = miniBars[0]?.querySelector('.dp2-quota-mini-fill');
+  assert.match(miniFill?.getAttribute('style') ?? '', /width:\s*75%/);
+
+  // Signed-out / unavailable state omits the inline progress bar.
+  await act(async () => {
+    root.render(
+      React.createElement(ComposerCredits, {
+        t: translateEn,
+        useProjection: () => ({ next: { provider: 'qwenwork-intl' } }),
+        initialState: {
+          siteId: 'intl',
+          status: 'signed-out',
+        },
+      }),
+    );
+  });
+  assert.equal(container.querySelectorAll('.dp2-quota-pill-bars').length, 0);
 });
 
 test('ModelsSection adapts to ModelList, prevents disabling the last enabled model, and toggles enabled models', async (t) => {
   const { container, root } = setupDom(t);
-  const toggled: string[] = [];
+  const toggled: Array<{ id: string; enabled: boolean }> = [];
 
   await act(async () => {
     root.render(
@@ -423,9 +450,8 @@ test('ModelsSection adapts to ModelList, prevents disabling the last enabled mod
             contextWindow: 200_000,
           },
         ],
-        busy: false,
-        onToggle: (model: { id: string }) => {
-          toggled.push(model.id);
+        onToggle: (model: { id: string }, enabled: boolean) => {
+          toggled.push({ id: model.id, enabled });
         },
         t: translateEn,
       }),
@@ -434,7 +460,7 @@ test('ModelsSection adapts to ModelList, prevents disabling the last enabled mod
 
   const switches = Array.from(container.querySelectorAll('button[role="switch"]'));
   assert.equal(switches.length, 2);
-  assert.equal(switches[0]?.hasAttribute('disabled'), true);
+  assert.equal(switches[0]?.hasAttribute('disabled'), false);
   assert.equal(switches[1]?.hasAttribute('disabled'), false);
   // Protocol wire format tags and internal chat-modes-v2 hints are omitted from user-facing model rows.
   assert.doesNotMatch(container.textContent ?? '', /Anthropic|OpenAI|chat-modes-v2/);
@@ -446,7 +472,102 @@ test('ModelsSection adapts to ModelList, prevents disabling the last enabled mod
   await act(async () => {
     (switches[1] as unknown as { click(): void }).click();
   });
-  assert.deepEqual(toggled, ['flash']);
+  assert.deepEqual(toggled, [{ id: 'flash', enabled: true }]);
+});
+
+test('PluginCard applies model switches optimistically and rolls back when saving fails', async (t) => {
+  const { container, root } = setupDom(t);
+  const toggleCalls: Array<{ body: unknown; respond: (response: Response) => void }> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.startsWith(MODELS_TOGGLE_PATH)) {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      return await new Promise<Response>((resolve) => {
+        toggleCalls.push({ body, respond: resolve });
+      });
+    }
+    if (u.startsWith(STATUS_PATH)) {
+      return Response.json({
+        provider: 'qwenwork',
+        siteId: 'cn',
+        siteLabel: 'China',
+        gateway: '',
+        status: 'signed-in',
+        models: [
+          {
+            id: 'qwen4-max',
+            name: 'Qwen4-Max',
+            format: 'anthropic/messages',
+            enabled: true,
+            description: '',
+            contextWindow: 1_000_000,
+            supportsImages: true,
+            rate: null,
+          },
+          {
+            id: 'flash',
+            name: 'Flash',
+            format: 'openai/chat-completions',
+            enabled: false,
+            description: '',
+            contextWindow: 200_000,
+            supportsImages: false,
+            rate: null,
+          },
+        ],
+      });
+    }
+    return Response.json({});
+  });
+
+  await act(async () => {
+    root.render(React.createElement(PluginCard, { t: translateEn }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  const modelsTab = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === 'Models',
+  );
+  assert.ok(modelsTab, 'expected Models tab');
+  await act(async () => {
+    modelsTab.click();
+  });
+
+  const flashSwitch = () => container.querySelector('button[role="switch"][aria-label="Flash"]');
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'false');
+
+  // The switch flips immediately while the save request is still pending.
+  await act(async () => {
+    (flashSwitch() as unknown as { click(): void }).click();
+  });
+  assert.equal(toggleCalls.length, 1);
+  assert.deepEqual(toggleCalls[0]?.body, { model: 'flash', enabled: true });
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'true');
+
+  await act(async () => {
+    toggleCalls[0]?.respond(
+      Response.json({ ok: true, siteId: 'cn', model: 'flash', enabled: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'true');
+
+  // Disabling is immediate too, and a rejected save rolls the switch back.
+  await act(async () => {
+    (flashSwitch() as unknown as { click(): void }).click();
+  });
+  assert.equal(toggleCalls.length, 2);
+  assert.deepEqual(toggleCalls[1]?.body, { model: 'flash', enabled: false });
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'false');
+
+  await act(async () => {
+    toggleCalls[1]?.respond(
+      Response.json({ error: 'toggle-failed', hint: 'nope' }, { status: 400 }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'true');
+  assert.match(container.textContent ?? '', /Failed to save the model switch: nope/);
 });
 
 test('QuotaBar renders QuotaProgressBar and SegmentedQuotaBar for wallet buckets', async (t) => {
