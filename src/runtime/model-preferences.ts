@@ -53,18 +53,6 @@ export function catalogForCard(
   });
 }
 
-export function wouldLeaveNone(
-  catalog: readonly ModelCatalogEntry[],
-  disabled: readonly string[],
-  modelId: string,
-  enabled: boolean,
-): boolean {
-  if (enabled) return false;
-  const off = new Set(disabled);
-  off.add(modelId);
-  return catalog.length > 0 && catalog.every((entry) => off.has(entry.id));
-}
-
 export function nextRawConfig(
   current: Record<string, unknown>,
   siteId: SiteId,

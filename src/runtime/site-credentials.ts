@@ -74,12 +74,8 @@ export class SiteCredentials {
   }
 
   async hasCredential(): Promise<boolean> {
-    try {
-      const cred = await this.store.read(this.siteId);
-      return cred !== undefined && cred.token !== '';
-    } catch {
-      return false;
-    }
+    const cred = await this.store.read(this.siteId);
+    return cred !== undefined && cred.token !== '';
   }
 
   async getValidCredential(

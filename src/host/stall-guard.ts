@@ -116,7 +116,7 @@ export function installStallGuard(
     readonly logger?: LoggerLike;
   },
 ): () => void {
-  const registry = ctx.get?.<NonNullable<HostContext['sessionProjections']>>('sessionProjections');
+  const registry = ctx.get<NonNullable<HostContext['sessionProjections']>>('sessionProjections');
   if (registry === undefined) return () => undefined;
 
   const ownedProviders = new Set(options.providers);

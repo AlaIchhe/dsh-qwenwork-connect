@@ -7,7 +7,7 @@ import {
   SettingsTabs,
   Stack,
 } from 'dsh-provider-ui';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   type CardModelItem,
   type DataPolicyState,
@@ -144,13 +144,90 @@ function SitePanel(props: {
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [identitiesBusy, setIdentitiesBusy] = useState(false);
-  const [toggleBusy, setToggleBusy] = useState(false);
   const [toggleError, setToggleError] = useState<string | null>(null);
+  const [modelOverrides, setModelOverrides] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map(),
+  );
+  const overridesRef = useRef(modelOverrides);
+  const flushingTogglesRef = useRef(false);
 
   const state = useSiteStatus(activeSite, true, {
     initialState: props.initialState,
     errorPrefix: t('requestFailed'),
   });
+
+  const applyOverrides = useCallback((next: ReadonlyMap<string, boolean>) => {
+    overridesRef.current = next;
+    setModelOverrides(next);
+  }, []);
+
+  const models = useMemo(() => {
+    const base = state?.models ?? [];
+    if (modelOverrides.size === 0) return base;
+    return base.map((model) => {
+      const override = modelOverrides.get(model.id);
+      return override === undefined || override === (model.enabled !== false)
+        ? model
+        : { ...model, enabled: override };
+    });
+  }, [state?.models, modelOverrides]);
+
+  // Apply each switch flip to the UI before the write settles; writes are serialized
+  // and coalesced so rapid toggles keep the latest desired state and roll back on failure.
+  const flushModelToggles = useCallback(async () => {
+    if (flushingTogglesRef.current) return;
+    flushingTogglesRef.current = true;
+    try {
+      while (actions.isMounted() && overridesRef.current.size > 0) {
+        const entry = overridesRef.current.entries().next().value;
+        if (entry === undefined) break;
+        const [modelId, enabled] = entry;
+        const { signal, release } = actions.nextSignal();
+        try {
+          await requestJson(MODELS_TOGGLE_PATH, {
+            siteId: activeSite,
+            body: { model: modelId, enabled },
+            signal,
+          });
+        } catch (error) {
+          release();
+          if (signal.aborted) return;
+          // Drop the failed optimistic flip so the UI returns to the confirmed state.
+          const next = new Map(overridesRef.current);
+          next.delete(modelId);
+          applyOverrides(next);
+          setToggleError(`${t('toggleFailed')}: ${errorMessage(error)}`);
+          continue;
+        }
+        release();
+        if (signal.aborted || !actions.isMounted()) return;
+        patchSiteStatus(activeSite, (prev) => {
+          if (!prev?.models) return prev;
+          return {
+            ...prev,
+            models: prev.models.map((item) => (item.id === modelId ? { ...item, enabled } : item)),
+          };
+        });
+        // Keep a newer desired value for the same model so the loop sends it next.
+        if (overridesRef.current.get(modelId) === enabled) {
+          const next = new Map(overridesRef.current);
+          next.delete(modelId);
+          applyOverrides(next);
+        }
+        setToggleError(null);
+      }
+    } finally {
+      flushingTogglesRef.current = false;
+    }
+  }, [actions, activeSite, applyOverrides, t]);
+
+  const handleToggleModel = (model: CardModelItem, enabled: boolean) => {
+    setToggleError(null);
+    const next = new Map(overridesRef.current);
+    next.set(model.id, enabled);
+    applyOverrides(next);
+    void flushModelToggles();
+  };
 
   const refreshStatus = useCallback(
     () => fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') }),
@@ -166,40 +243,6 @@ function SitePanel(props: {
       if (actions.isMounted()) setRefreshBusy(false);
     }
   }, [refreshBusy, refreshStatus, actions]);
-
-  const handleToggleModel = async (model: CardModelItem) => {
-    if (toggleBusy) return;
-    const nextEnabled = model.enabled === false;
-    setToggleBusy(true);
-    setToggleError(null);
-    const { signal, release } = actions.nextSignal();
-    try {
-      await requestJson(MODELS_TOGGLE_PATH, {
-        siteId: activeSite,
-        body: { model: model.id, enabled: nextEnabled },
-        signal,
-      });
-      if (signal.aborted) return;
-      patchSiteStatus(
-        activeSite,
-        (prev) => {
-          if (!prev?.models) return prev;
-          return {
-            ...prev,
-            models: prev.models.map((m) =>
-              m.id === model.id ? { ...m, enabled: nextEnabled } : m,
-            ),
-          };
-        },
-        'force',
-      );
-    } catch (error) {
-      if (!signal.aborted) setToggleError(`${t('toggleFailed')}: ${errorMessage(error)}`);
-    } finally {
-      release();
-      if (actions.isMounted()) setToggleBusy(false);
-    }
-  };
 
   const handleSettingsSaved = (nextSettings: PluginSettingsSnapshot) => {
     const contextChanged = state?.settings?.contextWindowTier !== nextSettings.contextWindowTier;
@@ -252,15 +295,12 @@ function SitePanel(props: {
         <Caption>{t('loading')}</Caption>
       ) : (
         <ModelsSection
-          models={state.models ?? []}
-          busy={toggleBusy}
+          models={models}
           refreshing={refreshBusy}
           onRefresh={() => {
             void handleRefresh();
           }}
-          onToggle={(model) => {
-            void handleToggleModel(model);
-          }}
+          onToggle={handleToggleModel}
           t={t}
         />
       )}

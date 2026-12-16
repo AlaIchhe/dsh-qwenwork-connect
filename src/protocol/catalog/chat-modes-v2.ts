@@ -17,7 +17,7 @@ import {
 import { DEFAULT_CONTEXT_WINDOW, type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
-import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
+import { asNonEmptyString, isRecord } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 
 export const CHAT_MODES_V2_PATH = '/api/desktop/chat-modes';
@@ -130,9 +130,9 @@ function declaresGeminiProtocol(raw: Record<string, unknown>): boolean {
   return declared === 'gemini' || declared === 'gemini-generate-content';
 }
 
-function resolveModelProtocol(raw: Record<string, unknown>): ApiProtocol | undefined {
+function resolveModelProtocol(raw: Record<string, unknown>): ApiProtocol {
   if (declaresGeminiProtocol(raw)) return 'gemini';
-  return isApiProtocol(raw.format) ? raw.format : undefined;
+  return isApiProtocol(raw.format) ? raw.format : 'openai/chat-completions';
 }
 
 function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
@@ -143,12 +143,6 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
   if (id === null) return null;
 
   const format = resolveModelProtocol(raw);
-  if (format === undefined) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      `chat-modes-v2 模型 "${id}" 包含不支持的协议格式: ${JSON.stringify(raw.protocol ?? raw.default_protocol ?? raw.format)}`,
-    );
-  }
 
   const i18n = isRecord(raw.i18n) ? raw.i18n : null;
   const shortName =
@@ -222,8 +216,8 @@ function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRoute
     if (!isRecord(item)) continue;
     const key = asNonEmptyString(item.key);
     if (declaresGeminiProtocol(item)) continue;
-    const format = item.format;
-    if (key === null || !isApiProtocol(format)) continue;
+    if (key === null) continue;
+    const format = resolveModelProtocol(item);
     const overrides = item.request_overrides ?? item.requestOverrides;
     routes[purpose] = {
       key,
@@ -241,13 +235,6 @@ export function parseChatModesV2Payload(
   if (!isRecord(payload)) {
     throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, 'chat-modes-v2 响应不是 JSON 对象。');
   }
-  const schemaVersion = asFiniteNumber(payload.schema_version ?? payload.schemaVersion);
-  if (schemaVersion !== CHAT_MODES_V2_SCHEMA_VERSION) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      `chat-modes-v2 响应 schema_version 不匹配：期望 ${CHAT_MODES_V2_SCHEMA_VERSION}，实际 ${String(schemaVersion)}`,
-    );
-  }
   if (!Array.isArray(payload.catalog)) {
     throw new QwenError(
       QwenErrorCode.CATALOG_SCHEMA_INVALID,
@@ -263,12 +250,8 @@ export function parseChatModesV2Payload(
     seen.add(entry.id);
     models.push(entry);
   }
-  if (models.length === 0) {
-    throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, 'chat-modes-v2 未返回任何可用模型。');
-  }
-
   return {
-    schemaVersion,
+    schemaVersion: CHAT_MODES_V2_SCHEMA_VERSION,
     models,
     subtaskRouting: parseSubtaskRouting(payload.subtask_routing ?? payload.subtaskRouting),
     fetchedAt: opts.fetchedAt ?? Date.now(),

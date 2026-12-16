@@ -37,7 +37,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
   const readPlainConfig = () => unwrapVolatileConfig(config);
 
   const credentialStore = new DshCredentialStore(() =>
-    ctx.get?.<OptionalCredentialsService>('credentials'),
+    ctx.get<OptionalCredentialsService>('credentials'),
   );
   const tracer = new DebugTracer(() => readPluginConfig(config).debugTrace);
 
@@ -51,7 +51,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
       if (siteId !== undefined) {
         const provider = runtimes.get(siteId)?.site.provider;
         if (provider !== undefined) {
-          ctx.emit?.('llm/models-updated', provider);
+          ctx.emit('llm/models-updated', provider);
         }
       }
     } catch (error) {
@@ -61,7 +61,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
 
   const settingsNs = ctx.fiber?.entry?.options?.id ?? name;
   let skipInitialCredentialsReady =
-    ctx.get?.<OptionalCredentialsService>('credentials') !== undefined;
+    ctx.get<OptionalCredentialsService>('credentials') !== undefined;
 
   const runtimes = new Map<SiteId, SiteRuntime>();
   for (const siteId of initialConfig.enabledSites) {
@@ -105,11 +105,8 @@ export function apply(ctx: HostContext, config?: unknown): void {
     try {
       const adapter = new QwenWorkLlmAdapter({
         runtimes,
-        getAttachments: () => {
-          const svc = ctx.get?.<OptionalAttachmentsService>('attachments');
-          return svc !== undefined && typeof svc.readImageRequest === 'function' ? svc : undefined;
-        },
-        getFs: () => ctx.get?.<OptionalFsService>('fs'),
+        getAttachments: () => ctx.get<OptionalAttachmentsService>('attachments'),
+        getFs: () => ctx.get<OptionalFsService>('fs'),
         tracer,
       });
 

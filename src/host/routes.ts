@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isQwenError, redactSecrets } from '../protocol/errors.js';
-import { disabledForSite, nextRawConfig, wouldLeaveNone } from '../runtime/model-preferences.js';
+import { nextRawConfig } from '../runtime/model-preferences.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
   DATA_POLICY_PATH,
@@ -39,7 +39,7 @@ const READ_BODY_TIMEOUT_MS = 10_000;
 /** Throw from the editor callback so an invalid candidate is never committed. */
 class InvalidConfigChange extends Error {
   constructor(
-    readonly code: 'invalid-settings' | 'last-model',
+    readonly code: 'invalid-settings',
     hint: string,
   ) {
     super(hint);
@@ -382,7 +382,7 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       path: MODELS_TOGGLE_PATH,
       requiresSite: true,
       handlers: {
-        POST: async ({ req, res, siteId, runtime, signal, editConfig }) => {
+        POST: async ({ req, res, siteId, signal, editConfig }) => {
           try {
             const body = await readJsonBody(req, signal);
             const model = typeof body.model === 'string' ? body.model.trim() : '';
@@ -394,14 +394,7 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               });
               return;
             }
-            await editConfig((cur) => {
-              if (
-                wouldLeaveNone(runtime!.allModels(), disabledForSite(cur, siteId), model, enabled)
-              ) {
-                throw new InvalidConfigChange('last-model', '至少保留一个启用模型。');
-              }
-              return nextRawConfig(cur, siteId, model, enabled);
-            });
+            await editConfig((cur) => nextRawConfig(cur, siteId, model, enabled));
             deps.onModelsChanged?.(siteId);
             sendJson(res, 200, { ok: true, siteId, model, enabled });
           } catch (error) {
@@ -433,7 +426,7 @@ export function createPluginRoutesHandler(
   const editConfig = async (
     change: (current: Record<string, unknown>) => Record<string, unknown>,
   ): Promise<void> => {
-    const editor = deps.rootCtx.get?.<OptionalConfigEditorService>('configEditor');
+    const editor = deps.rootCtx.get<OptionalConfigEditorService>('configEditor');
     const entry = deps.rootCtx.fiber?.entry;
     if (editor === undefined || entry === undefined) {
       throw new Error('DSH configEditor 服务不可用，无法持久化配置。');
@@ -480,7 +473,7 @@ export function createPluginRoutesHandler(
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
-    res.on?.('close', onClose);
+    res.on('close', onClose);
 
     try {
       await handler({
@@ -497,13 +490,13 @@ export function createPluginRoutesHandler(
       deps.logger?.warn?.('dsh-qwenwork-connect: route handler failed', pathname, error);
       sendJson(res, 500, { error: 'internal-error', hint: redactSecrets(error, 200) });
     } finally {
-      res.off?.('close', onClose);
+      res.off('close', onClose);
     }
   };
 }
 
 export function registerPluginRoutes(webCtx: HostContext, deps: PluginRoutesDeps): void {
-  const webServer = webCtx.get?.<OptionalWebServer>('webServer') ?? webCtx.webServer;
+  const webServer = webCtx.get<OptionalWebServer>('webServer') ?? webCtx.webServer;
   if (webServer === undefined) return;
   const handler = createPluginRoutesHandler(deps);
   const dispose = webServer.register({

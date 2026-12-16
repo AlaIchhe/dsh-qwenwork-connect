@@ -33,23 +33,16 @@ export class SseParser {
   private readonly decoder = new TextDecoder('utf-8');
   done = false;
 
-  push(chunk: string | Uint8Array | null | undefined): SseEvent[] {
+  push(chunk: string | Uint8Array): SseEvent[] {
     if (this.done) return [];
-    if (chunk !== undefined && chunk !== null && chunk !== '') {
-      this.buffer +=
-        typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true });
-    }
+    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true });
     return this.drain(false);
   }
 
   flush(): SseEvent[] {
     if (this.done) return [];
-    try {
-      const tail = this.decoder.decode();
-      if (tail !== '') this.buffer += tail;
-    } catch {
-      /* already flushed */
-    }
+    const tail = this.decoder.decode();
+    if (tail !== '') this.buffer += tail;
     return this.drain(true);
   }
 

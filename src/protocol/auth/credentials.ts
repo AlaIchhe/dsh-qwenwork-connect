@@ -1,6 +1,6 @@
 /**
  * Credential domain model, JWT parsing, identity scope key derivation,
- * and symlink/hardlink-hardened FileCredentialStore.
+ * and FileCredentialStore.
  */
 
 import crypto from 'node:crypto';
@@ -66,19 +66,6 @@ export function resolveSiteCredentialPath(
   return path.join(homeDir, '.dsh', site.credentialFile);
 }
 
-/**
- * Guard against symlink or hardlink substitution before reading local secret files.
- */
-async function assertRegularSingleLinkFile(filePath: string): Promise<void> {
-  const stat = await fs.lstat(filePath);
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
-    throw new QwenError(
-      QwenErrorCode.CREDENTIAL_UNSAFE_FILE,
-      `拒绝读取不安全的凭据文件（必须为普通单链接文件）：${path.basename(filePath)}`,
-    );
-  }
-}
-
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -95,7 +82,6 @@ export async function getOrCreateMachineId(
   filePath = path.join(os.homedir(), '.dsh', 'qwenwork-machine-id'),
 ): Promise<string> {
   try {
-    await assertRegularSingleLinkFile(filePath);
     const existing = (await fs.readFile(filePath, 'utf8')).trim();
     if (existing.length > 0) return existing;
   } catch (error) {
@@ -266,14 +252,13 @@ export class FileCredentialStore implements CredentialStore {
 
   async read(siteId: SiteId): Promise<StoredCredential | undefined> {
     const filePath = this.pathForSite(siteId);
+    let raw: string;
     try {
-      await assertRegularSingleLinkFile(filePath);
+      raw = await fs.readFile(filePath, 'utf8');
     } catch (error) {
       if (isEnoent(error)) return undefined;
       throw error;
     }
-
-    const raw = await fs.readFile(filePath, 'utf8');
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
