@@ -22,6 +22,7 @@ function adapterFor(
   events: Iterable<DriverStreamEvent> | AsyncIterable<DriverStreamEvent>,
   attachments?: unknown,
   response = new Response(''),
+  disabledModels: readonly string[] = [],
 ) {
   const entry = {
     id: baseOptions.model,
@@ -38,9 +39,9 @@ function adapterFor(
     config: () => readPluginConfig({ generation: { contextWindowTier: 400_000 } }),
     hasCredential: async () => true,
     hasCatalogLoaded: () => true,
-    visibleModels: () => [entry],
+    visibleModels: () => (disabledModels.includes(entry.id) ? [] : [entry]),
     findModel: () => entry,
-    disabledModels: () => [],
+    disabledModels: () => [...disabledModels],
     openModelStream: async () => ({ response, events }),
     recordPerf() {},
   } as unknown as SiteRuntime;
@@ -53,6 +54,12 @@ function adapterFor(
 test('a repeated image is loaded once but charged once per occurrence against the request cap', async () => {
   let reads = 0;
   const adapter = adapterFor([], {
+    imageHostPath() {
+      return undefined;
+    },
+    fileHostPath() {
+      return undefined;
+    },
     async readImageRequest() {
       reads += 1;
       return { data: new Uint8Array(3), mediaType: 'image/png', bytes: 3, width: 1, height: 1 };
@@ -67,6 +74,21 @@ test('a repeated image is loaded once but charged once per occurrence against th
     code: 'IMAGE_OFFLOAD_REQUIRED',
   });
   assert.equal(reads, 1);
+});
+
+test('disabled models remain routable for existing sessions after leaving the advertised catalog', async () => {
+  const adapter = adapterFor(
+    [
+      { kind: 'text-delta', text: 'ok' },
+      { kind: 'finish', reason: 'stop' },
+    ],
+    undefined,
+    new Response(''),
+    ['fixture'],
+  );
+  assert.deepEqual(await adapter.listModels(baseOptions.provider), []);
+  const chunks = await Array.fromAsync(adapter.stream(baseOptions));
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'ok'));
 });
 
 test('adapter uses the selected context tier consistently and respects pre-cancellation', async () => {
@@ -299,7 +321,6 @@ test('adapter paces per target bucket, isolates 429 cooldowns, honors aliases, a
     hasCatalogLoaded: () => true,
     visibleModels: () => [...models.values()],
     findModel: (id: string) => models.get(id),
-    disabledModels: () => [],
     openModelStream: async ({ input }: { input: { model: string } }) => {
       stamps.push({ model: input.model, at: Date.now() });
       if (input.model === 'flash' && ++flashCalls === 1) {

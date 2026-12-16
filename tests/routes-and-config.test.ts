@@ -54,6 +54,8 @@ function mockRes() {
       if (chunk !== undefined) raw += String(chunk);
       ended = true;
     },
+    on() {},
+    off() {},
     result() {
       return { status, headers, json: raw ? (JSON.parse(raw) as Record<string, unknown>) : null };
     },
@@ -244,23 +246,21 @@ test('serialized edits validate against the latest candidate, not a stale live c
   };
 
   assert.equal((await post(MODELS_TOGGLE_PATH, { model: 'a', enabled: false })).status, 200);
-  const last = await post(MODELS_TOGGLE_PATH, { model: 'b', enabled: false });
-  assert.equal(last.status, 400);
-  assert.equal(last.json?.error, 'last-model');
-  assert.deepEqual(persisted.disabledModels, { cn: ['a'], intl: ['other'] });
+  assert.equal((await post(MODELS_TOGGLE_PATH, { model: 'b', enabled: false })).status, 200);
+  assert.deepEqual(persisted.disabledModels, { cn: ['a', 'b'], intl: ['other'] });
   assert.equal((await post(SETTINGS_PATH, { imageMaxPerImageMiB: 10 })).status, 200);
   const over = await post(SETTINGS_PATH, { imageMaxTotalMiB: 5 });
   assert.equal(over.status, 400);
   assert.equal(over.json?.error, 'invalid-settings');
   assert.deepEqual(persisted.images, { maxPerImageBytes: 10 * 1024 * 1024 });
-  assert.deepEqual(notices, ['cn']);
+  assert.deepEqual(notices, ['cn', 'cn']);
 
   const updated = await post(SETTINGS_PATH, { contextWindowTier: 400_000 });
   const updatedSettings = updated.json?.settings as Record<string, unknown>;
   assert.equal(updatedSettings.maxOutputTokens, 8000);
   assert.equal(updatedSettings.contextWindowTier, 400_000);
   await post(SETTINGS_PATH, { contextWindowTier: 400_000 });
-  assert.deepEqual(notices, ['cn', 'cn']);
+  assert.deepEqual(notices, ['cn', 'cn', 'cn']);
 });
 
 test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } references', async () => {
@@ -290,6 +290,8 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
   };
 
   const parsed = readPluginConfig(liveConfig);
+  assert.deepEqual(readPluginConfig({ enabledSites: [] }).enabledSites, []);
+  assert.deepEqual(readPluginConfig({}).enabledSites, ['cn', 'intl']);
   assert.deepEqual(parsed.disabledModels, { cn: ['pro'] });
   assert.equal(parsed.generation.maxOutputTokens, 65_536);
   assert.equal(parsed.timeouts.headerMs, 120_000);

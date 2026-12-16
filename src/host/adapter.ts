@@ -74,7 +74,6 @@ interface ResolvedCallContext {
   readonly runtime: SiteRuntime;
   readonly entry: ModelCatalogEntry;
   readonly resolvedModel: LlmResolvedModelInfo;
-  readonly isDisabled: boolean;
   readonly defaultEffort?: ReasoningEffort;
 }
 
@@ -280,7 +279,6 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     }
 
     const cfg = runtime.config();
-    const isDisabled = runtime.disabledModels().includes(entry.id);
     const configuredMaxOutputTokens = cfg.generation.maxOutputTokens;
     const defaultMaxTokens =
       configuredMaxOutputTokens > 0 ? configuredMaxOutputTokens : entry.maxTokens;
@@ -314,7 +312,6 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       runtime,
       entry,
       resolvedModel,
-      isDisabled,
       defaultEffort: reasoningOptions?.defaultEffort,
     };
   }
@@ -324,14 +321,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     ctx: ResolvedCallContext,
   ): AsyncIterable<StreamChunk> {
     let startedAt = Date.now();
-    const { runtime, entry, isDisabled } = ctx;
-
-    if (isDisabled) {
-      throw new LlmError(
-        `模型 ${entry.id} 已被停用，请在「插件 → 千问办公」卡片中重新启用，或改选其它模型。`,
-        'INVALID_REQUEST',
-      );
-    }
+    const { runtime, entry } = ctx;
 
     checkAbort(options.signal);
 

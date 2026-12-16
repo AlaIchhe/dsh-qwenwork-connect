@@ -5,20 +5,16 @@ import type { TranslateFn } from '../i18n.js';
 
 export function ModelsSection(props: {
   readonly models: readonly CardModelItem[];
-  readonly busy: boolean;
   readonly refreshing?: boolean;
   readonly onRefresh?: () => void;
-  readonly onToggle: (model: CardModelItem) => void;
+  readonly onToggle: (model: CardModelItem, enabled: boolean) => void;
   readonly t: TranslateFn;
 }) {
-  const { models, busy, refreshing, onRefresh, onToggle, t } = props;
+  const { models, refreshing, onRefresh, onToggle, t } = props;
   const enabledIds = models.filter((m) => m.enabled !== false).map((m) => m.id);
-  const enabledCount = enabledIds.length;
   const byId = new Map(models.map((m) => [m.id, m]));
 
   const items: ModelItem[] = models.map((model) => {
-    const enabled = model.enabled !== false;
-    const canToggle = !enabled || enabledCount > 1;
     const tags: ModelTagSpec[] = [];
     if (model.promotionBadge) tags.push({ label: model.promotionBadge, tone: 'ok' });
     if (model.isDefault) tags.push({ label: t('badgeDefault'), tone: 'brand' });
@@ -29,7 +25,6 @@ export function ModelsSection(props: {
       name: model.name,
       meta: specs !== '' ? specs : undefined,
       tags: tags.length > 0 ? tags : undefined,
-      disabled: !canToggle || busy,
     };
   });
 
@@ -46,9 +41,9 @@ export function ModelsSection(props: {
       refreshLabel={t('refresh')}
       refreshingLabel={t('refreshing')}
       clearLabel={t('clear')}
-      onToggle={(id) => {
+      onToggle={(id, enabled) => {
         const target = byId.get(id);
-        if (target && !busy) onToggle(target);
+        if (target) onToggle(target, enabled);
       }}
     />
   );

@@ -114,18 +114,28 @@ test('parseChatModesV2Payload parses models, thinking_policy, promotion, and sub
   assert.equal(snapshot.subtaskRouting.session_title?.format, 'openai/chat-completions');
 });
 
-test('parseChatModesV2Payload strictly rejects wrong schema_version or unknown format', () => {
-  assert.throws(
-    () => parseChatModesV2Payload({ schema_version: 1, catalog: [] }),
-    (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
+test('parseChatModesV2Payload tolerates schema version changes, unknown protocols, and empty catalogs', () => {
+  const snapshot = parseChatModesV2Payload({
+    schema_version: 1,
+    catalog: [
+      { key: 'weird', enable: true, format: 'legacy/cosy' },
+      { key: 'known', enable: true, format: 'openai/chat-completions' },
+    ],
+  });
+  assert.equal(snapshot.schemaVersion, 2);
+  assert.deepEqual(
+    snapshot.models.map((model) => [model.id, model.format]),
+    [
+      ['weird', 'openai/chat-completions'],
+      ['known', 'openai/chat-completions'],
+    ],
   );
 
+  const empty = parseChatModesV2Payload({ schema_version: 2, catalog: [] });
+  assert.equal(empty.models.length, 0);
+
   assert.throws(
-    () =>
-      parseChatModesV2Payload({
-        schema_version: 2,
-        catalog: [{ key: 'weird', enable: true, format: 'legacy/cosy' }],
-      }),
+    () => parseChatModesV2Payload({ schema_version: 2 }),
     (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.CATALOG_SCHEMA_INVALID,
   );
 });

@@ -92,30 +92,20 @@ interface AttachmentContext {
 }
 
 function imageAccessResolver({ attachments, fsService }: AttachmentContext) {
-  const mapHostPath = (path: string) => fsService?.processPathFromHostPath?.(path);
-  return (ref: ImageBlock['attachment']) => {
-    if (!attachments?.imageHostPath || !fsService?.processPathFromHostPath) return undefined;
-    try {
-      return resolveImageAttachmentAccess(
-        attachments as Parameters<typeof resolveImageAttachmentAccess>[0],
-        mapHostPath,
-        ref,
-      );
-    } catch {
-      return undefined;
-    }
-  };
+  if (attachments === undefined || fsService === undefined) return () => undefined;
+  return (ref: ImageBlock['attachment']) =>
+    resolveImageAttachmentAccess(
+      attachments as Parameters<typeof resolveImageAttachmentAccess>[0],
+      (hostPath) => fsService.processPathFromHostPath(hostPath),
+      ref,
+    );
 }
 
 function filePathResolver({ attachments, fsService }: AttachmentContext) {
+  if (attachments === undefined || fsService === undefined) return () => undefined;
   return (ref: FileAttachmentRef): string | undefined => {
-    if (!attachments?.fileHostPath || !fsService?.processPathFromHostPath) return undefined;
-    try {
-      const hostPath = attachments.fileHostPath(ref);
-      return hostPath !== undefined ? fsService.processPathFromHostPath(hostPath) : undefined;
-    } catch {
-      return undefined;
-    }
+    const hostPath = attachments.fileHostPath(ref);
+    return hostPath !== undefined ? fsService.processPathFromHostPath(hostPath) : undefined;
   };
 }
 
@@ -380,7 +370,7 @@ function joinTextBlocks(
 }
 
 export function serializeToolSchemas(tools: readonly ToolSchema[] | undefined): DriverToolSpec[] {
-  if (!Array.isArray(tools) || tools.length === 0) return [];
+  if (!tools?.length) return [];
   return tools.map((tool) => ({
     name: tool.name,
     description: tool.description,

@@ -89,12 +89,12 @@ export interface OptionalAttachmentsService {
     target: ImageRequestTarget,
     signal?: AbortSignal,
   ): Promise<RequestImageAttachment>;
-  imageHostPath?(ref: ImageAttachmentRef): string | undefined;
-  fileHostPath?(ref: FileAttachmentRef): string | undefined;
+  imageHostPath(ref: ImageAttachmentRef): string | undefined;
+  fileHostPath(ref: FileAttachmentRef): string | undefined;
 }
 
 export interface OptionalFsService {
-  processPathFromHostPath?(hostPath: string): string | undefined;
+  processPathFromHostPath(hostPath: string): string | undefined;
 }
 
 export interface OptionalSessionProjectionHandle<S> {
@@ -159,7 +159,7 @@ export type HostContext = Context & {
   sessionTitle?: OptionalSessionTitleService;
   web?: OptionalWebRuntime;
   get<T = unknown>(name: string): T | undefined;
-  emit?(event: string, ...args: unknown[]): void;
+  emit(event: string, ...args: unknown[]): void;
   effect(fn: () => (() => void) | undefined, label?: string): () => void;
   on(event: string, listener: (...args: never[]) => unknown): () => void;
   inject(deps: readonly string[], callback: (ctx: HostContext) => void): unknown;

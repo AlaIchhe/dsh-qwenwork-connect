@@ -271,6 +271,10 @@ test('SiteRuntime surfaces corrupt credential file explicitly instead of silentl
     () => runtime.getValidCredential(),
     (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.SCHEMA_INVALID,
   );
+  await assert.rejects(
+    () => runtime.hasCredential(),
+    (err: unknown) => err instanceof QwenError && err.code === QwenErrorCode.SCHEMA_INVALID,
+  );
   const status = await runtime.buildStatusResponse();
   assert.equal(status.status, 'unavailable');
   assert.equal(status.error?.code, QwenErrorCode.SCHEMA_INVALID);
