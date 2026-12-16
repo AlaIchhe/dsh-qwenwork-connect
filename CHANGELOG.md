@@ -2,6 +2,12 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.1.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.1...v3.1.2)
+
+### 界面与适配
+
+- **适配 `dsh-provider-ui@^1.1.2`**：升级客户端 UI 组件库至 `1.1.2`。恢复输入框配额胶囊（`ComposerQuotaPill`）内置迷你进度条展示（在额度有效时按 `percent` 自动渲染，未登录/不可用时自动隐藏），同步获得 `Field` 与浮层组件无障碍标签修复；补充组件测试校验胶囊内进度条渲染与未登录隐藏行为。
+
 ## [v3.1.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.0...v3.1.1)
 
 ### 界面与适配

@@ -356,15 +356,21 @@ test('SettingsSection renders read-only data policy with a single status tag and
 
 test('ComposerCredits hides for unrelated providers and renders formatted balance for QwenWork', async (t) => {
   const { container, root } = setupDom(t);
-  t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    if (String(url).includes('site=intl')) {
+      return Response.json({
+        siteId: 'intl',
+        status: 'signed-out',
+      });
+    }
+    return Response.json({
       siteId: 'cn',
       status: 'signed-in',
       tierName: 'Enterprise',
       remaining: 1500,
       total: 2000,
-    }),
-  );
+    });
+  });
 
   // Unrelated provider -> renders nothing
   await act(async () => {
@@ -395,6 +401,26 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
   });
   assert.match(container.textContent ?? '', /China \(\.cn\)/);
   assert.match(container.textContent ?? '', /1,500/);
+  // dsh-provider-ui@1.1.2 renders an inline mini progress bar derived from `percent` inside the pill.
+  const miniBars = container.querySelectorAll('.dp2-quota-pill-bars .dp2-quota-mini-bar');
+  assert.equal(miniBars.length, 1);
+  const miniFill = miniBars[0]?.querySelector('.dp2-quota-mini-fill');
+  assert.match(miniFill?.getAttribute('style') ?? '', /width:\s*75%/);
+
+  // Signed-out / unavailable state omits the inline progress bar.
+  await act(async () => {
+    root.render(
+      React.createElement(ComposerCredits, {
+        t: translateEn,
+        useProjection: () => ({ next: { provider: 'qwenwork-intl' } }),
+        initialState: {
+          siteId: 'intl',
+          status: 'signed-out',
+        },
+      }),
+    );
+  });
+  assert.equal(container.querySelectorAll('.dp2-quota-pill-bars').length, 0);
 });
 
 test('ModelsSection adapts to ModelList, prevents disabling the last enabled model, and toggles enabled models', async (t) => {
