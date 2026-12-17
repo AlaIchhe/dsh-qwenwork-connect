@@ -242,7 +242,7 @@ export async function updateDataPolicySetting(
     body: { data_sharing_mode: options.mode },
   });
   const data = unwrapAdapterData(payload, 'account.updateDataPolicy');
-  const mode = parseDataPolicyMode(data.data_sharing_mode ?? data.dataSharingMode);
+  const mode = parseDataPolicyMode(data.data_sharing_mode);
   if (mode === undefined) {
     throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '数据共享设置响应缺少有效的 mode 字段。');
   }

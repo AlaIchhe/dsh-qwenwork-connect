@@ -1,5 +1,5 @@
 /**
- * Unified ProtocolDriver contract for QwenWork 2.5.2 MaaS multi-protocol streaming:
+ * Unified ProtocolDriver contract for QwenWork 2.7.1 MaaS multi-protocol streaming:
  * - anthropic/messages
  * - openai/chat-completions
  * - openai/responses

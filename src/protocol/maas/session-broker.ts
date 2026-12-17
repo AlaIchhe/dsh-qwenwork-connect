@@ -310,8 +310,7 @@ export class MaasSessionBroker {
       const parsed: unknown = JSON.parse(text);
       if (!isRecord(parsed)) return { status: 'unavailable' };
       const accessToken = asNonEmptyString(parsed.access_token);
-      const expiresAtMs =
-        asFiniteNumber(parsed.expires_at_ms) ?? asFiniteNumber(parsed.expires_at) ?? 0;
+      const expiresAtMs = asFiniteNumber(parsed.expires_at) ?? 0;
       if (accessToken === null || expiresAtMs <= 0) {
         return { status: 'unavailable' };
       }

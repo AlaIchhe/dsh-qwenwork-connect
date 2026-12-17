@@ -45,20 +45,96 @@ function parseNonNegNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function parseContextConfig(raw: unknown): {
+const KIMI_LINE_BREAK_RE = /[\r\n\v\f\u0085\u2028\u2029]/;
+const KIMI_TRAILING_PAREN_RE = /(?:\([^()/（）]+\)|（[^()/（）]+）)$/;
+const KIMI_MODEL_NAME_RE =
+  /^kimi(?:-(?:k\d+(?:(?:\.\d+)+|p\d+)?|code)(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*)?$/;
+
+function isKimiModelName(value: unknown, stripTrailingParen = false): boolean {
+  if (typeof value !== 'string' || KIMI_LINE_BREAK_RE.test(value)) return false;
+  const trimmed = value.trim();
+  const base = stripTrailingParen ? trimmed.replace(KIMI_TRAILING_PAREN_RE, '').trimEnd() : trimmed;
+  const normalized = base
+    .toLowerCase()
+    .replace(/^(?:kimi|moonshotai)\//, '')
+    .replace(/\s+(?:[-_]\s*)?|[-_]\s*/g, '-');
+  return KIMI_MODEL_NAME_RE.test(normalized);
+}
+
+// QwenWork 2.7.1 computes statelessResponsesSummary client-side for Kimi models
+// rather than reading a server-sent boolean flag.
+function supportsStatelessResponsesSummary(
+  raw: Record<string, unknown>,
+  i18nDisplayName: unknown,
+): boolean {
+  const modelVariant = raw.model_variant;
+  if (modelVariant !== undefined && modelVariant !== null) {
+    return isKimiModelName(modelVariant);
+  }
+  const localized = isRecord(i18nDisplayName)
+    ? Object.values(i18nDisplayName).filter(
+        (v): v is string => typeof v === 'string' && v.trim() !== '',
+      )
+    : [];
+  const displayName = typeof raw.display_name === 'string' ? raw.display_name : undefined;
+  const candidates: unknown[] = [
+    displayName !== undefined && localized.some((v) => v.trim() === displayName)
+      ? undefined
+      : displayName,
+    raw.displayName,
+    ...localized,
+  ];
+  return candidates.some((candidate) => isKimiModelName(candidate, true));
+}
+
+function readContextEntries(raw: Record<string, unknown>): readonly Record<string, unknown>[] {
+  const cfg = isRecord(raw.context_config)
+    ? raw.context_config
+    : isRecord(raw.contextConfig)
+      ? raw.contextConfig
+      : null;
+  if (cfg === null) return [];
+  const nested =
+    cfg.available_context_windows ?? cfg.availableContextWindows ?? cfg.options ?? cfg.values;
+  if (Array.isArray(nested)) {
+    return nested.filter((item): item is Record<string, unknown> => isRecord(item));
+  }
+  const mapSource = isRecord(nested) ? nested : cfg;
+  return Object.values(mapSource).filter((item): item is Record<string, unknown> => isRecord(item));
+}
+
+function parseContextConfig(raw: Record<string, unknown>): {
   readonly defaultWindow?: number;
   readonly available: readonly number[];
 } {
-  if (!isRecord(raw)) return { available: [] };
-  let defaultWindow: number | undefined;
+  const entries = readContextEntries(raw);
+  let defaultWindow = parsePositiveInt(raw.default_context_window ?? raw.defaultContextWindow);
   const available = new Set<number>();
 
-  for (const tier of Object.values(raw)) {
-    if (!isRecord(tier)) continue;
+  const cfg = isRecord(raw.context_config)
+    ? raw.context_config
+    : isRecord(raw.contextConfig)
+      ? raw.contextConfig
+      : null;
+  const topAvailable =
+    raw.available_context_windows ??
+    raw.availableContextWindows ??
+    cfg?.available_context_windows ??
+    cfg?.availableContextWindows;
+  if (Array.isArray(topAvailable)) {
+    for (const item of topAvailable) {
+      const count = isRecord(item)
+        ? parsePositiveInt(item.token_count ?? item.tokenCount)
+        : parsePositiveInt(item);
+      if (count !== undefined) available.add(count);
+    }
+  }
+
+  for (const tier of entries) {
     const count = parsePositiveInt(tier.token_count ?? tier.tokenCount);
     if (count === undefined) continue;
     available.add(count);
-    if (tier.is_default === true || tier.isDefault === true) {
+    if (defaultWindow === undefined && (tier.is_default === true || tier.isDefault === true)) {
       defaultWindow = count;
     }
   }
@@ -92,6 +168,7 @@ function parseThinkingPolicy(raw: unknown): ThinkingPolicy | undefined {
 function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefined {
   const promo =
     (isRecord(item.promotion) ? item.promotion : null) ??
+    (isRecord(item.prommotion) ? item.prommotion : null) ??
     (isRecord(item.off_peak_discount) ? item.off_peak_discount : null) ??
     (isRecord(item.idle_discount) ? item.idle_discount : null) ??
     (isRecord(item.discount) ? item.discount : null);
@@ -127,7 +204,7 @@ function declaresGeminiProtocol(raw: Record<string, unknown>): boolean {
     asNonEmptyString(raw.protocol) ??
     asNonEmptyString(raw.default_protocol ?? raw.defaultProtocol) ??
     asNonEmptyString(raw.format);
-  return declared === 'gemini' || declared === 'gemini-generate-content';
+  return declared === 'gemini';
 }
 
 function resolveModelProtocol(raw: Record<string, unknown>): ApiProtocol {
@@ -152,7 +229,7 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
   const description =
     pickLocalizedText(i18n?.description) ?? asNonEmptyString(raw.description) ?? undefined;
 
-  const ctxCfg = parseContextConfig(raw.context_config ?? raw.contextConfig);
+  const ctxCfg = parseContextConfig(raw);
   const maxInputTokens = parsePositiveInt(raw.max_input_tokens ?? raw.maxInputTokens);
   const contextWindow = ctxCfg.defaultWindow ?? maxInputTokens ?? DEFAULT_CONTEXT_WINDOW;
   const availableContextWindows = ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow];
@@ -197,7 +274,7 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     ...(raw.is_default === true || raw.isDefault === true ? { isDefault: true } : {}),
     ...(raw.frontier === true ? { isFrontier: true } : {}),
     ...(raw.is_new === true || raw.isNew === true ? { isNew: true } : {}),
-    ...(raw.stateless_reasoning_summary === true || raw.statelessReasoningSummary === true
+    ...(supportsStatelessResponsesSummary(raw, i18n?.display_name ?? i18n?.displayName)
       ? { statelessReasoningSummary: true }
       : {}),
     ...(typeof raw.show_zero_price_factor === 'boolean'

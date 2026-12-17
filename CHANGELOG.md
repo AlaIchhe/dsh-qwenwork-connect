@@ -10,6 +10,19 @@
 - **按会话、按时间窗合并扣费记录**：同一 DSH 会话在配置的合并窗口内复用同一个计费请求标识，使千问办公后台将多次模型请求聚合为一条扣费记录，便于观察会话级消耗；窗口结束后自动开始新的记录。默认窗口为 30 分钟，可设为「不合并」以恢复逐请求记录。
 - 高级设置新增「账单记录」分组，提供会话标题同步开关与 0、15、30、60、120 分钟及自定义合并窗口选项；同步支持中英文界面。
 - 新增配置项 `billing.syncSessionTitle`（默认 `true`）和 `billing.mergeWindowMs`（默认 `1800000`），可分别关闭标题同步或调整时间窗。
+## [v3.2.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.0...v3.2.1)
+
+### 协议适配与修复
+
+- **同步 QwenWork `2.7.1-26121701` 客户端指纹**：更新网关请求头中的版本与构建号（`X-QwenWork-Version` / `X-QwenWork-Release-Version` / `X-QwenWork-Build`），并同步相关描述与注释。
+- **修复 Kimi 模型 `statelessReasoningSummary` 判定**：对齐 QwenWork `2.7.1` 客户端逻辑，依据 `model_variant` 与本地化显示名识别 Kimi 系列模型并自动启用无状态推理模式，替代服务端并未下发的 `stateless_reasoning_summary` 字段猜测。
+- **完善 `chat-modes-v2` 目录解析**：补充促销对象 `prommotion` 拼写容错，以及顶层 `default_context_window` 与数组形态 `available_context_windows` 的上下文档位解析。
+
+### 工程与清理
+
+- 清理经 `2.7.1` 源码核实确认冗余的响应字段猜测：收紧 `/v1/access-tokens/exchange`（`expires_at`）、`/api/v1/deviceToken/refresh`（`device_token` / `token`）、`PATCH /api/v1/adapter/user/account-settings`（`data_sharing_mode`）以及 Gemini 线协议标识（`gemini`）。
+- 更新指纹头测试并补充 Kimi 无状态推理、`prommotion` 与数组上下文档位单测。
+
 ## [v3.2.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.2...v3.2.0)
 
 ### 界面与交互
