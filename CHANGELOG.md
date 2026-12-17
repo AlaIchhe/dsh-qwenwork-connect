@@ -2,6 +2,19 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.2.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.0...v3.2.1)
+
+### 协议适配与修复
+
+- **同步 QwenWork `2.7.1-26121701` 客户端指纹**：更新网关请求头中的版本与构建号（`X-QwenWork-Version` / `X-QwenWork-Release-Version` / `X-QwenWork-Build`），并同步相关描述与注释。
+- **修复 Kimi 模型 `statelessReasoningSummary` 判定**：对齐 QwenWork `2.7.1` 客户端逻辑，依据 `model_variant` 与本地化显示名识别 Kimi 系列模型并自动启用无状态推理模式，替代服务端并未下发的 `stateless_reasoning_summary` 字段猜测。
+- **完善 `chat-modes-v2` 目录解析**：补充促销对象 `prommotion` 拼写容错，以及顶层 `default_context_window` 与数组形态 `available_context_windows` 的上下文档位解析。
+
+### 工程与清理
+
+- 清理经 `2.7.1` 源码核实确认冗余的响应字段猜测：收紧 `/v1/access-tokens/exchange`（`expires_at`）、`/api/v1/deviceToken/refresh`（`device_token` / `token`）、`PATCH /api/v1/adapter/user/account-settings`（`data_sharing_mode`）以及 Gemini 线协议标识（`gemini`）。
+- 更新指纹头测试并补充 Kimi 无状态推理、`prommotion` 与数组上下文档位单测。
+
 ## [v3.2.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.1.2...v3.2.0)
 
 ### 界面与交互
