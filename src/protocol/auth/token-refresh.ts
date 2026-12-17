@@ -62,7 +62,7 @@ export function parseRefreshResponse(json: unknown, now = Date.now()): ParsedRef
     return null;
   };
 
-  const token = pickString('device_token', 'deviceToken', 'token', 'access_token', 'accessToken');
+  const token = pickString('device_token', 'token');
   if (token === null) {
     throw new QwenError(QwenErrorCode.REFRESH_REJECTED, 'Token 续期响应缺少有效访问令牌。');
   }

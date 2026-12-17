@@ -195,3 +195,54 @@ test('parseChatModesV2Payload recognizes Gemini protocol fields (2.5.x) and excl
   assert.equal(snapshot.subtaskRouting.session_title, undefined);
   assert.equal(snapshot.subtaskRouting.auto_mode_classifier?.key, 'lite');
 });
+
+test('parseChatModesV2Payload derives statelessReasoningSummary for Kimi models, supports prommotion typo and array context windows', () => {
+  const snapshot = parseChatModesV2Payload({
+    schema_version: 2,
+    catalog: [
+      {
+        key: 'kimi-from-variant',
+        model_variant: 'moonshotai/kimi-k2.5',
+        display_name: 'Standard',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        default_context_window: 256_000,
+        available_context_windows: [128_000, 256_000],
+      },
+      {
+        key: 'kimi-from-display-name',
+        i18n: { display_name: { zh: 'Kimi K2.5（高速）', en: 'Kimi K2.5 (Fast)' } },
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        prommotion: {
+          active: true,
+          badge: { zh: '限时特惠' },
+        },
+      },
+      {
+        key: 'non-kimi-with-stale-flag',
+        model_variant: 'gpt-5.4',
+        stateless_reasoning_summary: true,
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+      },
+    ],
+  });
+
+  const [kimiVariant, kimiDisplay, nonKimi] = snapshot.models;
+  assert.equal(kimiVariant?.statelessReasoningSummary, true);
+  assert.equal(kimiVariant?.contextWindow, 256_000);
+  assert.deepEqual(kimiVariant?.availableContextWindows, [128_000, 256_000]);
+
+  assert.equal(kimiDisplay?.statelessReasoningSummary, true);
+  assert.equal(kimiDisplay?.promotion?.active, true);
+  assert.equal(kimiDisplay?.promotion?.badge, '限时特惠');
+
+  assert.equal(nonKimi?.statelessReasoningSummary, undefined);
+});

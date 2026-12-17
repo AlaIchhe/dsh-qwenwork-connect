@@ -176,7 +176,7 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
   }
 });
 
-test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
+test('QwenWorkLlmAdapter sends 2.7.1 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u2', exp: Math.floor(Date.now() / 1000) + 7200 }),
@@ -268,9 +268,9 @@ test('QwenWorkLlmAdapter sends 2.5.2 fingerprint headers, streams Gemini /v1/con
     assert.equal(models.length, 1);
     assert.match(models[0]?.description ?? '', /Gemini/);
     const catalogHeaders = seenCatalogHeaders as Headers | null;
-    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.5.2');
-    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.5.2-26120904');
-    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26120904');
+    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.7.1');
+    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.7.1-26121701');
+    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26121701');
 
     const turn1: StreamChunk[] = [];
     for await (const chunk of adapter.stream({

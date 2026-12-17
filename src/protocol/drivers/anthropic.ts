@@ -450,7 +450,7 @@ export const anthropicMessagesDriver: ProtocolDriver = {
         }
       }
     }
-    // QwenWork 2.5.2 enables fine-grained tool streaming for Claude models only
+    // QwenWork 2.7.1 enables fine-grained tool streaming for Claude models only
     // (non-Claude models on Anthropic format such as qwen3.6-plus/3.7/3.8-max omit it).
     if (input.model.toLowerCase().includes('claude') && input.tools.length > 0) {
       betas.push('fine-grained-tool-streaming-2025-05-14');
