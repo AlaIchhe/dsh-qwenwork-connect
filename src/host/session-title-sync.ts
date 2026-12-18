@@ -1,6 +1,11 @@
 /**
  * Mirror DSH session titles to QwenWork's desktop session records, so billing
  * rows can show the real conversation title instead of a fallback label.
+ *
+ * Delegated child sessions never receive a DSH `session/title`: the title
+ * service deliberately skips `origin: 'subagent'` sessions. They do carry a
+ * durable `subagent/descriptor` event whose `label` is the delegation title,
+ * so use that as the billing name until/unless an explicit title exists.
  */
 
 import type { SiteRuntime } from '../runtime/site-runtime.js';
@@ -10,17 +15,61 @@ import type {
   LoggerLike,
   OptionalSessionsService,
   OptionalSessionTitleService,
+  SessionLike,
+  SessionLikeEvent,
 } from './dsh-services.js';
+
+type TitleSource = 'title' | 'descriptor';
 
 interface SessionTitleState {
   siteId: SiteId;
   title?: string;
+  source?: TitleSource;
+  hydration?: 'pending' | 'done';
 }
 
 export interface SessionTitleSyncHandle {
   remember(siteId: SiteId, sessionId: string): void;
   dispose(): void;
 }
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+/** Validate the parts of a canonical DSH event this module depends on. */
+const eventRecord = (event: unknown): SessionLikeEvent | undefined => {
+  if (typeof event !== 'object' || event === null) return undefined;
+  const record = event as { readonly type?: unknown; readonly data?: unknown };
+  if (typeof record.type !== 'string') return undefined;
+  return {
+    type: record.type,
+    ...(typeof record.data === 'object' && record.data !== null
+      ? { data: record.data as Record<string, unknown> }
+      : {}),
+  };
+};
+
+const eventSessionId = (session: unknown): string | undefined => {
+  if (typeof session !== 'object' || session === null) return undefined;
+  const id = (session as { readonly id?: unknown }).id;
+  return typeof id === 'string' ? id : undefined;
+};
+
+/**
+ * Follow DSH's last-wins identity fold: a forked child may inherit an ancestor
+ * descriptor, and its own descriptor must win. A descriptor without a usable
+ * label resets the fallback rather than leaking an ancestor's delegation title.
+ */
+const descriptorLabel = (events: readonly SessionLikeEvent[]): string | undefined => {
+  let label: string | undefined;
+  for (const candidate of events) {
+    const event = eventRecord(candidate);
+    if (event?.type !== 'subagent/descriptor') continue;
+    const next = event.data?.label;
+    label = isNonEmptyString(next) ? next : undefined;
+  }
+  return label;
+};
 
 export function installSessionTitleSync(
   ctx: HostContext,
@@ -32,11 +81,12 @@ export function installSessionTitleSync(
   const sessions = new Map<string, SessionTitleState>();
   let disposed = false;
 
-  const currentTitle = (sessionId: string): string | undefined => {
-    const session = ctx.get?.<OptionalSessionsService>('sessions')?.get(sessionId);
-    if (session === undefined) return undefined;
+  const getSession = (sessionId: string): SessionLike | undefined =>
+    ctx.get?.<OptionalSessionsService>('sessions')?.get(sessionId);
+
+  const explicitTitle = (session: SessionLike): string | undefined => {
     const title = ctx.get?.<OptionalSessionTitleService>('sessionTitle')?.get(session)?.title;
-    return typeof title === 'string' && title.trim() !== '' ? title : undefined;
+    return isNonEmptyString(title) ? title : undefined;
   };
 
   const push = (sessionId: string) => {
@@ -49,30 +99,97 @@ export function installSessionTitleSync(
     });
   };
 
-  const remember = (siteId: SiteId, sessionId: string) => {
-    const title = currentTitle(sessionId);
-    const state = sessions.get(sessionId);
-    if (state?.siteId === siteId && (title === undefined || state.title === title)) return;
-    sessions.set(sessionId, { siteId, ...(title !== undefined ? { title } : {}) });
+  /** Explicit titles always win over the descriptor fallback. */
+  const applyTitle = (
+    sessionId: string,
+    state: SessionTitleState,
+    title: string,
+    source: TitleSource,
+  ) => {
+    if (disposed || sessions.get(sessionId) !== state) return;
+    if (state.source === 'title' && source !== 'title') return;
+    if (state.title === title) {
+      state.source = source;
+      return;
+    }
+    state.title = title;
+    state.source = source;
     push(sessionId);
   };
 
+  /**
+   * A child may have appended its descriptor before this module saw the
+   * session (for example when the first attribution call happens later).
+   * Recover it from the canonical log without relying on deprecated sync reads.
+   */
+  const hydrateFromLog = (sessionId: string, session: SessionLike, state: SessionTitleState) => {
+    if (state.hydration !== undefined || state.title !== undefined) return;
+    if (typeof session.readEvents !== 'function') {
+      // Older hosts only expose the synchronous snapshot; it still contains
+      // every canonical event committed so far.
+      if (typeof session.snapshotEvents !== 'function') return;
+      state.hydration = 'done';
+      const label = descriptorLabel(session.snapshotEvents());
+      if (label !== undefined) applyTitle(sessionId, state, label, 'descriptor');
+      return;
+    }
+    state.hydration = 'pending';
+    void Promise.resolve()
+      .then(() => session.readEvents?.())
+      .then(
+        (events) => {
+          if (disposed || sessions.get(sessionId) !== state) return;
+          state.hydration = 'done';
+          // A live descriptor or explicit title arrived while reading.
+          if (state.source !== undefined || events === undefined) return;
+          const label = descriptorLabel(events);
+          if (label !== undefined) applyTitle(sessionId, state, label, 'descriptor');
+        },
+        (error) => {
+          if (disposed || sessions.get(sessionId) !== state) return;
+          state.hydration = 'done';
+          options.logger?.warn?.('dsh-qwenwork-connect: 读取子智能体会话标题失败', error);
+        },
+      );
+  };
+
+  const remember = (siteId: SiteId, sessionId: string) => {
+    const session = getSession(sessionId);
+    const explicit = session === undefined ? undefined : explicitTitle(session);
+    const existing = sessions.get(sessionId);
+    if (existing?.siteId === siteId) {
+      if (explicit !== undefined) applyTitle(sessionId, existing, explicit, 'title');
+      if (session !== undefined) hydrateFromLog(sessionId, session, existing);
+      return;
+    }
+    const state: SessionTitleState =
+      explicit !== undefined ? { siteId, title: explicit, source: 'title' } : { siteId };
+    sessions.set(sessionId, state);
+    if (explicit !== undefined) push(sessionId);
+    else if (session !== undefined) hydrateFromLog(sessionId, session, state);
+  };
+
   const off = ctx.on('session/event', (session: unknown, event: unknown) => {
-    if (disposed || typeof event !== 'object' || event === null) return;
-    const record = event as { readonly type?: unknown; readonly data?: Record<string, unknown> };
-    if (record.type !== 'session/title') return;
-    const sessionId =
-      typeof session === 'object' &&
-      session !== null &&
-      typeof (session as { readonly id?: unknown }).id === 'string'
-        ? (session as { id: string }).id
-        : undefined;
-    const title = record.data?.title;
-    if (sessionId === undefined || typeof title !== 'string' || title.trim() === '') return;
+    if (disposed) return;
+    const record = eventRecord(event);
+    if (record === undefined) return;
+    const sessionId = eventSessionId(session);
+    if (sessionId === undefined) return;
     const state = sessions.get(sessionId);
     if (state === undefined) return;
-    state.title = title;
-    push(sessionId);
+
+    if (record.type === 'session/title') {
+      const title = record.data?.title;
+      if (!isNonEmptyString(title)) return;
+      applyTitle(sessionId, state, title, 'title');
+      return;
+    }
+
+    if (record.type === 'subagent/descriptor') {
+      const label = record.data?.label;
+      if (!isNonEmptyString(label)) return;
+      applyTitle(sessionId, state, label, 'descriptor');
+    }
   });
 
   return {

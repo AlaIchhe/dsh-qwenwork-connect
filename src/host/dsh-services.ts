@@ -119,6 +119,7 @@ export interface SessionLikeEvent {
 
 export interface SessionLike {
   readonly id?: string;
+  readEvents?(): Promise<readonly SessionLikeEvent[]>;
   snapshotEvents?(): readonly SessionLikeEvent[];
   eventAt?(seq: number): SessionLikeEvent | undefined;
   readonly seq?: number;
