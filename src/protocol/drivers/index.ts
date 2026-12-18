@@ -1,5 +1,5 @@
 /**
- * Registry of QwenWork 2.7.1 MaaS ProtocolDrivers indexed by chat-modes-v2 protocol/format.
+ * Registry of QwenWork 2.8.0 MaaS ProtocolDrivers indexed by chat-modes-v2 protocol/format.
  */
 
 import type { ApiProtocol } from '../../shared/catalog.js';

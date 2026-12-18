@@ -381,6 +381,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...(entry.statelessReasoningSummary === true && titleSubtask === undefined
             ? { statelessReasoningSummary: true }
             : {}),
+          ...(entry.responsesReasoningText === true && titleSubtask === undefined
+            ? { responsesReasoningText: true }
+            : {}),
           ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
           ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
           ...(options.stop !== undefined ? { stop: options.stop } : {}),

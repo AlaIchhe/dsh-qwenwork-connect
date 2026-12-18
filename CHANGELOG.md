@@ -2,6 +2,18 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.2.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.1...v3.2.2)
+
+### 协议适配与优化
+
+- **同步 QwenWork `2.8.0-26121801` 客户端指纹**：更新网关请求头中的版本与构建号（`X-QwenWork-Version` / `X-QwenWork-Release-Version` / `X-QwenWork-Build`），并同步包描述、多语言文案与架构文档。
+- **支持 `responses_reasoning_text` 与明文推理条目回放**：对齐 QwenWork `2.8.0` 的 `normalizeResponsesReasoningText` 规则，解析服务端 `responses_reasoning_text` 及 `harness_config`（`schema_version: 1`）能力标记并与 `statelessReasoningSummary` 保持互斥；`openai/responses` 驱动在保留 `reasoning` 条目 `content`（`reasoning_text` 块）回放与匿名条目去重的同时，按明文推理模式发送 `reasoning: { effort }`。
+- **补齐图片单边 `8000px` 尺寸钳制**：对齐 QwenWork `2.8.0` `MANAGED_NATIVE_IMAGE_LIMITS`（4 MiB/张、12 MiB 总计、10 张、单边 ≤ 8000px、总像素 ≤ 32MP），`fitPixelBudget` 同时按总像素与单边上限等比缩放，避免极端长宽比长图超出上游单边限制。
+
+### 工程与测试
+
+- 补充 `responses_reasoning_text` 目录解析/互斥、`openai/responses` 明文推理 `content` 回放与去重、图片单边 `8000px` 钳制及 `2.8.0` 指纹头单测（105/105 通过）。
+
 ## [v3.2.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.0...v3.2.1)
 
 ### 协议适配与修复

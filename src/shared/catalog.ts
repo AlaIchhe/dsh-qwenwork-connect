@@ -67,6 +67,7 @@ export interface ModelCatalogEntry {
   readonly isFrontier?: boolean;
   readonly isNew?: boolean;
   readonly statelessReasoningSummary?: boolean;
+  readonly responsesReasoningText?: boolean;
   readonly showZeroPriceFactor?: boolean;
   readonly tags: readonly string[];
 }
