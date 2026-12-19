@@ -218,13 +218,43 @@ export function SettingsSection(props: {
           control={
             <SegmentedControl
               ariaLabel={t('settingsBillingMerge')}
-              value={String(draft.billingMergeWindowMin)}
+              value={draft.billingMergeMode}
               disabled={saving}
-              onChange={(value) => updateDraft({ billingMergeWindowMin: Number(value) })}
-              options={mergeWindowOptions(t, draft.billingMergeWindowMin)}
+              onChange={(value) => {
+                if (value === 'turn' || value === 'window' || value === 'none') {
+                  updateDraft({
+                    billingMergeMode: value,
+                    billingMergeWindowMin:
+                      value === 'window'
+                        ? draft.billingMergeWindowMin || 30
+                        : settings.billingMergeWindowMin,
+                  });
+                }
+              }}
+              options={[
+                { value: 'turn', label: t('settingsBillingTurn') },
+                { value: 'window', label: t('settingsBillingWindow') },
+                { value: 'none', label: t('settingsBillingMergeOff') },
+              ]}
             />
           }
         />
+        {draft.billingMergeMode === 'window' && (
+          <SettingsRow
+            title={t('settingsBillingWindowLength')}
+            description={t('settingsBillingWindowHint')}
+            controlWidth="wide"
+            control={
+              <SegmentedControl
+                ariaLabel={t('settingsBillingWindowLength')}
+                value={String(draft.billingMergeWindowMin)}
+                disabled={saving}
+                onChange={(value) => updateDraft({ billingMergeWindowMin: Number(value) })}
+                options={mergeWindowOptions(t, draft.billingMergeWindowMin)}
+              />
+            }
+          />
+        )}
       </SettingsGroup>
 
       {error || savedNotice || dirty ? (
@@ -250,15 +280,13 @@ export function SettingsSection(props: {
 }
 
 function mergeWindowOptions(t: TranslateFn, current: number) {
-  const presets = [0, 15, 30, 60, 120];
+  const presets = [15, 30, 60, 120];
   const values = presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
   return values.map((minutes) => ({
     value: String(minutes),
     label:
-      minutes === 0
-        ? t('settingsBillingMergeOff')
-        : minutes >= 60 && minutes % 60 === 0
-          ? t('settingsBillingMergeHours', { hours: minutes / 60 })
-          : t('settingsBillingMergeMinutes', { minutes }),
+      minutes >= 60 && minutes % 60 === 0
+        ? t('settingsBillingMergeHours', { hours: minutes / 60 })
+        : t('settingsBillingMergeMinutes', { minutes }),
   }));
 }

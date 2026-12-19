@@ -64,9 +64,15 @@ export const zh: Record<string, string> = {
   settingsStallGuardHint: '模型声明下一步却未调用工具时自动提醒继续',
   settingsBillingHeading: '账单记录',
   settingsBillingTitleSync: '同步会话名称',
-  settingsBillingTitleSyncHint: '把 DSH 会话标题同步到千问办公，账单不再显示「桌面端任务」',
-  settingsBillingMerge: '合并计费窗口',
-  settingsBillingMergeHint: '同一会话在该时间窗口内的扣费合并为一条记录，0 为不合并',
+  settingsBillingTitleSyncHint:
+    '默认关闭。开启并保存即授权向千问办公发送 DSH 会话名称，包括自动标题、首条消息片段生成的回退标题及子智能体名称。两站共用，独立于账号数据共享设置。',
+  settingsBillingMerge: '账单归集方式',
+  settingsBillingMergeHint: '默认按 DSH 任务轮次归集，无法识别轮次时逐请求记录。',
+  settingsBillingTurn: '按轮次',
+  settingsBillingWindow: '固定窗口',
+  settingsBillingWindowLength: '窗口时长',
+  settingsBillingWindowHint:
+    '同一计费会话在固定时间段内共用标识，可能合并不同轮次或拆分跨窗口的任务。',
   settingsBillingMergeOff: '不合并',
   settingsBillingMergeMinutes: '{minutes} 分钟',
   settingsBillingMergeHours: '{hours} 小时',
@@ -165,10 +171,15 @@ export const en: Record<string, string> = {
   settingsBillingHeading: 'Billing records',
   settingsBillingTitleSync: 'Sync session names',
   settingsBillingTitleSyncHint:
-    'Mirror DSH session titles to QwenWork so billing rows show the real title',
-  settingsBillingMerge: 'Billing merge window',
+    'Off by default. Enabling and saving authorizes sending DSH titles to QwenWork, including generated titles, fallback text from your first message, and subagent names. Applies to both sites independently of account data sharing.',
+  settingsBillingMerge: 'Billing grouping',
   settingsBillingMergeHint:
-    'Merge charges from the same session within this window into one row; 0 disables merging',
+    'Group by DSH turn by default. Requests without a known turn use separate IDs.',
+  settingsBillingTurn: 'Per turn',
+  settingsBillingWindow: 'Fixed window',
+  settingsBillingWindowLength: 'Window length',
+  settingsBillingWindowHint:
+    'Requests in the same billing session share an ID within each fixed interval. This may combine turns or split a turn at a boundary.',
   settingsBillingMergeOff: 'Off',
   settingsBillingMergeMinutes: '{minutes} min',
   settingsBillingMergeHours: '{hours} h',

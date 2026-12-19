@@ -125,7 +125,8 @@ export interface PluginSettingsSnapshot {
   readonly debugTraceEnabled: boolean;
   readonly debugTraceLogPath: string;
   readonly billingSyncSessionTitle: boolean;
-  /** 0 = do not merge billing rows; otherwise the per-session aggregation window in minutes. */
+  readonly billingMergeMode: 'turn' | 'window' | 'none';
+  /** Fixed window in minutes; legacy clients used 0 to disable merging. */
   readonly billingMergeWindowMin: number;
 }
 

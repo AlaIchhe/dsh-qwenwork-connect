@@ -68,9 +68,11 @@ flowchart LR
 
 [模型网关](../src/runtime/model-gateway.ts)负责请求与响应头超时。[SSE 解析器](../src/protocol/sse.ts)先将字节流分帧，协议驱动再转换为统一事件。心跳和不完整的字节片段不会重置进度计时器。收到 `[DONE]` 后不再等待连接关闭；提前结束消费也会释放读取器。[流组装器](../src/host/stream-assembly.ts)按工具调用槽位拼接增量，把文本、推理、工具调用、用量和结束状态交回 DSH。这里的 `store: false` 是单个协议的请求选项，不代表账号的数据共享策略。
 
-账单归集发生在模型请求发出前：[适配器](../src/host/adapter.ts)将 DSH 会话 ID 映射为桌面会话 UUID，并按 `billing.mergeWindowMs` 生成窗口内稳定的 `x-mm-client-request-id`，使千问办公能够把同一会话的多次扣费聚合为一条记录。标题变化由[会话标题同步器](../src/host/session-title-sync.ts)缓存，并在该会话下一次请求时经[站点运行时](../src/runtime/site-runtime.ts)上报；上报冲突时读取远端会话时间后重试，失败不阻断对话。
+### 计费身份、轮次和可选标题同步
 
-顶层会话始终使用自己的 DSH 会话 ID 作为计费身份，账单名沿用其会话标题。`origin: 'subagent'` 的委派子智能体（含嵌套层级）单独成组：同一顶层会话下，同类子智能体按标题事件分组，组内不同调用实例共用一个合成的计费身份；`auto-review: <工具名>` 变体统一归入 `auto-review`，普通子智能体按自身标题区分。子智能体账单名为「顶层会话标题 · 子智能体标题」，例如「检查仓库 · auto-review」或「检查仓库 · 调研上传接口」。合成身份用于 MaaS 桌面会话（决定账单归属）、计费请求标识、T2 会话缓存和标题上报；模型请求上下文（如 `prompt_cache_key`）仍使用真实子会话 ID。顶层会话改标题时，其子智能体账单名随之刷新；标题事件只影响之后的请求，不追溯修改已生成的账单。`side` / `rewind` 分支是独立顶层会话；缺失或成环的父会话链回退到自身身份，不并入其他会话。
+1. **计费会话**：[适配器](../src/host/adapter.ts)区分当前会话和请求用途。内置审查复用执行者的 `sessionId`，通过 `purpose: 'auto-review'` 识别；兼容旧版独立的 `auto-review: <工具名>` 子会话。审查按顶层会话独立归集，普通 `origin: 'subagent'` 子会话按顶层会话与子标题分组。`side` / `rewind` 视为独立顶层会话。计费身份用于 MaaS 桌面会话、T2 缓存和标题同步，模型的 `prompt_cache_key` 仍使用真实 DSH 会话身份。
+2. **请求归集**：千问办公桌面端使用 `x-mm-client-request-id` 表示任务轮次。[适配器](../src/host/adapter.ts)默认根据 DSH `turn/start` 识别轮次；无法识别时逐请求分配标识。用户可显式选择固定时间窗口复用标识，或关闭合并。此处控制的是请求标识，并不决定服务端最终显示几行或实际扣费金额。
+3. **标题同步**：[会话标题同步器](../src/host/session-title-sync.ts)与[站点运行时](../src/runtime/site-runtime.ts)只在用户授权后上报标题，按身份隔离。首次注册使用 `POST /api/desktop-sessions/report`；遇到 409 时，`GET /api/chat-sessions/{id}` 核对身份和创建时间后重试；后续改名使用 `PATCH /api/chat-sessions/{id}`。写请求成功不要求返回 JSON。该功能不额外上报任务正文，但标题可能包含首条消息片段；失败不阻塞对话。
 
 ## 如何解读状态和错误
 

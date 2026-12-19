@@ -127,7 +127,8 @@ export interface SessionHeaderLike {
 export interface SessionLike {
   readonly id?: string;
   readonly header?: SessionHeaderLike;
-  readEvents?(): Promise<readonly SessionLikeEvent[]>;
+  readonly inheritedEventCount?: number;
+  readEvents?(fromSeq?: number): Promise<readonly SessionLikeEvent[]>;
   snapshotEvents?(): readonly SessionLikeEvent[];
   eventAt?(seq: number): SessionLikeEvent | undefined;
   readonly seq?: number;

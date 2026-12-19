@@ -11,9 +11,11 @@ interface Harness {
   readonly synced: Array<[string, string]>;
   readonly calls: Array<[string, string]>;
   readonly emit: (session: unknown, event: unknown) => void;
+  readonly release: (session: unknown) => void;
 }
 
 function harness(options: {
+  readonly epoch?: () => number;
   readonly sessions?: Readonly<Record<string, unknown>>;
   readonly title?: (session: unknown) => string | undefined;
   readonly logger?: { warn?: (...args: unknown[]) => void };
@@ -36,6 +38,9 @@ function harness(options: {
     },
   } as unknown as HostContext;
   const runtime = {
+    get identityEpoch() {
+      return options.epoch?.() ?? 0;
+    },
     syncSessionTitle: async (id: string, title: string) => {
       calls.push([id, title]);
       if (delivered.get(id) === title) return true;
@@ -54,6 +59,7 @@ function harness(options: {
     synced,
     calls,
     emit: (session, event) => listeners.get('session/event')?.(session, event),
+    release: (session) => listeners.get('session/disposed')?.(session, undefined),
   };
 }
 
@@ -64,6 +70,58 @@ const descriptor = (label: string): SessionLikeEvent => ({
 const explicit = (title: string): SessionLikeEvent => ({ type: 'session/title', data: { title } });
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+test('live turn boundaries override a pending restore; closed, missing and malformed turns are ungrouped', async () => {
+  const start = (turn: number) => ({ type: 'turn/start', data: { turn } });
+  const restored = {
+    id: 's',
+    inheritedEventCount: 9,
+    readEvents: async (from: number) => {
+      assert.equal(from, 9);
+      return [start(7), { type: 'step/start' }];
+    },
+  };
+  const sessions: Record<string, unknown> = { s: restored };
+  const { handle, emit } = harness({ sessions });
+  assert.equal(await handle.activeTurn('s'), 7);
+  emit(restored, { type: 'turn/end', data: { turn: 7 } });
+  assert.equal(await handle.activeTurn('s'), undefined);
+  emit(restored, start(8));
+  assert.equal(await handle.activeTurn('s'), 8);
+  const resumed = { ...restored };
+  sessions.s = resumed;
+  const pending = handle.activeTurn('s');
+  emit(resumed, start(9));
+  assert.equal(await pending, 9);
+  emit(resumed, start(-1));
+  assert.equal(await handle.activeTurn('s'), undefined);
+  assert.equal(await handle.activeTurn('missing'), undefined);
+  sessions.s = { id: 's', readEvents: async () => [start(10), { type: 'turn/end' }] };
+  assert.equal(await handle.activeTurn('s'), undefined);
+  handle.dispose();
+});
+
+test('built-in review does not replace the main binding and stale account events cannot rebind either row', () => {
+  let epoch = 0;
+  const root = { id: 'root', header: { id: 'root' } };
+  const { handle, emit, synced } = harness({ sessions: { root }, epoch: () => epoch });
+  emit(root, explicit('first'));
+  const main = handle.remember('cn', 'root');
+  const review = handle.remember('cn', 'root', 'auto-review');
+  assert.notEqual(main, review);
+  emit(root, explicit('renamed'));
+  assert.deepEqual(synced.slice(-2), [
+    [main, 'renamed'],
+    [review, 'renamed · auto-review'],
+  ]);
+  epoch++;
+  emit(root, explicit('private'));
+  emit(root, explicit('private again'));
+  assert.equal(synced.length, 4);
+  handle.remember('cn', 'root');
+  assert.deepEqual(synced.slice(4), [[main, 'private again']]);
+  handle.dispose();
+});
+
 const childSession = (
   id: string,
   parentSession: string,
@@ -72,6 +130,22 @@ const childSession = (
   id,
   header: { id, origin: 'subagent', parentSession, agentPreset: 'standard' },
   snapshotEvents: () => (typeof events === 'function' ? events() : events),
+});
+
+test('releasing a root drops title subscriptions and keeps long review labels distinct', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const { handle, emit, synced, release } = harness({ sessions: { root } });
+  emit(root, explicit('长'.repeat(60)));
+  handle.remember('cn', 'root');
+  handle.remember('cn', 'root', 'auto-review');
+  const label = synced[1]?.[1];
+  assert.ok(label);
+  assert.match(label, / · auto-review$/);
+  assert.equal(Array.from(label).length, 50);
+  release(root);
+  emit(root, explicit('not bound'));
+  assert.equal(synced.length, 2);
+  handle.dispose();
 });
 
 test('top-level sessions keep their own billing identity and follow explicit titles', () => {

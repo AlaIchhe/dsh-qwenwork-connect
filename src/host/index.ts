@@ -115,7 +115,8 @@ export function apply(ctx: HostContext, config?: unknown): void {
         getAttachments: () => ctx.get<OptionalAttachmentsService>('attachments'),
         getFs: () => ctx.get<OptionalFsService>('fs'),
         tracer,
-        onSessionUsed: (siteId, sessionId) => sessionTitleSync.remember(siteId, sessionId),
+        onSessionUsed: sessionTitleSync.remember,
+        getActiveTurn: sessionTitleSync.activeTurn,
       });
 
       const releaseAdapter = ctx.llm.registerAdapter(providers, adapter);

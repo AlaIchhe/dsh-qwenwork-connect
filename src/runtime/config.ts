@@ -99,6 +99,7 @@ export interface ResolvedPluginConfig {
   };
   readonly billing: {
     readonly syncSessionTitle: boolean;
+    readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
     readonly mergeWindowMs: number;
   };
 }
@@ -136,7 +137,15 @@ interface PathFieldSpec {
   readonly defaultRaw: string;
 }
 
-type FieldSpec = IntFieldSpec | BoolFieldSpec | PathFieldSpec;
+interface ModeFieldSpec {
+  readonly kind: 'mergeMode';
+  readonly snapshotKey: 'billingMergeMode';
+  readonly group: 'billing';
+  readonly configKey: 'mergeMode';
+  readonly defaultRaw: PluginSettingsSnapshot['billingMergeMode'];
+}
+
+type FieldSpec = IntFieldSpec | BoolFieldSpec | PathFieldSpec | ModeFieldSpec;
 
 const SETTING_SPECS: readonly FieldSpec[] = [
   {
@@ -281,14 +290,21 @@ const SETTING_SPECS: readonly FieldSpec[] = [
     snapshotKey: 'billingSyncSessionTitle',
     group: 'billing',
     configKey: 'syncSessionTitle',
-    defaultRaw: true,
+    defaultRaw: false,
+  },
+  {
+    kind: 'mergeMode',
+    snapshotKey: 'billingMergeMode',
+    group: 'billing',
+    configKey: 'mergeMode',
+    defaultRaw: 'turn',
   },
   {
     kind: 'int',
     snapshotKey: 'billingMergeWindowMin',
     group: 'billing',
     configKey: 'mergeWindowMs',
-    defaultRaw: DEFAULT_BILLING_MERGE_WINDOW_MIN,
+    defaultRaw: DEFAULT_BILLING_MERGE_WINDOW_MIN * 60_000,
     min: SETTINGS_BOUNDS.minBillingMergeMinutes,
     max: SETTINGS_BOUNDS.maxBillingMergeMinutes,
     allowZero: true,
@@ -351,7 +367,12 @@ function cleanStringRecord(value: unknown): Record<string, string> {
   return out;
 }
 
+function isMergeMode(value: unknown): value is PluginSettingsSnapshot['billingMergeMode'] {
+  return value === 'turn' || value === 'window' || value === 'none';
+}
+
 function resolveField(spec: FieldSpec, raw: unknown): number | boolean | string {
+  if (spec.kind === 'mergeMode') return isMergeMode(raw) ? raw : spec.defaultRaw;
   if (spec.kind === 'bool') {
     return typeof raw === 'boolean' ? raw : spec.defaultRaw;
   }
@@ -402,6 +423,20 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   for (const spec of SETTING_SPECS) {
     const groupRec = asPlainRecord(rec[spec.group]);
     groups[spec.group][spec.configKey] = resolveField(spec, groupRec[spec.configKey]);
+  }
+
+  // Only an explicitly supplied legacy window selects a non-turn mode.
+  const { mergeMode, mergeWindowMs } = asPlainRecord(rec.billing);
+  if (
+    mergeMode === undefined &&
+    typeof mergeWindowMs === 'number' &&
+    Number.isFinite(mergeWindowMs)
+  ) {
+    if (mergeWindowMs === 0) groups.billing.mergeMode = 'none';
+    else if (mergeWindowMs > 0) groups.billing.mergeMode = 'window';
+  }
+  if (groups.billing.mergeMode === 'window' && groups.billing.mergeWindowMs === 0) {
+    groups.billing.mergeWindowMs = DEFAULT_BILLING_MERGE_WINDOW_MIN * 60_000;
   }
 
   const images = groups.images as {
@@ -490,7 +525,10 @@ export function validateSettingsPatch(
     if (!(key in rec)) continue;
     const val = rec[key];
 
-    if (spec.kind === 'bool') {
+    if (spec.kind === 'mergeMode') {
+      if (!isMergeMode(val)) return { ok: false, error: `${key} 必须是 turn、window 或 none。` };
+      patch[key] = val;
+    } else if (spec.kind === 'bool') {
       if (typeof val !== 'boolean') return { ok: false, error: `${key} 必须是布尔值。` };
       patch[key] = val;
     } else if (spec.kind === 'path') {

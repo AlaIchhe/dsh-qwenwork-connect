@@ -32,6 +32,8 @@ interface RawTitleState {
 
 interface BillingBinding {
   readonly siteId: SiteId;
+  readonly epoch: number;
+  readonly review?: boolean;
   billingId: string;
   /** The real session ID has been used for a request and must never migrate. */
   pinned: boolean;
@@ -45,12 +47,27 @@ type Attribution =
 
 export interface SessionTitleSyncHandle {
   /** Remember a model call's active site; returns its billing identity. */
-  remember(siteId: SiteId, sessionId: string): string;
+  remember(siteId: SiteId, sessionId: string, purpose?: string): string;
+  activeTurn(sessionId: string): Promise<number | undefined>;
   dispose(): void;
 }
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim() !== '';
+
+const MAX_BINDINGS = 1024;
+const groupId = (root: string, label: string) =>
+  `dsh-qwenwork-subagent:${JSON.stringify([root, label])}`;
+
+function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
+  const turn = event?.data?.turn;
+  return event?.type === 'turn/start' &&
+    typeof turn === 'number' &&
+    Number.isSafeInteger(turn) &&
+    turn > 0
+    ? turn
+    : undefined;
+}
 
 /** All tool variants emitted by the auto-review plugin belong to one bill row. */
 const normalizeSubagentTitle = (title: string): string => {
@@ -58,10 +75,12 @@ const normalizeSubagentTitle = (title: string): string => {
   return /^auto-review\s*:/.test(trimmed) ? 'auto-review' : trimmed;
 };
 
-const displayTitle = (parentTitle: string | undefined, childTitle: string): string =>
-  parentTitle === undefined || parentTitle.trim() === childTitle
-    ? childTitle
-    : `${parentTitle} · ${childTitle}`;
+const displayTitle = (parentTitle: string | undefined, childTitle: string): string => {
+  if (parentTitle === undefined || parentTitle.trim() === childTitle) return childTitle;
+  // Reserve space for the distinguishing label under QwenWork's 50-code-point cap.
+  const parentBudget = Math.max(16, 47 - Array.from(childTitle).length);
+  return `${Array.from(parentTitle).slice(0, parentBudget).join('')} · ${childTitle}`;
+};
 
 /** Validate the parts of a canonical DSH event this module depends on. */
 const eventRecord = (event: unknown): SessionLikeEvent | undefined => {
@@ -115,7 +134,39 @@ export function installSessionTitleSync(
 ): SessionTitleSyncHandle {
   const rawTitles = new Map<string, RawTitleState>();
   const bindings = new Map<string, BillingBinding>();
+  const children = new Map<string, Set<string>>();
+  // Session objects change on restore. Never reuse the previous object's live turn.
+  const turns = new WeakMap<SessionLike, number | undefined>();
   let disposed = false;
+
+  const forget = (id: string) => {
+    const root = bindings.get(id)?.rootId;
+    bindings.delete(id);
+    if (root === undefined) return;
+    const ids = children.get(root);
+    ids?.delete(id);
+    if (!ids?.size) children.delete(root);
+  };
+
+  const bind = (id: string, binding: BillingBinding) => {
+    forget(id);
+    bindings.set(id, binding);
+    if (binding.rootId !== undefined) {
+      const ids = children.get(binding.rootId) ?? new Set<string>();
+      ids.add(id);
+      children.set(binding.rootId, ids);
+    }
+    if (bindings.size > MAX_BINDINGS) forget(bindings.keys().next().value as string);
+  };
+
+  const titleState = (id: string) => {
+    const raw = rawTitles.get(id) ?? {};
+    rawTitles.delete(id);
+    rawTitles.set(id, raw);
+    if (rawTitles.size > MAX_BINDINGS * 2)
+      rawTitles.delete(rawTitles.keys().next().value as string);
+    return raw;
+  };
 
   const getSession = (sessionId: string): SessionLike | undefined =>
     ctx.get?.<OptionalSessionsService>('sessions')?.get(sessionId);
@@ -128,15 +179,15 @@ export function installSessionTitleSync(
   /** Title sync dedupes successful reports inside each runtime, not here. */
   const publish = (binding: BillingBinding, actualId: string) => {
     if (disposed) return;
-    const raw = rawTitles.get(actualId);
-    if (raw?.title === undefined) return;
+    const label = binding.review ? 'auto-review' : rawTitles.get(actualId)?.title;
+    if (label === undefined) return;
     const title =
       binding.rootId === undefined
-        ? raw.title
-        : displayTitle(rawTitles.get(binding.rootId)?.title, normalizeSubagentTitle(raw.title));
+        ? label
+        : displayTitle(rawTitles.get(binding.rootId)?.title, normalizeSubagentTitle(label));
     const runtime = options.runtimes.get(binding.siteId);
-    if (runtime === undefined) return;
-    void runtime.syncSessionTitle(binding.billingId, title).catch((error) => {
+    if (runtime === undefined || runtime.identityEpoch !== binding.epoch) return;
+    void runtime.syncSessionTitle(binding.billingId, title, binding.epoch).catch((error) => {
       options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error);
     });
   };
@@ -176,20 +227,34 @@ export function installSessionTitleSync(
     // A broken or cyclic parent link must not merge this session into a parent.
     if (rootId === undefined) return { resolved: false };
     ensureRaw(rootId, parent);
-    if (parent === undefined || raw.title === undefined) return { resolved: false, rootId };
+    if (parent === undefined) return { resolved: false };
+    if (raw.title === undefined) return { resolved: false, rootId };
     const childTitle = normalizeSubagentTitle(raw.title);
     return {
       resolved: true,
-      billingId: `dsh-qwenwork-subagent:${JSON.stringify([rootId, childTitle])}`,
+      billingId: groupId(rootId, childTitle),
       rootId,
     };
   };
 
-  const attach = (siteId: SiteId, sessionId: string): string => {
+  const attach = (siteId: SiteId, sessionId: string, review = false): string => {
+    const runtime = options.runtimes.get(siteId);
+    if (!runtime) return sessionId;
+    const epoch = runtime.identityEpoch;
     const raw = ensureRaw(sessionId, getSession(sessionId));
     const attribution = resolve(sessionId, raw);
+    if (review) {
+      // Built-in DSH review reuses the caller's session. Keep a separate
+      // binding so a later rename updates both rows, never the wrong one.
+      const rootId = attribution.rootId ?? sessionId;
+      const billingId = groupId(rootId, 'auto-review');
+      const binding = { siteId, epoch, rootId, billingId, review: true, pinned: false };
+      bind(billingId, binding);
+      publish(binding, billingId);
+      return billingId;
+    }
     let binding = bindings.get(sessionId);
-    if (binding?.siteId === siteId) {
+    if (binding?.siteId === siteId && binding.epoch === epoch) {
       // Only an unpinned synthetic group follows a child's normalized title.
       if (!binding.pinned && attribution.resolved) {
         binding.billingId = attribution.billingId;
@@ -202,29 +267,27 @@ export function installSessionTitleSync(
       binding = attribution.resolved
         ? {
             siteId,
+            epoch,
             billingId: attribution.billingId,
             pinned: attribution.billingId === sessionId,
             ...(attribution.rootId !== undefined ? { rootId: attribution.rootId } : {}),
           }
         : {
             siteId,
+            epoch,
             billingId: sessionId,
             pinned: true,
             ...(attribution.rootId !== undefined ? { rootId: attribution.rootId } : {}),
           };
-      bindings.set(sessionId, binding);
     }
+    bind(sessionId, binding);
     publish(binding, sessionId);
     return binding.billingId;
   };
 
   const applyRawTitle = (sessionId: string, title: string, source: TitleSource) => {
     if (disposed) return;
-    let raw = rawTitles.get(sessionId);
-    if (raw === undefined) {
-      raw = {};
-      rawTitles.set(sessionId, raw);
-    }
+    const raw = titleState(sessionId);
     // Explicit titles always win over descriptor labels.
     if (raw.source === 'title' && source !== 'title') return;
     if (raw.title === title) {
@@ -233,11 +296,15 @@ export function installSessionTitleSync(
     }
     raw.title = title;
     raw.source = source;
-    for (const [actualId, binding] of [...bindings]) {
-      if (actualId === sessionId || binding.rootId === sessionId) {
-        // A child title change can move an unpinned binding to another group.
-        attach(binding.siteId, actualId);
+    for (const actualId of [sessionId, ...(children.get(sessionId) ?? [])]) {
+      const binding = bindings.get(actualId);
+      if (!binding) continue;
+      if (options.runtimes.get(binding.siteId)?.identityEpoch !== binding.epoch) {
+        forget(actualId);
+        continue;
       }
+      if (binding.review || actualId !== sessionId) publish(binding, actualId);
+      else attach(binding.siteId, actualId);
     }
   };
 
@@ -247,14 +314,17 @@ export function installSessionTitleSync(
       // Current DSH exposes the canonical log synchronously. Reading it here is
       // essential: the first model call needs its final billing ID immediately.
       raw.hydration = 'done';
-      const found = titleFromEvents(session.snapshotEvents());
+      const snapshot = session.snapshotEvents();
+      const found = titleFromEvents(
+        session.inheritedEventCount ? snapshot.slice(session.inheritedEventCount) : snapshot,
+      );
       if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
       return;
     }
     if (typeof session.readEvents !== 'function') return;
     raw.hydration = 'pending';
     void Promise.resolve()
-      .then(() => session.readEvents?.())
+      .then(() => session.readEvents?.(session.inheritedEventCount ?? 0))
       .then(
         (events) => {
           if (disposed || rawTitles.get(sessionId) !== raw) return;
@@ -273,15 +343,16 @@ export function installSessionTitleSync(
 
   /** Read already-committed title data; callers may supply a session directly. */
   const ensureRaw = (sessionId: string, session: SessionLike | undefined): RawTitleState => {
-    let raw = rawTitles.get(sessionId);
-    if (raw === undefined) {
-      raw = {};
-      rawTitles.set(sessionId, raw);
-    }
+    const raw = titleState(sessionId);
     if (disposed || session === undefined) return raw;
-    const explicit = explicitTitle(session);
-    if (explicit !== undefined) applyRawTitle(sessionId, explicit, 'title');
-    hydrateFromLog(sessionId, session, raw);
+    try {
+      const explicit = explicitTitle(session);
+      if (explicit !== undefined) applyRawTitle(sessionId, explicit, 'title');
+      hydrateFromLog(sessionId, session, raw);
+    } catch {
+      // An optional projection can disappear while the host reloads.
+      options.logger?.debug?.('dsh-qwenwork-connect: 暂时无法读取会话标题');
+    }
     return raw;
   };
 
@@ -290,24 +361,57 @@ export function installSessionTitleSync(
     const record = eventRecord(event);
     const sessionId = eventSessionId(session);
     if (record === undefined || sessionId === undefined) return;
-    if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
+    if (record.type === 'turn/start' || record.type === 'turn/end') {
+      turns.set(session as SessionLike, turnNumber(record));
+    } else if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
       applyRawTitle(sessionId, record.data.title, 'title');
     } else if (record.type === 'subagent/descriptor' && isNonEmptyString(record.data?.label)) {
       applyRawTitle(sessionId, record.data.label, 'descriptor');
     }
   });
 
+  const offDisposed = ctx.on('session/disposed', (session: unknown) => {
+    const id = eventSessionId(session);
+    if (!id) return;
+    turns.delete(session as SessionLike);
+    rawTitles.delete(id);
+    forget(id);
+    for (const child of children.get(id) ?? []) forget(child);
+  });
+
   return {
-    remember(siteId, sessionId) {
+    remember(siteId, sessionId, purpose) {
       if (disposed) return sessionId;
-      return attach(siteId, sessionId);
+      return attach(siteId, sessionId, purpose === 'auto-review');
+    },
+    async activeTurn(sessionId) {
+      if (disposed) return undefined;
+      const session = getSession(sessionId);
+      if (!session) return undefined;
+      if (!turns.has(session)) {
+        // A hot reload may have missed turn/start. Read only the owned log
+        // once; live events received during the read take precedence.
+        try {
+          const events = await session.readEvents?.(session.inheritedEventCount ?? 0);
+          if (disposed || getSession(sessionId) !== session) return undefined;
+          if (!turns.has(session)) {
+            const last = events?.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end');
+            turns.set(session, turnNumber(last));
+          }
+        } catch {
+          return undefined;
+        }
+      }
+      return turns.get(session);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       off();
+      offDisposed();
       rawTitles.clear();
       bindings.clear();
+      children.clear();
     },
   };
 }

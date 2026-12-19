@@ -149,9 +149,13 @@ export const Config = z.object({
   billing: z
     .object({
       syncSessionTitle: z.boolean().default(defaults.billing.syncSessionTitle),
-      mergeWindowMs: z.number().default(defaults.billing.mergeWindowMs),
+      // Preserve omitted fields so the runtime can distinguish legacy window-only configs.
+      mergeMode: z.union([z.const('turn'), z.const('window'), z.const('none')]),
+      mergeWindowMs: z.number(),
     })
     .default(defaults.billing)
     .volatile()
-    .description('千问办公账单同步：将会话名称同步到账单，并按时间窗口合并同一会话的扣费记录'),
+    .description(
+      '默认按 DSH 轮次归集，支持固定窗口或不合并。开启标题同步将向千问办公发送会话名称，可能包含首条消息片段。',
+    ),
 });

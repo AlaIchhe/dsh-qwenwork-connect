@@ -119,7 +119,12 @@ export interface QwenWorkAdapterOptions {
    * Notify the host that this DSH session uses a QwenWork site and return the
    * billing identity: the session itself, or its subagent billing group.
    */
-  readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => string | undefined;
+  readonly onSessionUsed?: (
+    siteId: SiteId,
+    sessionId: string,
+    purpose?: string,
+  ) => string | undefined;
+  readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
 
 export class QwenWorkLlmAdapter extends LlmAdapter {
@@ -127,7 +132,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   private readonly getFs?: () => OptionalFsService | undefined;
   private readonly tracer?: DebugTracer;
-  private readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => string | undefined;
+  private readonly onSessionUsed: QwenWorkAdapterOptions['onSessionUsed'];
+  private readonly getActiveTurn: QwenWorkAdapterOptions['getActiveTurn'];
   private readonly pacer = new RequestPacer();
   private cachedRetryPolicy?: { readonly maxDelayMs: number; readonly policy: ResolvedRetryPolicy };
 
@@ -138,6 +144,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     this.getFs = options.getFs;
     this.tracer = options.tracer;
     this.onSessionUsed = options.onSessionUsed;
+    this.getActiveTurn = options.getActiveTurn;
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -347,9 +354,10 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? String(options.sessionId)
         : crypto.randomUUID();
     const hasExplicitSession = options.sessionId !== undefined && String(options.sessionId) !== '';
-    const billingSessionId = hasExplicitSession
-      ? (this.onSessionUsed?.(runtime.siteId, sessionId) ?? sessionId)
-      : sessionId;
+    const { mergeMode, mergeWindowMs } = cfg.billing;
+    const mergeable = hasExplicitSession && options.purpose !== 'session-title';
+    const turn =
+      mergeable && mergeMode === 'turn' ? await this.getActiveTurn?.(sessionId) : undefined;
 
     const maxOutputTokens =
       typeof options.maxTokens === 'number' && options.maxTokens > 0
@@ -376,17 +384,6 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       model: effectiveModel,
       protocol: effectiveProtocol,
     };
-    const mergeWindowMs = cfg.billing.mergeWindowMs;
-    const normalizedSession = normalizeDesktopSessionUuid(billingSessionId);
-    const mergeRequestId =
-      hasExplicitSession &&
-      mergeWindowMs > 0 &&
-      options.purpose !== 'session-title' &&
-      normalizedSession !== undefined
-        ? deterministicRequestId(
-            `dsh-qwenwork-turn:${runtime.siteId}:${normalizedSession}:${Math.floor(Date.now() / mergeWindowMs)}`,
-          )
-        : undefined;
     this.tracer?.record('request-start', {
       ...traceTarget,
       sessionId,
@@ -402,6 +399,25 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         () => runtime.config().pacing,
         options.signal,
       );
+      checkAbort(options.signal);
+      const billingSessionId = hasExplicitSession
+        ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose) ?? sessionId)
+        : sessionId;
+      // Turn numbers are local to the executing session. Two delegated tasks can
+      // share a billing row without their independent first turns colliding.
+      const group =
+        turn !== undefined
+          ? ['turn', sessionId, turn]
+          : mergeable && mergeMode === 'window' && mergeWindowMs > 0
+            ? ['window', mergeWindowMs, Math.floor(Date.now() / mergeWindowMs)]
+            : undefined;
+      const normalized = normalizeDesktopSessionUuid(billingSessionId);
+      const mergeRequestId =
+        group && normalized
+          ? deterministicRequestId(
+              JSON.stringify(['dsh-qwenwork', runtime.siteId, normalized, ...group]),
+            )
+          : undefined;
       startedAt = Date.now();
       const { response, requestId, events } = await runtime.openModelStream({
         protocol: effectiveProtocol,

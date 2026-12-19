@@ -44,7 +44,8 @@ test('syncSessionTitle posts normalized names and recovers from a timestamp conf
       });
     }
     if (target.includes('/api/chat-sessions/')) {
-      return new Response(JSON.stringify({ created_at: '2026-12-15T08:40:00.000000+00:00' }), {
+      const id = normalizeDesktopSessionUuid('dsh-session-abc');
+      return new Response(JSON.stringify({ id, created_at: '2026-12-15T08:40:00.000000+00:00' }), {
         status: 200,
       });
     }
@@ -53,7 +54,7 @@ test('syncSessionTitle posts normalized names and recovers from a timestamp conf
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store: createMemoryStore(credential()),
-    rawConfig: {},
+    rawConfig: { billing: { syncSessionTitle: true } },
     fetchImpl,
   });
 
@@ -81,7 +82,7 @@ test('syncSessionTitle retries failures and coalesces concurrent reports of the 
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store: createMemoryStore(credential()),
-    rawConfig: {},
+    rawConfig: { billing: { syncSessionTitle: true } },
     fetchImpl: async (url) => {
       if (!String(url).endsWith('/api/desktop-sessions/report')) {
         throw new Error(`unexpected fetch: ${String(url)}`);
@@ -120,15 +121,18 @@ test('syncSessionTitle serializes renames so a slow older report cannot overwrit
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store: createMemoryStore(credential()),
-    rawConfig: {},
+    rawConfig: { billing: { syncSessionTitle: true } },
     fetchImpl: async (url, init) => {
-      if (!String(url).endsWith('/api/desktop-sessions/report')) {
-        throw new Error(`unexpected fetch: ${String(url)}`);
-      }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { session_name?: string };
-      reports.push(body.session_name ?? '');
+      const uuid = normalizeDesktopSessionUuid('dsh-session-rename');
+      const isPost = reports.length === 0;
+      const path = isPost ? '/api/desktop-sessions/report' : `/api/chat-sessions/${uuid}`;
+      assert.ok(String(url).endsWith(path));
+      assert.equal(init?.method, isPost ? 'POST' : 'PATCH');
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (!isPost) assert.deepEqual(body, { name: '新标题' });
+      reports.push(isPost ? body.session_name : body.name);
       if (reports.length === 1) await gate;
-      return new Response('{"result":"ok"}', { status: 200 });
+      return new Response(null, { status: 204 });
     },
   });
 
@@ -149,7 +153,197 @@ test('syncSessionTitle serializes renames so a slow older report cannot overwrit
   }
 });
 
-test('adapter reuses one billing request id per session within the merge window', async () => {
+test('syncSessionTitle preserves A → B → A even with B in flight', async () => {
+  const gate = Promise.withResolvers<void>();
+  const reports: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credential()),
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      reports.push(body.name ?? body.session_name);
+      if (body.name === 'B') await gate.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    assert.equal(await runtime.syncSessionTitle('main', 'A'), true);
+    const b = runtime.syncSessionTitle('main', 'B');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(reports, ['A', 'B']);
+    const a = runtime.syncSessionTitle('main', 'A');
+    gate.resolve();
+    assert.deepEqual(await Promise.all([b, a]), [true, true]);
+    assert.deepEqual(reports, ['A', 'B', 'A']);
+  } finally {
+    gate.resolve();
+    runtime.dispose();
+  }
+});
+
+test('syncSessionTitle rejects unrelated, malformed or unchanged 409 records', async () => {
+  for (const variant of ['wrong-id', 'invalid-date', 'unchanged']) {
+    let posted: Record<string, string> = {};
+    const methods: string[] = [];
+    const runtime = new SiteRuntime({
+      siteId: 'cn',
+      store: createMemoryStore(credential()),
+      rawConfig: { billing: { syncSessionTitle: true } },
+      fetchImpl: async (_, init) => {
+        methods.push(String(init?.method));
+        if (init?.method === 'POST') {
+          posted = JSON.parse(String(init.body));
+          return new Response(null, { status: 409 });
+        }
+        return Response.json({
+          id: variant === 'wrong-id' ? 'other' : posted.session_id,
+          created_at:
+            variant === 'unchanged'
+              ? posted.created_at
+              : variant === 'invalid-date'
+                ? 'not a date'
+                : '2020-01-01T00:00:00Z',
+        });
+      },
+    });
+    try {
+      assert.equal(await runtime.syncSessionTitle('main', 'A'), false);
+      assert.deepEqual(methods, ['POST', 'GET']);
+    } finally {
+      runtime.dispose();
+    }
+  }
+});
+
+test('syncSessionTitle re-registers after missing PATCH target but not other failures', async () => {
+  const methods: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credential()),
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (url, init) => {
+      methods.push(String(init?.method));
+      if (methods.length === 4)
+        return Response.json(
+          {
+            code: 'NOT_FOUND',
+            detail: { resource_type: 'Session', resource_id: String(url).split('/').at(-1) },
+          },
+          { status: 404 },
+        );
+      return new Response(null, { status: [201, 500, 404, 404, 204][methods.length - 1] });
+    },
+  });
+  try {
+    assert.equal(await runtime.syncSessionTitle('main', 'A'), true);
+    assert.equal(await runtime.syncSessionTitle('main', 'B'), false);
+    assert.equal(await runtime.syncSessionTitle('main', 'B'), false);
+    assert.equal(await runtime.syncSessionTitle('main', 'B'), true);
+    assert.deepEqual(methods, ['POST', 'PATCH', 'PATCH', 'PATCH', 'POST']);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('syncSessionTitle cancels stale queued writes and rejects old host bindings', async () => {
+  for (const action of ['logout', 'invalidate', 'dispose', 'disable']) {
+    const gate = Promise.withResolvers<void>();
+    const billing = { syncSessionTitle: true };
+    const store = createMemoryStore(credential());
+    const signals: AbortSignal[] = [];
+    const runtime = new SiteRuntime({
+      siteId: 'cn',
+      store,
+      rawConfig: () => ({ billing }),
+      fetchImpl: async (_, init) => {
+        if (init?.signal) signals.push(init.signal);
+        await gate.promise;
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      const epoch = runtime.identityEpoch;
+      const a = runtime.syncSessionTitle('main', 'A', epoch);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(signals.length, 1);
+      const b = runtime.syncSessionTitle('main', 'B', epoch);
+      if (action === 'logout') {
+        await runtime.logout();
+        await store.write('cn', credential());
+      } else if (action === 'invalidate') runtime.invalidateCaches();
+      else if (action === 'dispose') runtime.dispose();
+      else billing.syncSessionTitle = false;
+      if (action !== 'disable') {
+        assert.notEqual(runtime.identityEpoch, epoch);
+        assert.equal(signals[0]?.aborted, true);
+      }
+      gate.resolve();
+      assert.deepEqual(await Promise.all([a, b]), [false, false]);
+      assert.equal(await runtime.syncSessionTitle('main', 'C', epoch), false);
+      assert.equal(signals.length, 1);
+    } finally {
+      gate.resolve();
+      runtime.dispose();
+    }
+  }
+});
+
+test('syncSessionTitle binds an untitled session at T2 acquisition before its first title', async () => {
+  const store = createMemoryStore(credential());
+  const paths: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (url) => {
+      paths.push(new URL(String(url)).pathname);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const epoch = runtime.identityEpoch;
+    await runtime.ping();
+    assert.ok(paths.includes('/api/desktop-sessions'));
+    const old = credential();
+    await store.write('cn', { ...old, user: { ...old.user, teamId: 'other' } });
+    assert.equal(await runtime.syncSessionTitle('main', 'late title', epoch), false);
+    assert.notEqual(runtime.identityEpoch, epoch);
+    assert.ok(!paths.includes('/api/desktop-sessions/report'));
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('syncSessionTitle fails closed on external credential replacement within an epoch', async () => {
+  const store = createMemoryStore(credential());
+  const methods: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (_, init) => {
+      methods.push(String(init?.method));
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const epoch = runtime.identityEpoch;
+    assert.equal(await runtime.syncSessionTitle('main', 'A', epoch), true);
+    const old = credential();
+    await store.write('cn', { ...old, user: { ...old.user, id: 'other' } });
+    assert.equal(await runtime.syncSessionTitle('main', 'B', epoch), false);
+    assert.notEqual(runtime.identityEpoch, epoch);
+    assert.equal(await runtime.syncSessionTitle('main', 'C', epoch), false);
+    assert.deepEqual(methods, ['POST']);
+    assert.equal(await runtime.syncSessionTitle('main', 'A', runtime.identityEpoch), true);
+    assert.deepEqual(methods, ['POST', 'POST']);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('adapter separates real turns, fixed windows and ungrouped calls', async () => {
   const requestIds: Array<string | null> = [];
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url);
@@ -179,22 +373,28 @@ test('adapter reuses one billing request id per session within the merge window'
     }
     throw new Error(`unexpected fetch: ${target}`);
   };
+  let billing: Record<string, unknown> = { mergeWindowMs: 1_800_000 };
+  let turn: number | undefined;
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store: createMemoryStore(credential()),
-    rawConfig: { pacing: { enabled: false }, billing: { mergeWindowMs: 1_800_000 } },
+    rawConfig: () => ({ pacing: { enabled: false }, billing }),
     fetchImpl,
   });
-  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+  const adapter = new QwenWorkLlmAdapter({
+    runtimes: new Map([['cn', runtime]]),
+    getActiveTurn: async () => turn,
+  });
   const realNow = Date.now;
   const base = Math.floor(Date.now() / 1_800_000) * 1_800_000;
-  const send = async (at: number) => {
+  const send = async (at: number, purpose?: 'session-title') => {
     Date.now = () => at;
     try {
       for await (const _chunk of adapter.stream({
         provider: 'qwenwork',
         model: 'flash',
         sessionId: 'dsh-session-abc' as never,
+        ...(purpose ? { purpose: purpose as never } : {}),
         messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
       })) {
         /* consume */
@@ -213,6 +413,24 @@ test('adapter reuses one billing request id per session within the merge window'
     assert.ok(requestIds[0]);
     assert.equal(requestIds[0], requestIds[1]);
     assert.notEqual(requestIds[1], requestIds[2]);
+    billing = {};
+    turn = 1;
+    await send(base + 1_799_999);
+    await send(base + 1_800_001);
+    assert.equal(requestIds[3], requestIds[4]);
+    turn = 2;
+    await send(base + 1_800_002);
+    assert.notEqual(requestIds[4], requestIds[5]);
+    await send(base + 1_800_003, 'session-title');
+    await send(base + 1_800_003, 'session-title');
+    turn = undefined;
+    await send(base + 1_800_004);
+    await send(base + 1_800_004);
+    billing = { mergeMode: 'none' };
+    turn = 2;
+    await send(base + 1_800_005);
+    await send(base + 1_800_005);
+    assert.equal(new Set(requestIds.slice(5)).size, 7);
   } finally {
     Date.now = realNow;
     runtime.dispose();
@@ -295,22 +513,27 @@ test('adapter bills subagents by parent + title while prompt caches keep their r
   const runtime = new SiteRuntime({
     siteId: 'cn',
     store: createMemoryStore(credential()),
-    rawConfig: { pacing: { enabled: false }, billing: { mergeWindowMs: 1_800_000 } },
+    rawConfig: {
+      pacing: { enabled: false },
+      billing: { syncSessionTitle: true, mergeWindowMs: 1_800_000 },
+    },
     fetchImpl,
   });
   const titleSync = installSessionTitleSync(ctx, { runtimes: new Map([['cn', runtime]]) });
   const adapter = new QwenWorkLlmAdapter({
     runtimes: new Map([['cn', runtime]]),
-    onSessionUsed: (siteId, sessionId) => titleSync.remember(siteId, sessionId),
+    onSessionUsed: titleSync.remember,
+    getActiveTurn: titleSync.activeTurn,
   });
   const realNow = Date.now;
   const base = Math.floor(Date.now() / 1_800_000) * 1_800_000;
-  const send = async (sessionId: string, at: number) => {
+  const send = async (sessionId: string, at: number, purpose?: 'auto-review') => {
     Date.now = () => at;
     for await (const _chunk of adapter.stream({
       provider: 'qwenwork',
       model: 'flash',
       sessionId: sessionId as never,
+      ...(purpose ? { purpose: purpose as never } : {}),
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     })) {
       /* consume */
@@ -392,9 +615,68 @@ test('adapter bills subagents by parent + title while prompt caches keep their r
       'other-review',
       'review-a',
     ]);
+    await send('root', base + 120_000, 'auto-review');
+    await send('research-a', base + 121_000, 'auto-review');
+    await send('other-root', base + 122_000, 'auto-review');
+    assert.deepEqual(requestIds.slice(-3), [reviewA, reviewA, otherReview]);
+    assert.deepEqual(billedSessionIds.slice(-3), [
+      billedSessionIds[2],
+      billedSessionIds[2],
+      billedSessionIds[7],
+    ]);
+    assert.deepEqual(cacheKeys.slice(-3), ['root', 'research-a', 'other-root']);
   } finally {
     Date.now = realNow;
     titleSync.dispose();
+    runtime.dispose();
+  }
+});
+
+test('old title events after logout cannot send fallback text to a replacement account', async () => {
+  const store = createMemoryStore(credential());
+  const writes: string[] = [];
+  let enabled = false;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: () => (enabled ? { billing: { syncSessionTitle: true } } : {}),
+    fetchImpl: async (_, init) => {
+      writes.push(JSON.parse(String(init?.body)).session_name);
+      return new Response(null, { status: 204 });
+    },
+  });
+  const session = { id: 's', header: { id: 's' } };
+  let notify: (session: unknown, event: unknown) => void = () => {};
+  const ctx = {
+    get: (name: string) => (name === 'sessions' ? { get: () => session } : undefined),
+    on: (name: string, cb: typeof notify) => {
+      if (name === 'session/event') notify = cb;
+      return () => {};
+    },
+  } as unknown as HostContext;
+  const sync = installSessionTitleSync(ctx, { runtimes: new Map([['cn', runtime]]) });
+  const rename = (title: string) =>
+    notify(session, { type: 'session/title', data: { title, source: { kind: 'fallback' } } });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    sync.remember('cn', 's');
+    rename('first message');
+    await flush();
+    assert.deepEqual(writes, []);
+    enabled = true;
+    sync.remember('cn', 's');
+    await flush();
+    await runtime.logout();
+    const old = credential();
+    await store.write('cn', { ...old, user: { ...old.user, id: 'other' } });
+    rename('private rename');
+    await flush();
+    assert.deepEqual(writes, ['first message']);
+    sync.remember('cn', 's');
+    await flush();
+    assert.deepEqual(writes, ['first message', 'private rename']);
+  } finally {
+    sync.dispose();
     runtime.dispose();
   }
 });
