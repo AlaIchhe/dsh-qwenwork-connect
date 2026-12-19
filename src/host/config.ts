@@ -146,4 +146,12 @@ export const Config = z.object({
     .default(defaults.debugTrace)
     .volatile()
     .description('请求级异步 JSONL 诊断日志（默认关闭）'),
+  billing: z
+    .object({
+      syncSessionTitle: z.boolean().default(defaults.billing.syncSessionTitle),
+      mergeWindowMs: z.number().default(defaults.billing.mergeWindowMs),
+    })
+    .default(defaults.billing)
+    .volatile()
+    .description('千问办公账单同步：将会话名称同步到账单，并按时间窗口合并同一会话的扣费记录'),
 });

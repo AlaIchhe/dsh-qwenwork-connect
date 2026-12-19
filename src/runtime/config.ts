@@ -30,6 +30,7 @@ export const DEFAULT_IMAGE_PIXEL_BUDGET = 4_194_304; // 2048 x 2048
 export const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 export const DEFAULT_PACING_MIN_INTERVAL_MS = 0;
 export const DEFAULT_PACING_COOLDOWN_BUFFER_MS = 500;
+export const DEFAULT_BILLING_MERGE_WINDOW_MIN = 30;
 
 export const SETTINGS_BOUNDS = Object.freeze({
   minOutputTokens: 256,
@@ -52,6 +53,8 @@ export const SETTINGS_BOUNDS = Object.freeze({
   maxPacingIntervalMs: 60_000,
   maxPacingBufferMs: 60_000,
   maxPathLength: 1024,
+  minBillingMergeMinutes: 1,
+  maxBillingMergeMinutes: 24 * 60,
 });
 
 export interface ResolvedPluginConfig {
@@ -93,6 +96,10 @@ export interface ResolvedPluginConfig {
   readonly debugTrace: {
     readonly enabled: boolean;
     readonly logPath: string;
+  };
+  readonly billing: {
+    readonly syncSessionTitle: boolean;
+    readonly mergeWindowMs: number;
   };
 }
 
@@ -269,6 +276,24 @@ const SETTING_SPECS: readonly FieldSpec[] = [
     configKey: 'logPath',
     defaultRaw: '',
   },
+  {
+    kind: 'bool',
+    snapshotKey: 'billingSyncSessionTitle',
+    group: 'billing',
+    configKey: 'syncSessionTitle',
+    defaultRaw: true,
+  },
+  {
+    kind: 'int',
+    snapshotKey: 'billingMergeWindowMin',
+    group: 'billing',
+    configKey: 'mergeWindowMs',
+    defaultRaw: DEFAULT_BILLING_MERGE_WINDOW_MIN,
+    min: SETTINGS_BOUNDS.minBillingMergeMinutes,
+    max: SETTINGS_BOUNDS.maxBillingMergeMinutes,
+    allowZero: true,
+    scale: 60_000,
+  },
 ];
 
 export function unwrapVolatileRef(value: unknown): unknown {
@@ -371,6 +396,7 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
     vpc: {},
     stallGuard: {},
     debugTrace: {},
+    billing: {},
   };
 
   for (const spec of SETTING_SPECS) {
@@ -426,6 +452,7 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
       targetAliases: cleanStringRecord(rawPacing.targetAliases),
     },
     debugTrace: groups.debugTrace as ResolvedPluginConfig['debugTrace'],
+    billing: groups.billing as ResolvedPluginConfig['billing'],
   };
 }
 

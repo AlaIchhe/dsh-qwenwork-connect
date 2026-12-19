@@ -124,6 +124,9 @@ export interface PluginSettingsSnapshot {
   readonly vpcInsecureTls: boolean;
   readonly debugTraceEnabled: boolean;
   readonly debugTraceLogPath: string;
+  readonly billingSyncSessionTitle: boolean;
+  /** 0 = do not merge billing rows; otherwise the per-session aggregation window in minutes. */
+  readonly billingMergeWindowMin: number;
 }
 
 export type PluginSettingsPatch = Partial<PluginSettingsSnapshot>;
