@@ -5,7 +5,10 @@
  * session bill separately, grouped by their own title event. Their billing ID
  * is synthetic (top-level session + subagent title), and their display name is
  * `top-level title · subagent title`. `auto-review: <tool>` variants share the
- * `auto-review` group. The real model session ID is never rewritten.
+ * `auto-review` group. If the first request precedes the metadata needed to
+ * identify a group, that first real ID stays pinned while its title is synced;
+ * a billed request cannot be moved to a different row later. The real model
+ * session ID is never rewritten.
  */
 
 import type { SiteRuntime } from '../runtime/site-runtime.js';
@@ -35,9 +38,12 @@ interface BillingGroup {
 interface TrackedSession {
   readonly actualId: string;
   readonly siteId: SiteId;
-  readonly role: BillingRole;
-  readonly rootId: string;
   readonly billingId: string;
+  /** First seen before grouping metadata was available. Its ID never migrates. */
+  readonly provisional: boolean;
+  role: BillingRole;
+  rootId: string;
+  title?: string;
 }
 
 interface Attribution {
@@ -45,6 +51,7 @@ interface Attribution {
   readonly rootId: string;
   readonly role: BillingRole;
   readonly title?: string;
+  readonly provisional?: boolean;
 }
 
 export interface SessionTitleSyncHandle {
@@ -61,6 +68,11 @@ const normalizeSubagentTitle = (title: string): string => {
   const trimmed = title.trim();
   return /^auto-review\s*:/.test(trimmed) ? 'auto-review' : trimmed;
 };
+
+const displayTitle = (parentTitle: string | undefined, childTitle: string): string =>
+  parentTitle === undefined || parentTitle.trim() === childTitle
+    ? childTitle
+    : `${parentTitle} · ${childTitle}`;
 
 /** Validate the parts of a canonical DSH event this module depends on. */
 const eventRecord = (event: unknown): SessionLikeEvent | undefined => {
@@ -151,7 +163,13 @@ export function installSessionTitleSync(
     const raw = ensureRaw(sessionId, session);
     const header = session?.header;
     if (header?.origin !== 'subagent') {
-      return { billingId: sessionId, rootId: sessionId, role: 'main', title: raw.title };
+      return {
+        billingId: sessionId,
+        rootId: sessionId,
+        role: 'main',
+        title: raw.title,
+        provisional: header === undefined,
+      };
     }
 
     const visited = new Set([sessionId]);
@@ -169,26 +187,64 @@ export function installSessionTitleSync(
 
       const childTitle = raw.title === undefined ? undefined : normalizeSubagentTitle(raw.title);
       if (childTitle === undefined) {
-        return { billingId: sessionId, rootId: parentId, role: 'subagent' };
+        return { billingId: sessionId, rootId: parentId, role: 'subagent', provisional: true };
       }
       const parentTitle = parentRaw?.title;
       return {
         billingId: `dsh-qwenwork-subagent:${JSON.stringify([parentId, childTitle])}`,
         rootId: parentId,
         role: 'subagent',
-        title: parentTitle === undefined ? childTitle : `${parentTitle} · ${childTitle}`,
+        title: displayTitle(parentTitle, childTitle),
+        provisional: parent === undefined,
       };
     }
 
     // A broken or cyclic parent link must not merge this session into a parent.
-    return { billingId: sessionId, rootId: sessionId, role: 'main', title: raw.title };
+    return {
+      billingId: sessionId,
+      rootId: sessionId,
+      role: 'main',
+      title: raw.title,
+      provisional: true,
+    };
   };
 
   const attach = (siteId: SiteId, sessionId: string): string => {
     const attribution = resolve(sessionId);
-    tracked.set(sessionId, { actualId: sessionId, siteId, ...attribution });
-    publish(siteId, attribution.billingId, attribution.title);
-    return attribution.billingId;
+    const existing = tracked.get(sessionId);
+    const provisional =
+      existing?.siteId === siteId ? existing.provisional : attribution.provisional === true;
+    const billingId =
+      existing?.siteId === siteId && (existing.provisional || attribution.provisional === true)
+        ? existing.billingId
+        : provisional
+          ? sessionId
+          : attribution.billingId;
+    if (existing === undefined || existing.siteId !== siteId) {
+      tracked.set(sessionId, {
+        actualId: sessionId,
+        siteId,
+        billingId,
+        provisional,
+        role: attribution.role,
+        rootId: attribution.rootId,
+        ...(attribution.title !== undefined ? { title: attribution.title } : {}),
+      });
+    } else {
+      // A provisional binding adopts newly discovered relationships (for parent
+      // renames), but never its synthetic billing ID. A settled binding keeps
+      // the existing title-group behavior.
+      const current = attribution.provisional === true && !provisional ? undefined : attribution;
+      if (current !== undefined) {
+        if (current.role === 'subagent' || existing.role === 'main') {
+          existing.role = current.role;
+          existing.rootId = current.rootId;
+        }
+        if (current.title !== undefined) existing.title = current.title;
+      }
+    }
+    publish(siteId, billingId, tracked.get(sessionId)?.title ?? attribution.title);
+    return billingId;
   };
 
   const refreshTracked = (sessionId: string) => {

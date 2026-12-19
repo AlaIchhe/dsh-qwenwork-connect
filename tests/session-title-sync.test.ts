@@ -268,7 +268,7 @@ test('the first request uses a committed snapshot synchronously; inherited descr
   handle.dispose();
 });
 
-test('async-only log fallback hydrates a child without delaying the first call', async () => {
+test('async-only log fallback keeps the billed child ID and syncs its title after hydration', async () => {
   const root = { id: 'root', header: { id: 'root' } };
   const child = {
     id: 'async-child',
@@ -285,11 +285,10 @@ test('async-only log fallback hydrates a child without delaying the first call',
   handle.remember('cn', 'root');
   assert.equal(handle.remember('cn', 'async-child'), 'async-child');
   await flush();
-  const id = handle.remember('cn', 'async-child');
-  assert.notEqual(id, 'async-child');
+  assert.equal(handle.remember('cn', 'async-child'), 'async-child');
   assert.deepEqual(synced, [
     ['root', '父标题'],
-    [id, '父标题 · auto-review'],
+    ['async-child', '父标题 · auto-review'],
   ]);
   handle.dispose();
 });
@@ -317,11 +316,40 @@ test('an explicit title arriving during async hydration wins and late descriptor
   resolveEvents?.([descriptor('后到的旧标签')]);
   await flush();
   emit(child, descriptor('更晚的标签'));
+  assert.equal(id, 'child-race');
   assert.deepEqual(synced, [
     ['root', '父标题'],
-    [id, '父标题 · 先到的真实标题'],
+    ['child-race', '父标题 · 先到的真实标题'],
   ]);
-  assert.notEqual(id, 'child-race');
+  handle.dispose();
+});
+
+test('a child first seen before its metadata keeps syncing titles to the already billed row', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const sessions: Record<string, unknown> = { root };
+  const child = childSession('mnemon-review-child', 'root', []);
+  let parentTitle = '父标题';
+  const { handle, synced, emit } = harness({
+    sessions,
+    title: (session) => (session === root ? parentTitle : undefined),
+  });
+
+  handle.remember('cn', 'root');
+  // The model call arrives before the child is visible or has emitted a title.
+  assert.equal(handle.remember('cn', 'mnemon-review-child'), 'mnemon-review-child');
+  assert.deepEqual(synced, [['root', '父标题']]);
+
+  // A live title can reach the connector before the session service resolves it.
+  emit(child, explicit('Mnemon · Idle review'));
+  assert.deepEqual(synced.at(-1), ['mnemon-review-child', 'Mnemon · Idle review']);
+  sessions['mnemon-review-child'] = child;
+  assert.equal(handle.remember('cn', 'mnemon-review-child'), 'mnemon-review-child');
+  assert.deepEqual(synced.at(-1), ['mnemon-review-child', '父标题 · Mnemon · Idle review']);
+
+  parentTitle = '更新后的父标题';
+  emit(root, explicit(parentTitle));
+  assert.deepEqual(synced.at(-1), ['mnemon-review-child', '更新后的父标题 · Mnemon · Idle review']);
+  assert.equal(handle.remember('cn', 'mnemon-review-child'), 'mnemon-review-child');
   handle.dispose();
 });
 
