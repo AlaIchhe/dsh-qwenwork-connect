@@ -13,7 +13,7 @@ interface Harness {
 }
 
 function harness(options: {
-  readonly sessions?: Readonly<Record<string, Record<string, unknown>>>;
+  readonly sessions?: Readonly<Record<string, unknown>>;
   readonly title?: (session: unknown) => string | undefined;
   readonly logger?: { warn?: (...args: unknown[]) => void };
 }): Harness {
@@ -52,158 +52,322 @@ const descriptor = (label: string): SessionLikeEvent => ({
   type: 'subagent/descriptor',
   data: { version: 3, mode: 'continuable', provider: 'spawn', label },
 });
-
+const explicit = (title: string): SessionLikeEvent => ({ type: 'session/title', data: { title } });
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-test('subagent descriptor labels sync when live events arrive and yield to real titles', () => {
-  const child = { id: '55d1f088-45da-4abe-948b-97a031b0ff52' };
-  const { handle, synced, emit } = harness({ sessions: { [child.id]: child } });
+const childSession = (
+  id: string,
+  parentSession: string,
+  events: readonly SessionLikeEvent[] | (() => readonly SessionLikeEvent[]),
+) => ({
+  id,
+  header: { id, origin: 'subagent', parentSession, agentPreset: 'standard' },
+  snapshotEvents: () => (typeof events === 'function' ? events() : events),
+});
 
-  handle.remember('cn', child.id);
+test('top-level sessions keep their own billing identity and follow explicit titles', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const { handle, synced, emit } = harness({ sessions: { root } });
+
+  assert.equal(handle.remember('cn', 'root'), 'root');
   assert.deepEqual(synced, []);
 
-  emit(child, descriptor('查 OPS 常驻工具为何仍需 discover'));
-  assert.deepEqual(synced, [[child.id, '查 OPS 常驻工具为何仍需 discover']]);
+  emit(root, explicit('初始标题'));
+  emit(root, explicit('初始标题'));
+  emit(root, descriptor('顶层不使用子智能体标签'));
+  assert.deepEqual(synced, [['root', '初始标题']]);
 
-  // Repeated descriptor notifications and blank labels do not resend or clear.
-  emit(child, descriptor('查 OPS 常驻工具为何仍需 discover'));
-  emit(child, descriptor('   '));
-  assert.equal(synced.length, 1);
-
-  emit(child, { type: 'session/title', data: { title: '子智能体最终标题' } });
+  emit(root, explicit('更新后的标题'));
   assert.deepEqual(synced, [
-    [child.id, '查 OPS 常驻工具为何仍需 discover'],
-    [child.id, '子智能体最终标题'],
+    ['root', '初始标题'],
+    ['root', '更新后的标题'],
   ]);
-
-  // A late descriptor can never override an explicit title.
-  emit(child, descriptor('迟到的旧标签'));
-  assert.equal(synced.length, 2);
-
   handle.dispose();
-  emit(child, { type: 'session/title', data: { title: '已销毁' } });
+  emit(root, explicit('已销毁'));
   assert.equal(synced.length, 2);
 });
 
-test('a descriptor already persisted before the first request is recovered asynchronously', async () => {
-  const child = {
-    id: '55d1f088-45da-4abe-948b-97a031b0ff52',
-    async readEvents() {
-      return [descriptor('查内置工具抹BOM是bug还是参数')];
-    },
-  };
+test('all auto-review tool variants under one parent share one synthetic billing row', () => {
+  const parentTitle = '检查dsh仓库分支差异与合并';
+  const root = { id: 'root', header: { id: 'root' } };
+  const a = childSession('auto-review-a', 'root', [descriptor('auto-review: pwsh')]);
+  const b = childSession('auto-review-b', 'root', [descriptor('auto-review: read')]);
+  const c = childSession('auto-review-c', 'root', [descriptor('auto-review: apply_patch')]);
   const { handle, synced, emit } = harness({
-    sessions: { [child.id]: child },
-    // DSH's title service has no entry for subagent-origin sessions.
+    sessions: { root, 'auto-review-a': a, 'auto-review-b': b, 'auto-review-c': c },
+    title: (session) => (session === root ? parentTitle : undefined),
+  });
+
+  assert.equal(handle.remember('cn', 'root'), 'root');
+  const first = handle.remember('cn', 'auto-review-a');
+  assert.notEqual(first, 'auto-review-a');
+  assert.equal(handle.remember('cn', 'auto-review-b'), first);
+  assert.equal(handle.remember('cn', 'auto-review-c'), first);
+  assert.deepEqual(synced, [
+    ['root', parentTitle],
+    [first, `${parentTitle} · auto-review`],
+  ]);
+
+  // A tool-label change within the plugin stays in the same row.
+  emit(a, descriptor('auto-review: write'));
+  handle.remember('cn', 'auto-review-a');
+  assert.equal(synced.length, 2);
+  handle.dispose();
+});
+
+test('each parent has its own auto-review row and parent renames refresh child names', () => {
+  const titles: Record<string, string> = { root1: '第一个会话', root2: '第二个会话' };
+  const root1 = { id: 'root1', header: { id: 'root1' } };
+  const root2 = { id: 'root2', header: { id: 'root2' } };
+  const a = childSession('review-a', 'root1', [descriptor('auto-review: pwsh')]);
+  const b = childSession('review-b', 'root1', [descriptor('auto-review: read')]);
+  const other = childSession('review-other', 'root2', [descriptor('auto-review: pwsh')]);
+  const { handle, synced, emit } = harness({
+    sessions: { root1, root2, 'review-a': a, 'review-b': b, 'review-other': other },
+    title: (session) => titles[(session as { id?: string }).id ?? ''],
+  });
+
+  handle.remember('cn', 'root1');
+  const one = handle.remember('cn', 'review-a');
+  handle.remember('cn', 'root2');
+  const two = handle.remember('cn', 'review-other');
+  assert.notEqual(one, 'review-a');
+  assert.notEqual(two, 'review-other');
+  assert.notEqual(one, two);
+  assert.deepEqual(synced.slice(-3), [
+    [one, '第一个会话 · auto-review'],
+    ['root2', '第二个会话'],
+    [two, '第二个会话 · auto-review'],
+  ]);
+
+  titles.root1 = '重命名的会话';
+  emit(root1, explicit('重命名的会话'));
+  assert.deepEqual(synced.slice(-2), [
+    ['root1', '重命名的会话'],
+    [one, '重命名的会话 · auto-review'],
+  ]);
+  // Another reviewer in the same group reuses the already refreshed name.
+  assert.equal(handle.remember('cn', 'review-b'), one);
+  assert.equal(synced.length, 6);
+  handle.dispose();
+});
+
+test('ordinary subagents group by title within a parent, not across titles or parents', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const otherRoot = { id: 'other', header: { id: 'other' } };
+  const research = '调研金山文档WPS云盘上传API';
+  const a = childSession('child-a', 'root', [descriptor(research)]);
+  const b = childSession('child-b', 'root', [descriptor(`  ${research}  `)]);
+  const c = childSession('child-c', 'root', [descriptor('另一个普通任务')]);
+  const d = childSession('child-d', 'other', [descriptor(research)]);
+  const { handle, synced, emit } = harness({
+    sessions: { root, other: otherRoot, 'child-a': a, 'child-b': b, 'child-c': c, 'child-d': d },
+    title: (session) =>
+      session === root ? '检查仓库' : session === otherRoot ? '另一个会话' : undefined,
+  });
+
+  handle.remember('cn', 'root');
+  const first = handle.remember('cn', 'child-a');
+  assert.equal(handle.remember('cn', 'child-b'), first);
+  const second = handle.remember('cn', 'child-c');
+  handle.remember('cn', 'other');
+  const elsewhere = handle.remember('cn', 'child-d');
+  assert.equal(new Set([first, second, elsewhere, 'child-a', 'child-c']).size, 5);
+  assert.deepEqual(synced, [
+    ['root', '检查仓库'],
+    [first, `检查仓库 · ${research}`],
+    [second, '检查仓库 · 另一个普通任务'],
+    ['other', '另一个会话'],
+    [elsewhere, `另一个会话 · ${research}`],
+  ]);
+
+  // A later explicit child title starts a new billing group, leaving old bills untouched.
+  emit(a, explicit('普通子智能体最终标题'));
+  assert.deepEqual(synced.at(-1), [
+    handle.remember('cn', 'child-a'),
+    '检查仓库 · 普通子智能体最终标题',
+  ]);
+  assert.notEqual(synced.at(-1)?.[0], first);
+  handle.dispose();
+});
+
+test('nested descendants belong to the top-level session and late parent titles backfill names', () => {
+  const titles: Record<string, string | undefined> = {};
+  const root = { id: 'root', header: { id: 'root' } };
+  const middle = childSession('middle', 'root', [descriptor('普通中间任务')]);
+  const leaf = childSession('leaf', 'middle', [descriptor('普通叶子任务')]);
+  const reviewer = childSession('reviewer', 'middle', [descriptor('auto-review: read')]);
+  const { handle, synced, emit } = harness({
+    sessions: { root, middle, leaf, reviewer },
+    title: (session) => titles[(session as { id?: string }).id ?? ''],
+  });
+
+  const leafId = handle.remember('cn', 'leaf');
+  const reviewerId = handle.remember('cn', 'reviewer');
+  // Before the parent receives a title, the subagent title alone is displayed.
+  assert.deepEqual(synced, [
+    [leafId, '普通叶子任务'],
+    [reviewerId, 'auto-review'],
+  ]);
+
+  titles.root = '迟到的父标题';
+  emit(root, explicit('迟到的父标题'));
+  assert.deepEqual(synced.slice(-2), [
+    [leafId, '迟到的父标题 · 普通叶子任务'],
+    [reviewerId, '迟到的父标题 · auto-review'],
+  ]);
+  // Middle is an ordinary child of root, never the top-level billing root.
+  assert.notEqual(handle.remember('cn', 'middle'), 'middle');
+  assert.deepEqual(synced.at(-1), [handle.remember('cn', 'middle'), '迟到的父标题 · 普通中间任务']);
+  handle.dispose();
+});
+
+test('side/rewind forks bill independently and broken parent links never merge into another session', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const side = { id: 'side', header: { id: 'side', origin: 'side', parentSession: 'root' } };
+  const cycleA = childSession('cycle-a', 'cycle-b', [descriptor('普通循环任务')]);
+  const cycleB = childSession('cycle-b', 'cycle-a', []);
+  const self = childSession('self', 'self', [descriptor('普通自引用任务')]);
+  const { handle, synced } = harness({
+    sessions: { root, side, 'cycle-a': cycleA, 'cycle-b': cycleB, self },
     title: () => undefined,
   });
 
-  // The first model request arrives before this module observed the child.
-  handle.remember('cn', child.id);
-  assert.deepEqual(synced, []);
-  await flush();
-  assert.deepEqual(synced, [[child.id, '查内置工具抹BOM是bug还是参数']]);
-
-  emit(child, { type: 'session/title', data: { title: '显式标题' } });
+  assert.equal(handle.remember('cn', 'root'), 'root');
+  assert.equal(handle.remember('cn', 'side'), 'side');
+  assert.equal(handle.remember('cn', 'cycle-a'), 'cycle-a');
+  assert.equal(handle.remember('cn', 'self'), 'self');
+  // Broken links fall back to their own IDs; they never inherit a parent's row.
   assert.deepEqual(synced, [
-    [child.id, '查内置工具抹BOM是bug还是参数'],
-    [child.id, '显式标题'],
+    ['cycle-a', '普通循环任务'],
+    ['self', '普通自引用任务'],
   ]);
   handle.dispose();
 });
 
-test('log hydration uses the child-owned descriptor last and ignores other events', async () => {
-  const child = {
-    id: 'child-fork',
-    async readEvents() {
-      return [
-        descriptor('继承自父会话的祖先标签'),
-        { type: 'turn/start', data: { turn: 1 } },
-        descriptor('子会话自己的标签'),
-        { type: 'turn/end', data: { turn: 1 } },
-      ];
-    },
-  };
-  const { handle, synced } = harness({ sessions: { [child.id]: child } });
-  handle.remember('cn', child.id);
-  // Repeated attribution calls while the read is in flight stay single-flight.
-  handle.remember('cn', child.id);
-  await flush();
-  assert.deepEqual(synced, [[child.id, '子会话自己的标签']]);
+test('the first request uses a committed snapshot synchronously; inherited descriptors do not win', () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const child = childSession('child-fork', 'root', [
+    descriptor('继承自父会话的祖先标签'),
+    { type: 'turn/start', data: { turn: 1 } },
+    descriptor('普通子会话自己的标签'),
+    { type: 'turn/end', data: { turn: 1 } },
+  ]);
+  const { handle, synced } = harness({
+    sessions: { root, 'child-fork': child },
+    title: (session) => (session === root ? '父标题' : undefined),
+  });
+
+  handle.remember('cn', 'root');
+  const id = handle.remember('cn', 'child-fork');
+  assert.notEqual(id, 'child-fork');
+  assert.deepEqual(synced, [
+    ['root', '父标题'],
+    [id, '父标题 · 普通子会话自己的标签'],
+  ]);
   handle.dispose();
 });
 
-test('an explicit title arriving during log hydration wins over the label', async () => {
-  const child = { id: 'child-race' };
+test('async-only log fallback hydrates a child without delaying the first call', async () => {
+  const root = { id: 'root', header: { id: 'root' } };
+  const child = {
+    id: 'async-child',
+    header: { id: 'async-child', origin: 'subagent', parentSession: 'root' },
+    async readEvents() {
+      return [descriptor('auto-review: pwsh')];
+    },
+  };
+  const { handle, synced } = harness({
+    sessions: { root, 'async-child': child },
+    title: (session) => (session === root ? '父标题' : undefined),
+  });
+
+  handle.remember('cn', 'root');
+  assert.equal(handle.remember('cn', 'async-child'), 'async-child');
+  await flush();
+  const id = handle.remember('cn', 'async-child');
+  assert.notEqual(id, 'async-child');
+  assert.deepEqual(synced, [
+    ['root', '父标题'],
+    [id, '父标题 · auto-review'],
+  ]);
+  handle.dispose();
+});
+
+test('an explicit title arriving during async hydration wins and late descriptors are ignored', async () => {
+  const root = { id: 'root', header: { id: 'root' } };
   let resolveEvents: ((events: readonly SessionLikeEvent[]) => void) | undefined;
-  const session = {
-    id: child.id,
+  const child = {
+    id: 'child-race',
+    header: { id: 'child-race', origin: 'subagent', parentSession: 'root' },
     readEvents: () =>
       new Promise<readonly SessionLikeEvent[]>((resolve) => {
         resolveEvents = resolve;
       }),
   };
-  const { handle, synced, emit } = harness({ sessions: { [child.id]: session } });
-  handle.remember('cn', child.id);
-  emit(child, { type: 'session/title', data: { title: '先到的真实标题' } });
+  const { handle, synced, emit } = harness({
+    sessions: { root, 'child-race': child },
+    title: (session) => (session === root ? '父标题' : undefined),
+  });
+
+  handle.remember('cn', 'root');
+  handle.remember('cn', 'child-race');
+  emit(child, explicit('先到的真实标题'));
+  const id = handle.remember('cn', 'child-race');
   resolveEvents?.([descriptor('后到的旧标签')]);
   await flush();
-  assert.deepEqual(synced, [[child.id, '先到的真实标题']]);
+  emit(child, descriptor('更晚的标签'));
+  assert.deepEqual(synced, [
+    ['root', '父标题'],
+    [id, '父标题 · 先到的真实标题'],
+  ]);
+  assert.notEqual(id, 'child-race');
   handle.dispose();
 });
 
-test('synchronous snapshot fallback and hosts without log access remain safe', () => {
-  const legacy = {
-    id: 'legacy-child',
-    snapshotEvents: () => [descriptor('旧宿主快照标签')],
-  };
-  const bare = { id: 'bare-child' };
-  const { handle, synced } = harness({ sessions: { [legacy.id]: legacy, [bare.id]: bare } });
-  handle.remember('cn', legacy.id);
-  handle.remember('cn', bare.id);
-  handle.remember('cn', 'missing-child');
-  assert.deepEqual(synced, [[legacy.id, '旧宿主快照标签']]);
-  handle.dispose();
-});
-
-test('dispose cancels pending hydration before a late label is sent', async () => {
+test('dispose cancels pending hydration and log read failures warn only once', async () => {
+  const root = { id: 'root', header: { id: 'root' } };
   let resolveEvents: ((events: readonly SessionLikeEvent[]) => void) | undefined;
   const pending = {
     id: 'pending-child',
+    header: { id: 'pending-child', origin: 'subagent', parentSession: 'root' },
     readEvents: () =>
       new Promise<readonly SessionLikeEvent[]>((resolve) => {
         resolveEvents = resolve;
       }),
   };
-  const { handle, synced } = harness({ sessions: { [pending.id]: pending } });
-  handle.remember('cn', pending.id);
-  handle.dispose();
-  resolveEvents?.([descriptor('销毁后的标签')]);
-  await flush();
-  assert.deepEqual(synced, []);
-});
-
-test('log read failures are reported once without throwing or syncing a title', async () => {
   const warnings: unknown[][] = [];
   const failing = {
     id: 'failing-child',
+    header: { id: 'failing-child', origin: 'subagent', parentSession: 'root' },
     readEvents: async () => {
       throw new Error('read failed');
     },
   };
   const { handle, synced } = harness({
-    sessions: { [failing.id]: failing },
+    sessions: { root, 'pending-child': pending, 'failing-child': failing },
+    title: (session) => (session === root ? '父标题' : undefined),
     logger: { warn: (...args: unknown[]) => warnings.push(args) },
   });
-  handle.remember('cn', failing.id);
+
+  handle.remember('cn', 'root');
+  handle.remember('cn', 'pending-child');
+  handle.dispose();
+  resolveEvents?.([descriptor('销毁后的标签')]);
   await flush();
-  assert.deepEqual(synced, []);
+  assert.deepEqual(synced, [['root', '父标题']]);
+
+  const second = harness({
+    sessions: { root, 'failing-child': failing },
+    title: (session) => (session === root ? '父标题' : undefined),
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+  });
+  second.handle.remember('cn', 'failing-child');
+  await flush();
+  second.handle.remember('cn', 'failing-child');
+  await flush();
+  assert.deepEqual(second.synced, []);
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0]?.[0], 'dsh-qwenwork-connect: 读取子智能体会话标题失败');
-
-  // The failed read is not retried on every later model step.
-  handle.remember('cn', failing.id);
-  await flush();
-  assert.equal(warnings.length, 1);
-  handle.dispose();
+  second.handle.dispose();
 });

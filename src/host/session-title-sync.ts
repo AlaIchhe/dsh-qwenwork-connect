@@ -1,11 +1,11 @@
 /**
- * Mirror DSH session titles to QwenWork's desktop session records, so billing
- * rows can show the real conversation title instead of a fallback label.
+ * Give QwenWork billing rows a readable, stable identity.
  *
- * Delegated child sessions never receive a DSH `session/title`: the title
- * service deliberately skips `origin: 'subagent'` sessions. They do carry a
- * durable `subagent/descriptor` event whose `label` is the delegation title,
- * so use that as the billing name until/unless an explicit title exists.
+ * A top-level session bills under its own ID. Delegated subagents of that
+ * session bill separately, grouped by their own title event. Their billing ID
+ * is synthetic (top-level session + subagent title), and their display name is
+ * `top-level title · subagent title`. `auto-review: <tool>` variants share the
+ * `auto-review` group. The real model session ID is never rewritten.
  */
 
 import type { SiteRuntime } from '../runtime/site-runtime.js';
@@ -20,21 +20,47 @@ import type {
 } from './dsh-services.js';
 
 type TitleSource = 'title' | 'descriptor';
+type BillingRole = 'main' | 'subagent';
 
-interface SessionTitleState {
-  siteId: SiteId;
+interface RawTitleState {
   title?: string;
   source?: TitleSource;
   hydration?: 'pending' | 'done';
 }
 
+interface BillingGroup {
+  title?: string;
+}
+
+interface TrackedSession {
+  readonly actualId: string;
+  readonly siteId: SiteId;
+  readonly role: BillingRole;
+  readonly rootId: string;
+  readonly billingId: string;
+}
+
+interface Attribution {
+  readonly billingId: string;
+  readonly rootId: string;
+  readonly role: BillingRole;
+  readonly title?: string;
+}
+
 export interface SessionTitleSyncHandle {
-  remember(siteId: SiteId, sessionId: string): void;
+  /** Remember a model call's active site; returns its billing identity. */
+  remember(siteId: SiteId, sessionId: string): string;
   dispose(): void;
 }
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim() !== '';
+
+/** All tool variants emitted by the auto-review plugin belong to one bill row. */
+const normalizeSubagentTitle = (title: string): string => {
+  const trimmed = title.trim();
+  return /^auto-review\s*:/.test(trimmed) ? 'auto-review' : trimmed;
+};
 
 /** Validate the parts of a canonical DSH event this module depends on. */
 const eventRecord = (event: unknown): SessionLikeEvent | undefined => {
@@ -56,19 +82,26 @@ const eventSessionId = (session: unknown): string | undefined => {
 };
 
 /**
- * Follow DSH's last-wins identity fold: a forked child may inherit an ancestor
- * descriptor, and its own descriptor must win. A descriptor without a usable
- * label resets the fallback rather than leaking an ancestor's delegation title.
+ * Fold a child's event log. Its own explicit title wins over the descriptor;
+ * among descriptors the last valid label wins, so an inherited ancestor label
+ * cannot shadow the child's own descriptor.
  */
-const descriptorLabel = (events: readonly SessionLikeEvent[]): string | undefined => {
+const titleFromEvents = (
+  events: readonly SessionLikeEvent[],
+): { readonly title: string; readonly source: TitleSource } | undefined => {
   let label: string | undefined;
+  let explicit: string | undefined;
   for (const candidate of events) {
     const event = eventRecord(candidate);
-    if (event?.type !== 'subagent/descriptor') continue;
-    const next = event.data?.label;
-    label = isNonEmptyString(next) ? next : undefined;
+    if (event?.type === 'session/title' && isNonEmptyString(event.data?.title)) {
+      explicit = event.data.title;
+    } else if (event?.type === 'subagent/descriptor' && isNonEmptyString(event.data?.label)) {
+      label = normalizeSubagentTitle(event.data.label);
+    }
   }
-  return label;
+  if (explicit !== undefined) return { title: explicit, source: 'title' };
+  if (label !== undefined) return { title: label, source: 'descriptor' };
+  return undefined;
 };
 
 export function installSessionTitleSync(
@@ -78,7 +111,9 @@ export function installSessionTitleSync(
     readonly logger?: LoggerLike;
   },
 ): SessionTitleSyncHandle {
-  const sessions = new Map<string, SessionTitleState>();
+  const rawTitles = new Map<string, RawTitleState>();
+  const groupsBySite = new Map<SiteId, Map<string, BillingGroup>>();
+  const tracked = new Map<string, TrackedSession>();
   let disposed = false;
 
   const getSession = (sessionId: string): SessionLike | undefined =>
@@ -89,116 +124,176 @@ export function installSessionTitleSync(
     return isNonEmptyString(title) ? title : undefined;
   };
 
-  const push = (sessionId: string) => {
-    const state = sessions.get(sessionId);
-    if (disposed || state?.title === undefined) return;
-    const runtime = options.runtimes.get(state.siteId);
+  const publish = (siteId: SiteId, billingId: string, title: string | undefined) => {
+    if (disposed || title === undefined) return;
+    let groups = groupsBySite.get(siteId);
+    if (groups === undefined) {
+      groups = new Map();
+      groupsBySite.set(siteId, groups);
+    }
+    const existing = groups.get(billingId);
+    if (existing?.title === title) return;
+    if (existing === undefined) groups.set(billingId, { title });
+    else existing.title = title;
+    const runtime = options.runtimes.get(siteId);
     if (runtime === undefined) return;
-    void runtime.syncSessionTitle(sessionId, state.title).catch((error) => {
+    void runtime.syncSessionTitle(billingId, title).catch((error) => {
       options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error);
     });
   };
 
-  /** Explicit titles always win over the descriptor fallback. */
-  const applyTitle = (
-    sessionId: string,
-    state: SessionTitleState,
-    title: string,
-    source: TitleSource,
-  ) => {
-    if (disposed || sessions.get(sessionId) !== state) return;
-    if (state.source === 'title' && source !== 'title') return;
-    if (state.title === title) {
-      state.source = source;
-      return;
+  /**
+   * Resolve the billing row for a real session. Only `origin: 'subagent'`
+   * sessions are delegated; side/rewind forks are billing roots themselves.
+   */
+  const resolve = (sessionId: string): Attribution => {
+    const session = getSession(sessionId);
+    const raw = ensureRaw(sessionId, session);
+    const header = session?.header;
+    if (header?.origin !== 'subagent') {
+      return { billingId: sessionId, rootId: sessionId, role: 'main', title: raw.title };
     }
-    state.title = title;
-    state.source = source;
-    push(sessionId);
+
+    const visited = new Set([sessionId]);
+    let parentId = isNonEmptyString(header.parentSession) ? header.parentSession : undefined;
+    while (parentId !== undefined && !visited.has(parentId)) {
+      visited.add(parentId);
+      const parent = getSession(parentId);
+      const parentRaw =
+        parent === undefined ? rawTitles.get(parentId) : ensureRaw(parentId, parent);
+      const parentHeader = parent?.header;
+      if (parentHeader?.origin === 'subagent' && isNonEmptyString(parentHeader.parentSession)) {
+        parentId = parentHeader.parentSession;
+        continue;
+      }
+
+      const childTitle = raw.title === undefined ? undefined : normalizeSubagentTitle(raw.title);
+      if (childTitle === undefined) {
+        return { billingId: sessionId, rootId: parentId, role: 'subagent' };
+      }
+      const parentTitle = parentRaw?.title;
+      return {
+        billingId: `dsh-qwenwork-subagent:${JSON.stringify([parentId, childTitle])}`,
+        rootId: parentId,
+        role: 'subagent',
+        title: parentTitle === undefined ? childTitle : `${parentTitle} · ${childTitle}`,
+      };
+    }
+
+    // A broken or cyclic parent link must not merge this session into a parent.
+    return { billingId: sessionId, rootId: sessionId, role: 'main', title: raw.title };
   };
 
-  /**
-   * A child may have appended its descriptor before this module saw the
-   * session (for example when the first attribution call happens later).
-   * Recover it from the canonical log without relying on deprecated sync reads.
-   */
-  const hydrateFromLog = (sessionId: string, session: SessionLike, state: SessionTitleState) => {
-    if (state.hydration !== undefined || state.title !== undefined) return;
-    if (typeof session.readEvents !== 'function') {
-      // Older hosts only expose the synchronous snapshot; it still contains
-      // every canonical event committed so far.
-      if (typeof session.snapshotEvents !== 'function') return;
-      state.hydration = 'done';
-      const label = descriptorLabel(session.snapshotEvents());
-      if (label !== undefined) applyTitle(sessionId, state, label, 'descriptor');
+  const attach = (siteId: SiteId, sessionId: string): string => {
+    const attribution = resolve(sessionId);
+    tracked.set(sessionId, { actualId: sessionId, siteId, ...attribution });
+    publish(siteId, attribution.billingId, attribution.title);
+    return attribution.billingId;
+  };
+
+  const refreshTracked = (sessionId: string) => {
+    const binding = tracked.get(sessionId);
+    if (binding !== undefined) attach(binding.siteId, sessionId);
+  };
+
+  const refreshDependents = (rootId: string) => {
+    for (const binding of [...tracked.values()]) {
+      if (binding.role === 'subagent' && binding.rootId === rootId) {
+        refreshTracked(binding.actualId);
+      }
+    }
+  };
+
+  const applyRawTitle = (sessionId: string, title: string, source: TitleSource) => {
+    if (disposed) return;
+    let raw = rawTitles.get(sessionId);
+    if (raw === undefined) {
+      raw = {};
+      rawTitles.set(sessionId, raw);
+    }
+    // Explicit titles always win over descriptor labels.
+    if (raw.source === 'title' && source !== 'title') return;
+    if (raw.title === title) {
+      raw.source = source;
       return;
     }
-    state.hydration = 'pending';
+    raw.title = title;
+    raw.source = source;
+    refreshTracked(sessionId);
+    refreshDependents(sessionId);
+  };
+
+  const hydrateFromLog = (sessionId: string, session: SessionLike, raw: RawTitleState) => {
+    if (raw.hydration !== undefined || raw.title !== undefined) return;
+    if (typeof session.snapshotEvents === 'function') {
+      // Current DSH exposes the canonical log synchronously. Reading it here is
+      // essential: the first model call needs its final billing ID immediately.
+      raw.hydration = 'done';
+      const found = titleFromEvents(session.snapshotEvents());
+      if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
+      return;
+    }
+    if (typeof session.readEvents !== 'function') return;
+    raw.hydration = 'pending';
     void Promise.resolve()
       .then(() => session.readEvents?.())
       .then(
         (events) => {
-          if (disposed || sessions.get(sessionId) !== state) return;
-          state.hydration = 'done';
-          // A live descriptor or explicit title arrived while reading.
-          if (state.source !== undefined || events === undefined) return;
-          const label = descriptorLabel(events);
-          if (label !== undefined) applyTitle(sessionId, state, label, 'descriptor');
+          if (disposed || rawTitles.get(sessionId) !== raw) return;
+          raw.hydration = 'done';
+          if (raw.source !== undefined || events === undefined) return;
+          const found = titleFromEvents(events);
+          if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
         },
         (error) => {
-          if (disposed || sessions.get(sessionId) !== state) return;
-          state.hydration = 'done';
+          if (disposed || rawTitles.get(sessionId) !== raw) return;
+          raw.hydration = 'done';
           options.logger?.warn?.('dsh-qwenwork-connect: 读取子智能体会话标题失败', error);
         },
       );
   };
 
-  const remember = (siteId: SiteId, sessionId: string) => {
-    const session = getSession(sessionId);
-    const explicit = session === undefined ? undefined : explicitTitle(session);
-    const existing = sessions.get(sessionId);
-    if (existing?.siteId === siteId) {
-      if (explicit !== undefined) applyTitle(sessionId, existing, explicit, 'title');
-      if (session !== undefined) hydrateFromLog(sessionId, session, existing);
-      return;
+  /** Read already-committed title data; callers may supply a session directly. */
+  const ensureRaw = (sessionId: string, session: SessionLike | undefined): RawTitleState => {
+    let raw = rawTitles.get(sessionId);
+    if (raw === undefined) {
+      raw = {};
+      rawTitles.set(sessionId, raw);
     }
-    const state: SessionTitleState =
-      explicit !== undefined ? { siteId, title: explicit, source: 'title' } : { siteId };
-    sessions.set(sessionId, state);
-    if (explicit !== undefined) push(sessionId);
-    else if (session !== undefined) hydrateFromLog(sessionId, session, state);
+    if (disposed || session === undefined) return raw;
+    const explicit = explicitTitle(session);
+    if (explicit !== undefined) applyRawTitle(sessionId, explicit, 'title');
+    hydrateFromLog(sessionId, session, raw);
+    return raw;
   };
 
   const off = ctx.on('session/event', (session: unknown, event: unknown) => {
     if (disposed) return;
     const record = eventRecord(event);
-    if (record === undefined) return;
     const sessionId = eventSessionId(session);
-    if (sessionId === undefined) return;
-    const state = sessions.get(sessionId);
-    if (state === undefined) return;
-
-    if (record.type === 'session/title') {
-      const title = record.data?.title;
-      if (!isNonEmptyString(title)) return;
-      applyTitle(sessionId, state, title, 'title');
-      return;
-    }
-
-    if (record.type === 'subagent/descriptor') {
-      const label = record.data?.label;
-      if (!isNonEmptyString(label)) return;
-      applyTitle(sessionId, state, label, 'descriptor');
+    if (record === undefined || sessionId === undefined) return;
+    if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
+      applyRawTitle(sessionId, record.data.title, 'title');
+    } else if (record.type === 'subagent/descriptor' && isNonEmptyString(record.data?.label)) {
+      applyRawTitle(sessionId, normalizeSubagentTitle(record.data.label), 'descriptor');
     }
   });
 
   return {
-    remember,
+    remember(siteId, sessionId) {
+      if (disposed) return sessionId;
+      // ensureRaw is also called by resolve; this early read lets a parent's
+      // late-discovered title refresh its already tracked children first.
+      ensureRaw(sessionId, getSession(sessionId));
+      return attach(siteId, sessionId);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
       off();
-      sessions.clear();
+      rawTitles.clear();
+      groupsBySite.clear();
+      tracked.clear();
     },
   };
 }
