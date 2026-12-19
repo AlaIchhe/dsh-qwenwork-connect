@@ -31,7 +31,7 @@ export function parseIdentitiesPayload(
   }
 
   const out: IdentityItem[] = [];
-  // QwenWork 2.7.1 fetchOAuthIdentities: the personal target is a sibling
+  // QwenWork 2.8.0 fetchOAuthIdentities: the personal target is a sibling
   // of the organization list. Switching to it needs only { target: 'c' }.
   const personal = isRecord(data.c_site_user) ? data.c_site_user : null;
   if (personal) {

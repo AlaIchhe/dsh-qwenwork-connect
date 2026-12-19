@@ -1,5 +1,5 @@
 /**
- * Unified ProtocolDriver contract for QwenWork 2.7.1 MaaS multi-protocol streaming:
+ * Unified ProtocolDriver contract for QwenWork 2.8.0 MaaS multi-protocol streaming:
  * - anthropic/messages
  * - openai/chat-completions
  * - openai/responses
@@ -60,6 +60,7 @@ export interface DriverRequestInput {
   readonly reasoningEffort?: ReasoningEffort;
   readonly sessionId?: string;
   readonly statelessReasoningSummary?: boolean;
+  readonly responsesReasoningText?: boolean;
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly stop?: readonly string[];

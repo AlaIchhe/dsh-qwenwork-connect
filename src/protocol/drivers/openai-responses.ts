@@ -37,6 +37,7 @@ interface OpenAiResponsesReasoningItem {
   readonly id?: string;
   readonly encrypted_content?: string;
   readonly summary: readonly Record<string, unknown>[];
+  readonly content?: readonly Record<string, unknown>[];
 }
 
 interface OpenAiResponsesReplayPayload {
@@ -51,12 +52,23 @@ function normalizeReasoningItem(raw: unknown): OpenAiResponsesReasoningItem | nu
   const rawSummary = Array.isArray(raw.summary)
     ? raw.summary.filter((entry): entry is Record<string, unknown> => isRecord(entry))
     : [];
-  if (id === undefined && encrypted === undefined && rawSummary.length === 0) return null;
+  const rawContent = Array.isArray(raw.content)
+    ? raw.content.filter((entry): entry is Record<string, unknown> => isRecord(entry))
+    : [];
+  if (
+    id === undefined &&
+    encrypted === undefined &&
+    rawSummary.length === 0 &&
+    rawContent.length === 0
+  ) {
+    return null;
+  }
   return {
     type: 'reasoning',
     ...(id !== undefined ? { id } : {}),
     ...(encrypted !== undefined ? { encrypted_content: encrypted } : {}),
     summary: rawSummary.map((entry) => ({ ...entry })),
+    ...(rawContent.length > 0 ? { content: rawContent.map((entry) => ({ ...entry })) } : {}),
   };
 }
 
@@ -167,6 +179,7 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
   private readonly slotByItemId = new Map<string, number>();
   private readonly reasoningItems: OpenAiResponsesReasoningItem[] = [];
   private readonly seenReasoningIds = new Set<string>();
+  private readonly seenAnonymousReasoning = new Set<string>();
   private nextSlot = 0;
   private sawFunctionCall = false;
 
@@ -176,13 +189,20 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
     if (normalized.id !== undefined) {
       if (this.seenReasoningIds.has(normalized.id)) return;
       this.seenReasoningIds.add(normalized.id);
+    } else {
+      const key = JSON.stringify(normalized);
+      if (this.seenAnonymousReasoning.has(key)) return;
+      this.seenAnonymousReasoning.add(key);
     }
     this.reasoningItems.push(normalized);
   }
 
   private buildReplayState(): OpenAiResponsesReplayPayload | undefined {
     const useful = this.reasoningItems.filter(
-      (item) => item.encrypted_content !== undefined || item.id !== undefined,
+      (item) =>
+        item.encrypted_content !== undefined ||
+        item.id !== undefined ||
+        (item.content !== undefined && item.content.length > 0),
     );
     return useful.length > 0 ? { protocol: 'openai/responses', reasoningItems: useful } : undefined;
   }
@@ -306,6 +326,7 @@ export const openAiResponsesDriver: ProtocolDriver = {
 
   encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
     const statelessSummary = input.statelessReasoningSummary === true;
+    const responsesReasoningText = input.responsesReasoningText === true;
     const { instructions, input: wireInput } = encodeMessages(input.messages, statelessSummary);
     const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
 
@@ -343,7 +364,7 @@ export const openAiResponsesDriver: ProtocolDriver = {
     }
 
     if (input.isReasoning) {
-      if (statelessSummary) {
+      if (statelessSummary || responsesReasoningText) {
         if (input.reasoningEffort !== undefined) {
           body.reasoning = { effort: input.reasoningEffort };
         }

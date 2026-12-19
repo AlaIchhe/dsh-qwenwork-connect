@@ -30,6 +30,7 @@ import type {
   DriverToolCall,
   DriverToolSpec,
 } from '../protocol/drivers/types.js';
+import { DEFAULT_IMAGE_MAX_DIMENSION } from '../runtime/config.js';
 import type {
   FileAttachmentRef,
   ImageAttachmentRef,
@@ -50,11 +51,15 @@ export function fitPixelBudget(
   width: number,
   height: number,
   maxPixels: number,
+  maxDimension = DEFAULT_IMAGE_MAX_DIMENSION,
 ): { width: number; height: number } {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
-  if (w * h <= maxPixels) return { width: w, height: h };
-  const scale = Math.sqrt(maxPixels / (w * h));
+  const pixelScale = w * h > maxPixels ? Math.sqrt(maxPixels / (w * h)) : 1;
+  const dimScale =
+    maxDimension > 0 && Math.max(w, h) > maxDimension ? maxDimension / Math.max(w, h) : 1;
+  const scale = Math.min(pixelScale, dimScale);
+  if (scale >= 1) return { width: w, height: h };
   return {
     width: Math.max(1, Math.floor(w * scale)),
     height: Math.max(1, Math.floor(h * scale)),
