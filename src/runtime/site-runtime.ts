@@ -82,6 +82,7 @@ export class SiteRuntime {
   private identityWrites = Promise.resolve();
   private readonly sessionCreatedAt = new Map<string, string>();
   private readonly sessionTitleSynced = new Map<string, string>();
+  private readonly sessionTitleSyncs = new Map<string, { name: string; task: Promise<boolean> }>();
   private disposed = false;
 
   constructor(private readonly options: SiteRuntimeOptions) {
@@ -171,37 +172,64 @@ export class SiteRuntime {
     const name = normalizeQwenSessionTitle(title);
     if (uuid === undefined || name === '') return false;
 
+    let credential: StoredCredential;
+    let endpoint: string;
+    let cacheKey: string;
     try {
-      const credential = await this.credentials.getValidCredential();
-      const endpoint = resolveGatewayOrigin(credential, this.siteId);
-      const fetchImpl = this.transport.forEndpoint(endpoint);
+      credential = await this.credentials.getValidCredential();
+      endpoint = resolveGatewayOrigin(credential, this.siteId);
       const identityKey = deriveIdentityScopeKey(credential, endpoint);
-      const cacheKey = `${identityKey}:${uuid}`;
+      cacheKey = `${identityKey}:${uuid}`;
       if (this.sessionTitleSynced.get(cacheKey) === name) return true;
-      const headers = {
-        ...buildGatewayClientHeaders(this.site, { token: credential.token }),
-        'Content-Type': 'application/json',
-        'x-client-source': 'desktop',
-      };
+    } catch (error) {
+      this.options.logger?.debug?.('dsh-qwenwork-connect: 会话标题同步失败', error);
+      return false;
+    }
 
-      const report = (createdAt: string) =>
-        requestJson({
-          label: 'syncSessionTitle',
-          operation: '同步千问办公会话标题',
-          url: `${endpoint}/api/desktop-sessions/report`,
-          init: {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              session_id: uuid,
-              session_name: name,
-              created_at: createdAt,
-              updated_at: new Date().toISOString(),
-            }),
-          },
-          fetchImpl,
-        });
+    const pending = this.sessionTitleSyncs.get(cacheKey);
+    if (pending?.name === name) return pending.task;
+    // Serialize renames for one row: a slow older report must not overwrite the latest title.
+    const previous = pending?.task ?? Promise.resolve(true);
+    const send = () => this.sendSessionTitle(cacheKey, uuid, name, endpoint, credential);
+    const task = previous.then(send, send).finally(() => {
+      if (this.sessionTitleSyncs.get(cacheKey)?.task === task)
+        this.sessionTitleSyncs.delete(cacheKey);
+    });
+    this.sessionTitleSyncs.set(cacheKey, { name, task });
+    return task;
+  }
 
+  private async sendSessionTitle(
+    cacheKey: string,
+    uuid: string,
+    name: string,
+    endpoint: string,
+    credential: StoredCredential,
+  ): Promise<boolean> {
+    const headers = {
+      ...buildGatewayClientHeaders(this.site, { token: credential.token }),
+      'Content-Type': 'application/json',
+      'x-client-source': 'desktop',
+    };
+    const fetchImpl = this.transport.forEndpoint(endpoint);
+    const report = (createdAt: string) =>
+      requestJson({
+        label: 'syncSessionTitle',
+        operation: '同步千问办公会话标题',
+        url: `${endpoint}/api/desktop-sessions/report`,
+        init: {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            session_id: uuid,
+            session_name: name,
+            created_at: createdAt,
+            updated_at: new Date().toISOString(),
+          }),
+        },
+        fetchImpl,
+      });
+    try {
       const nowIso = new Date().toISOString();
       const createdAt = this.sessionCreatedAt.get(cacheKey) ?? nowIso;
       try {
@@ -443,6 +471,7 @@ export class SiteRuntime {
     this.catalog.dispose();
     this.account.dispose();
     this.gateway.clear();
+    this.sessionTitleSyncs.clear();
     this.transport.dispose();
   }
 

@@ -117,8 +117,16 @@ export interface SessionLikeEvent {
   readonly data?: Record<string, unknown>;
 }
 
+export interface SessionHeaderLike {
+  readonly id?: string;
+  readonly parentSession?: string;
+  readonly origin?: string;
+  readonly agentPreset?: string;
+}
+
 export interface SessionLike {
   readonly id?: string;
+  readonly header?: SessionHeaderLike;
   readEvents?(): Promise<readonly SessionLikeEvent[]>;
   snapshotEvents?(): readonly SessionLikeEvent[];
   eventAt?(seq: number): SessionLikeEvent | undefined;

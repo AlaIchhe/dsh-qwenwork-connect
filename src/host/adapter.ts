@@ -115,8 +115,11 @@ export interface QwenWorkAdapterOptions {
   readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   readonly getFs?: () => OptionalFsService | undefined;
   readonly tracer?: DebugTracer;
-  /** Notify the host that this DSH session currently uses a QwenWork site. */
-  readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => void;
+  /**
+   * Notify the host that this DSH session uses a QwenWork site and return the
+   * billing identity: the session itself, or its subagent billing group.
+   */
+  readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => string | undefined;
 }
 
 export class QwenWorkLlmAdapter extends LlmAdapter {
@@ -124,7 +127,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   private readonly getFs?: () => OptionalFsService | undefined;
   private readonly tracer?: DebugTracer;
-  private readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => void;
+  private readonly onSessionUsed?: (siteId: SiteId, sessionId: string) => string | undefined;
   private readonly pacer = new RequestPacer();
   private cachedRetryPolicy?: { readonly maxDelayMs: number; readonly policy: ResolvedRetryPolicy };
 
@@ -344,7 +347,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ? String(options.sessionId)
         : crypto.randomUUID();
     const hasExplicitSession = options.sessionId !== undefined && String(options.sessionId) !== '';
-    if (hasExplicitSession) this.onSessionUsed?.(runtime.siteId, sessionId);
+    const billingSessionId = hasExplicitSession
+      ? (this.onSessionUsed?.(runtime.siteId, sessionId) ?? sessionId)
+      : sessionId;
 
     const maxOutputTokens =
       typeof options.maxTokens === 'number' && options.maxTokens > 0
@@ -372,7 +377,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       protocol: effectiveProtocol,
     };
     const mergeWindowMs = cfg.billing.mergeWindowMs;
-    const normalizedSession = normalizeDesktopSessionUuid(sessionId);
+    const normalizedSession = normalizeDesktopSessionUuid(billingSessionId);
     const mergeRequestId =
       hasExplicitSession &&
       mergeWindowMs > 0 &&
@@ -418,7 +423,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...(options.stop !== undefined ? { stop: options.stop } : {}),
           ...(effectiveModelParams !== undefined ? { modelParams: effectiveModelParams } : {}),
         },
-        sessionId,
+        // QwenWork attributes charges by the MaaS session; input.sessionId
+        // keeps the real DSH session ID for the model prompt cache.
+        sessionId: billingSessionId,
         ...(mergeRequestId !== undefined ? { requestId: mergeRequestId } : {}),
         taskType: options.purpose,
         signal: options.signal,
