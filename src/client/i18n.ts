@@ -65,7 +65,8 @@ export const zh: Record<string, string> = {
   privacyHeading: '账号隐私',
   privacyDataSharing: '数据共享',
   privacyDataSharingSwitch: '共享对话数据',
-  privacyDataSharingHint: '允许用于改进服务，关闭即隐私模式',
+  privacyDataSharingHint:
+    '开启后，你的提示词、上下文及使用数据将用于模型和产品改进；关闭后，数据仅用于提供更个性化的体验，不会用于模型训练和产品改进。设置从下一个任务开始生效。',
   privacyModePrivate: '隐私保护',
   privacyModeShared: '允许共享',
   privacyTeamManaged: '由企业管理员统一管控',
@@ -156,7 +157,8 @@ export const en: Record<string, string> = {
   privacyHeading: 'Account Privacy',
   privacyDataSharing: 'Data sharing',
   privacyDataSharingSwitch: 'Share conversations',
-  privacyDataSharingHint: 'Allow using chats to improve services; off = private mode',
+  privacyDataSharingHint:
+    'When enabled, your prompts, context, and usage data are used to improve models and products. When disabled, your data is used only to provide a more personalized experience and is not used for model training or product improvement. Changes take effect from the next task.',
   privacyModePrivate: 'Private',
   privacyModeShared: 'Shared',
   privacyTeamManaged: 'Managed by organization admin',
