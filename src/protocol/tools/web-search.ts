@@ -12,7 +12,7 @@ export const MAAS_WEB_SEARCH_PATH = '/v1/tools/web-search';
 
 export type WebSearchTimeRange = 'day' | 'week' | 'month' | 'year';
 
-// QwenWork 2.7.1 MaaS `/v1/tools/web-search` accepts oneDay | oneWeek | oneMonth.
+// QwenWork 2.8.0 MaaS `/v1/tools/web-search` accepts oneDay | oneWeek | oneMonth.
 const RECENCY_BY_RANGE: Readonly<Partial<Record<WebSearchTimeRange, string>>> = Object.freeze({
   day: 'oneDay',
   week: 'oneWeek',

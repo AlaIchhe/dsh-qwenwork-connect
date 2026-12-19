@@ -337,6 +337,81 @@ test('OpenAI Responses driver encodes instructions/function_call and parses Resp
   ]);
 });
 
+test('OpenAI Responses driver supports responsesReasoningText encoding and plaintext reasoning_text content replay', () => {
+  const driver = driverForProtocol('openai/responses');
+
+  const ssePayload = [
+    'event: response.reasoning_text.delta\ndata: {"type":"response.reasoning_text.delta","delta":"step by step"}\n\n',
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_txt_1","summary":[],"content":[{"type":"reasoning_text","text":"step by step"}]}}\n\n',
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"anon thought"}]}}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"answer"}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_txt_1","summary":[],"content":[{"type":"reasoning_text","text":"step by step"}]},{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"anon thought"}]}]}}\n\n',
+  ].join('');
+
+  const events = parseSseWithDriver('openai/responses', ssePayload);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'reasoning-delta'),
+    [{ kind: 'reasoning-delta', text: 'step by step' }],
+  );
+
+  const finishEvt = events.find(
+    (e): e is Extract<DriverStreamEvent, { kind: 'finish' }> => e.kind === 'finish',
+  );
+  assert.deepEqual(finishEvt, {
+    kind: 'finish',
+    reason: 'stop',
+    replayState: {
+      protocol: 'openai/responses',
+      reasoningItems: [
+        {
+          type: 'reasoning',
+          id: 'rs_txt_1',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: 'step by step' }],
+        },
+        {
+          type: 'reasoning',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: 'anon thought' }],
+        },
+      ],
+    },
+  });
+
+  const replayed = driver.encodeRequest({
+    model: 'step-5',
+    isReasoning: true,
+    reasoningEffort: 'medium',
+    responsesReasoningText: true,
+    messages: [
+      { role: 'user', parts: [{ type: 'text', text: 'question' }] },
+      {
+        role: 'assistant',
+        text: 'answer',
+        toolCalls: [],
+        replayState: { response: finishEvt?.replayState },
+      },
+      { role: 'user', parts: [{ type: 'text', text: 'follow up' }] },
+    ],
+    tools: [],
+  });
+
+  // responsesReasoningText omits OpenAI encrypted_content/summary:auto while preserving reasoning replay.
+  assert.deepEqual(replayed.body.reasoning, { effort: 'medium' });
+  assert.equal(replayed.body.include, undefined);
+  assert.deepEqual((replayed.body.input as unknown[])[1], {
+    type: 'reasoning',
+    id: 'rs_txt_1',
+    summary: [],
+    content: [{ type: 'reasoning_text', text: 'step by step' }],
+  });
+  assert.deepEqual((replayed.body.input as unknown[])[2], {
+    type: 'reasoning',
+    summary: [],
+    content: [{ type: 'reasoning_text', text: 'anon thought' }],
+  });
+});
+
 test('Gemini GenerateContent driver encodes /v1/contents, thinkingConfig, OpenAPI schema, replay thoughtSignature, and parses SSE stream', () => {
   const driver = driverForProtocol('gemini');
   const encoded = driver.encodeRequest({

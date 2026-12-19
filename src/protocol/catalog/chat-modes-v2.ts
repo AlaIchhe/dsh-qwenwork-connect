@@ -61,8 +61,9 @@ function isKimiModelName(value: unknown, stripTrailingParen = false): boolean {
   return KIMI_MODEL_NAME_RE.test(normalized);
 }
 
-// QwenWork 2.7.1 computes statelessResponsesSummary client-side for Kimi models
-// rather than reading a server-sent boolean flag.
+// QwenWork 2.8.0 computes statelessResponsesSummary client-side for Kimi models
+// rather than reading a server-sent boolean flag, and skips it when
+// responsesReasoningText is enabled on the model.
 function supportsStatelessResponsesSummary(
   raw: Record<string, unknown>,
   i18nDisplayName: unknown,
@@ -85,6 +86,94 @@ function supportsStatelessResponsesSummary(
     ...localized,
   ];
   return candidates.some((candidate) => isKimiModelName(candidate, true));
+}
+
+function readOwnField(
+  record: Record<string, unknown>,
+  ...keys: readonly string[]
+): { readonly present: boolean; readonly value: unknown } {
+  for (const key of keys) {
+    if (Object.hasOwn(record, key)) {
+      return { present: true, value: record[key] };
+    }
+  }
+  return { present: false, value: undefined };
+}
+
+function readResponsesReasoningTextFromRecord(
+  record: Record<string, unknown>,
+  skip?: { readonly direct: boolean; readonly harnessConfig: boolean },
+): { readonly value?: boolean; readonly hasDirect: boolean; readonly hasHarnessConfig: boolean } {
+  const direct = readOwnField(record, 'responsesReasoningText', 'responses_reasoning_text');
+  const harness = readOwnField(record, 'harnessConfig', 'harness_config');
+
+  if (!skip?.direct && direct.present && typeof direct.value === 'boolean') {
+    return {
+      value: direct.value,
+      hasDirect: true,
+      hasHarnessConfig: harness.present,
+    };
+  }
+
+  if (!skip?.harnessConfig && harness.present && isRecord(harness.value)) {
+    const schemaVersion = harness.value.schemaVersion ?? harness.value.schema_version;
+    if (schemaVersion === 1) {
+      const nested = harness.value.responsesReasoningText ?? harness.value.responses_reasoning_text;
+      if (typeof nested === 'boolean') {
+        return {
+          value: nested,
+          hasDirect: direct.present,
+          hasHarnessConfig: true,
+        };
+      }
+    }
+  }
+
+  return {
+    hasDirect: direct.present,
+    hasHarnessConfig: harness.present,
+  };
+}
+
+// QwenWork 2.8.0 normalizeResponsesReasoningText: accepts server-declared
+// `responses_reasoning_text` or `harness_config.responses_reasoning_text` (schema v1).
+function parseResponsesReasoningText(raw: Record<string, unknown>): boolean {
+  const serverModel = isRecord(raw.serverModel)
+    ? raw.serverModel
+    : isRecord(raw.server_model)
+      ? raw.server_model
+      : null;
+
+  const sources = serverModel !== null ? [raw, serverModel] : [raw];
+  const pickSourceField = (...keys: readonly string[]) => {
+    for (const candidate of sources) {
+      const hit = readOwnField(candidate, ...keys);
+      if (hit.present) return hit;
+    }
+    return { present: false, value: undefined };
+  };
+
+  const modelSource = pickSourceField('source');
+  const catalogSource = pickSourceField('catalogSource', 'catalog_source');
+  if (
+    (modelSource.present && modelSource.value !== 'system') ||
+    (catalogSource.present && catalogSource.value !== 'server')
+  ) {
+    return false;
+  }
+
+  const top = readResponsesReasoningTextFromRecord(raw);
+  if (top.value !== undefined) return top.value;
+
+  if (serverModel !== null) {
+    const nested = readResponsesReasoningTextFromRecord(serverModel, {
+      direct: top.hasDirect,
+      harnessConfig: top.hasHarnessConfig,
+    });
+    if (nested.value !== undefined) return nested.value;
+  }
+
+  return false;
 }
 
 function readContextEntries(raw: Record<string, unknown>): readonly Record<string, unknown>[] {
@@ -253,6 +342,11 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     ? raw.tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '')
     : [];
 
+  const responsesReasoningText = parseResponsesReasoningText(raw);
+  const statelessReasoningSummary =
+    !responsesReasoningText &&
+    supportsStatelessResponsesSummary(raw, i18n?.display_name ?? i18n?.displayName);
+
   return {
     id,
     shortName,
@@ -274,9 +368,8 @@ function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
     ...(raw.is_default === true || raw.isDefault === true ? { isDefault: true } : {}),
     ...(raw.frontier === true ? { isFrontier: true } : {}),
     ...(raw.is_new === true || raw.isNew === true ? { isNew: true } : {}),
-    ...(supportsStatelessResponsesSummary(raw, i18n?.display_name ?? i18n?.displayName)
-      ? { statelessReasoningSummary: true }
-      : {}),
+    ...(statelessReasoningSummary ? { statelessReasoningSummary: true } : {}),
+    ...(responsesReasoningText ? { responsesReasoningText: true } : {}),
     ...(typeof raw.show_zero_price_factor === 'boolean'
       ? { showZeroPriceFactor: raw.show_zero_price_factor }
       : typeof raw.showZeroPriceFactor === 'boolean'

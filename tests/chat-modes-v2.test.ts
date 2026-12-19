@@ -246,3 +246,82 @@ test('parseChatModesV2Payload derives statelessReasoningSummary for Kimi models,
 
   assert.equal(nonKimi?.statelessReasoningSummary, undefined);
 });
+
+test('parseChatModesV2Payload parses responses_reasoning_text and enforces mutual exclusion with statelessReasoningSummary', () => {
+  const snapshot = parseChatModesV2Payload({
+    schema_version: 2,
+    catalog: [
+      {
+        key: 'step-5-direct',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        responses_reasoning_text: true,
+      },
+      {
+        key: 'step-5-harness',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        harness_config: {
+          schema_version: 1,
+          responses_reasoning_text: true,
+        },
+      },
+      {
+        key: 'step-5-bad-schema',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        harness_config: {
+          schema_version: 2,
+          responses_reasoning_text: true,
+        },
+      },
+      {
+        key: 'override-false-over-server-model',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        responses_reasoning_text: false,
+        server_model: {
+          responses_reasoning_text: true,
+        },
+      },
+      {
+        key: 'non-system-ignored',
+        enable: true,
+        source: 'user',
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        responses_reasoning_text: true,
+      },
+      {
+        key: 'kimi-with-reasoning-text',
+        model_variant: 'moonshotai/kimi-k2.5',
+        enable: true,
+        format: 'openai/responses',
+        is_reasoning: true,
+        is_vl: false,
+        responses_reasoning_text: true,
+      },
+    ],
+  });
+
+  const byId = new Map(snapshot.models.map((m) => [m.id, m]));
+  assert.equal(byId.get('step-5-direct')?.responsesReasoningText, true);
+  assert.equal(byId.get('step-5-harness')?.responsesReasoningText, true);
+  assert.equal(byId.get('step-5-bad-schema')?.responsesReasoningText, undefined);
+  assert.equal(byId.get('override-false-over-server-model')?.responsesReasoningText, undefined);
+  assert.equal(byId.get('non-system-ignored')?.responsesReasoningText, undefined);
+
+  // QwenWork 2.8.0 mutual exclusion: responsesReasoningText disables statelessReasoningSummary.
+  const kimiReasoningText = byId.get('kimi-with-reasoning-text');
+  assert.equal(kimiReasoningText?.responsesReasoningText, true);
+  assert.equal(kimiReasoningText?.statelessReasoningSummary, undefined);
+});

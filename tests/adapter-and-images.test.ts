@@ -176,7 +176,7 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
   }
 });
 
-test('QwenWorkLlmAdapter sends 2.7.1 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
+test('QwenWorkLlmAdapter sends 2.8.0 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u2', exp: Math.floor(Date.now() / 1000) + 7200 }),
@@ -268,9 +268,9 @@ test('QwenWorkLlmAdapter sends 2.7.1 fingerprint headers, streams Gemini /v1/con
     assert.equal(models.length, 1);
     assert.match(models[0]?.description ?? '', /Gemini/);
     const catalogHeaders = seenCatalogHeaders as Headers | null;
-    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.7.1');
-    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.7.1-26121701');
-    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26121701');
+    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.8.0');
+    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.8.0-26121801');
+    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26121801');
 
     const turn1: StreamChunk[] = [];
     for await (const chunk of adapter.stream({
@@ -545,6 +545,17 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
     ]);
     assert.equal(prices[0]?.visualTokens, 2000);
     assert.equal(prices[1]?.visualTokens, 0);
+
+    // Tall screenshot stays under pixel budget (3.2MP < 4.19MP) but exceeds 8000px per side.
+    const clampedTarget = adapter.imageRequestTarget('qwenwork', 'qwen4-max', {
+      attachmentId: 'img-tall' as AttachmentId,
+      mediaType: 'image/png',
+      bytes: 100_000,
+      width: 200,
+      height: 16_000,
+    });
+    assert.equal(clampedTarget.width, 100);
+    assert.equal(clampedTarget.height, 8_000);
 
     const textOnlyPricing = adapter.imageRequestPricing('qwenwork', 'text-only-new');
     assert.ok(textOnlyPricing !== undefined);

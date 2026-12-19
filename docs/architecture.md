@@ -63,7 +63,7 @@ flowchart LR
 | --- | --- |
 | [`anthropic/messages`](../src/protocol/drivers/anthropic.ts) | 处理原生内容块和工具结果，保留思考签名与 `redacted_thinking`；在系统提示、工具定义和最近两轮符合条件的用户消息上设置缓存断点。 |
 | [`openai/chat-completions`](../src/protocol/drivers/openai-chat.ts) | 将工具调用编码到助手消息中；该轮有推理内容时一并回传 `reasoning_content`。 |
-| [`openai/responses`](../src/protocol/drivers/openai-responses.ts) | 设置 `store: false`；推理模型可回放推理条目 ID 与加密内容。识别为 Kimi 等无状态推理模型（`statelessReasoningSummary`）时跳过这些推理条目的回放。 |
+| [`openai/responses`](../src/protocol/drivers/openai-responses.ts) | 设置 `store: false`；推理模型可回放推理条目 ID、加密内容及明文 `reasoning_text` 块。识别为 `responsesReasoningText` 时按明文推理模式请求并保留条目回放；识别为 Kimi 等无状态推理模型（`statelessReasoningSummary`，与前者互斥）时跳过这些推理条目的回放。 |
 | [`gemini`](../src/protocol/drivers/gemini.ts) | 转换工具参数结构，按模型使用 `thinkingBudget` 或 `thinkingLevel`，并保留多轮调用所需的 `thoughtSignature`。 |
 
 [模型网关](../src/runtime/model-gateway.ts)负责请求与响应头超时。[SSE 解析器](../src/protocol/sse.ts)先将字节流分帧，协议驱动再转换为统一事件。心跳和不完整的字节片段不会重置进度计时器。收到 `[DONE]` 后不再等待连接关闭；提前结束消费也会释放读取器。[流组装器](../src/host/stream-assembly.ts)按工具调用槽位拼接增量，把文本、推理、工具调用、用量和结束状态交回 DSH。这里的 `store: false` 是单个协议的请求选项，不代表账号的数据共享策略。
