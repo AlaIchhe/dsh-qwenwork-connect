@@ -101,6 +101,7 @@ export interface ResolvedPluginConfig {
     readonly syncSessionTitle: boolean;
     readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
     readonly mergeWindowMs: number;
+    readonly perTurn: boolean;
   };
 }
 
@@ -309,6 +310,13 @@ const SETTING_SPECS: readonly FieldSpec[] = [
     max: SETTINGS_BOUNDS.maxBillingMergeMinutes,
     allowZero: true,
     scale: 60_000,
+  },
+  {
+    kind: 'bool',
+    snapshotKey: 'billingPerTurn',
+    group: 'billing',
+    configKey: 'perTurn',
+    defaultRaw: true,
   },
 ];
 

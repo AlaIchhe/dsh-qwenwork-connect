@@ -92,7 +92,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       }}
       refreshing={refreshing}
       refreshLabel={t('refresh')}
-      closeLabel={t('close')}
+      refreshPlacement="header"
+      showClose={false}
     >
       {hasQuota && state ? (
         <QuotaBar status={state} t={t} />

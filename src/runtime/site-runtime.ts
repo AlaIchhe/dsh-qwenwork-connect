@@ -1,6 +1,7 @@
 /** Public per-site facade. Owns login transitions and the lifetime of identity-bound state. */
 import { createHash } from 'node:crypto';
 import type { AccountOverview } from '../protocol/account/account-api.js';
+import type { BillingLedger } from '../protocol/account/billing-api.js';
 import {
   type CredentialStore,
   deriveIdentityScopeKey,
@@ -38,6 +39,7 @@ import {
 import { catalogForCard, disabledForSite, filterEnabledModels } from './model-preferences.js';
 import { type PerfSample, SitePerformance } from './performance.js';
 import { SiteAccount } from './site-account.js';
+import { type LedgerRead, SiteBilling } from './site-billing.js';
 import { SiteCatalog } from './site-catalog.js';
 import { SiteCredentials } from './site-credentials.js';
 import { createSiteTransport, type SiteTransport } from './transport.js';
@@ -79,6 +81,7 @@ export class SiteRuntime {
   private readonly catalog: SiteCatalog;
   private readonly performance = new SitePerformance();
   private account: SiteAccount;
+  private billing: SiteBilling;
   private login: LoginSlot = IDLE;
   private loginController?: AbortController;
   private identityWrites = Promise.resolve();
@@ -102,6 +105,7 @@ export class SiteRuntime {
     });
     this.catalog = new SiteCatalog(this.credentials, onCatalogChanged, logger);
     this.account = new SiteAccount(this.credentials);
+    this.billing = new SiteBilling(this.site, this.credentials);
   }
 
   private resolveRawConfig(): unknown {
@@ -508,10 +512,23 @@ export class SiteRuntime {
     return this.changeIdentity(() => this.options.store.clear(this.siteId));
   }
 
+  readBillingLedgers(
+    billingSessionIds: readonly string[],
+    read: LedgerRead = {},
+  ): Promise<Map<string, BillingLedger | undefined>> {
+    return this.billing.ledgers(billingSessionIds, read);
+  }
+
+  cachedBillingLedger(billingSessionId: string): BillingLedger | undefined {
+    return this.billing.last(billingSessionId);
+  }
+
   invalidateCaches(): void {
     this.invalidateTitleBindings();
     this.account.dispose();
     this.account = new SiteAccount(this.credentials);
+    this.billing.dispose();
+    this.billing = new SiteBilling(this.site, this.credentials);
     this.credentials.reset();
     this.gateway.clear();
   }
@@ -522,6 +539,7 @@ export class SiteRuntime {
     this.cancelLogin();
     this.catalog.dispose();
     this.account.dispose();
+    this.billing.dispose();
     this.gateway.clear();
     this.invalidateTitleBindings();
     this.transport.dispose();

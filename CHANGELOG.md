@@ -2,6 +2,27 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.4.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.3.0...v3.4.0)
+
+### 新增
+
+- **每轮积分显示**：`billing.perTurn` 默认开启（高级设置 → 账单记录）。插件按网关会话 UUID 读取 `/user/billings/sessions/{id}`（游标分页、按 `olderThanMs` 早停），直接基于会话事件日志中的已闭合 `turn/start`–`turn/end` 窗口（按 `session.seq` 缓存）归因扣费，在每轮回答末尾（`conversation.chat.turnTail`）通过 `dsh-provider-ui` 的 `TurnUsageLine` 右对齐显示 `请求`、`积分`、`会话累计` 及手动刷新按钮。标准模型（flash 等）免费轮次显示 `0`；归不到账单行显示 `--` 并标注「未归因」；读不到账单才提示「积分暂不可读」。
+- **精简积分胶囊弹层**：升级至 `dsh-provider-ui@^1.2.0`，使用正式 `refreshPlacement="header"` 与 `showClose={false}` API，将刷新按钮移至标题栏右侧并移除冗余关闭按钮与底部按钮行，同时保持弹层标题 `aria-label` 不受按钮文案污染。
+
+### 修复与可靠性
+
+- 多站点默认开启时按结果质量优选候选站点（有行 > 合法空账本 > 失败），避免重启后打开国内版免费（`flash`）历史会话被未登录国际版的错误覆盖。
+- `billing.perTurn` 关闭时在首次读取设置完成前保持 `undefined`，消除首屏竞态请求。
+- `fetchBillingLedger` 改用 `Set` 去重，仅在 `has_more` 为真且达到页数上限时标记 `truncated`，避免恰好拉满 20 页时误判截断；`x-mule-language` 按站点传 `zh-CN` / `en-US`。
+- 显式引用 cosmokit `Dict` / `Volatile` 类型以修复 pnpm 布局下的 `TS2742` 声明生成问题。
+
+### 已知边界
+
+- **国际版（`qwenwork.ai`）未用真实账号实测**：账单接口路径与响应字段仅在国内版 `qwenwork.cn` 实测验证过。
+- 子智能体与 `auto-review` 的计费会话绑定仍在内存中，重启后历史轮次暂不能回补此前已完成子任务的扣费行。
+
+感谢 [@dd-luka](https://github.com/dd-luka) 反馈 [#29](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/29) 并提交参考实现 [#30](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/30)、[#31](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/31) 以及上游 [dsh-provider-ui#1](https://github.com/AlaIchhe/dsh-provider-ui/pull/1)。
+
 ## [v3.3.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.2...v3.3.0)
 
 ### 新增

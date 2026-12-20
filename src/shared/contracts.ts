@@ -20,10 +20,14 @@ export const MODELS_TOGGLE_PATH = `${ROUTE_PREFIX}/models/toggle`;
 export const SETTINGS_PATH = `${ROUTE_PREFIX}/settings`;
 export const DATA_POLICY_PATH = `${ROUTE_PREFIX}/data-policy`;
 export const PING_PATH = `${ROUTE_PREFIX}/ping`;
+export const BILLING_TURN_PATH = `${ROUTE_PREFIX}/billing/turn`;
 
 export const STATUS_POLL_INTERVAL_MS = 60_000;
 export const LOGIN_POLL_INTERVAL_MS = 2_000;
 export const LOGIN_WAIT_TIMEOUT_MS = 180_000;
+export const BILLING_CACHE_TTL_MS = 20_000;
+export const BILLING_SETTLE_INTERVAL_MS = 30_000;
+export const BILLING_SETTLE_WINDOW_MS = 180_000;
 
 export function pathForSite(basePath: string, siteId: SiteId): string {
   return siteId === SITE_CN ? basePath : `${basePath}?site=${encodeURIComponent(siteId)}`;
@@ -128,6 +132,8 @@ export interface PluginSettingsSnapshot {
   readonly billingMergeMode: 'turn' | 'window' | 'none';
   /** Fixed window in minutes; legacy clients used 0 to disable merging. */
   readonly billingMergeWindowMin: number;
+  /** Show net credits consumed under each completed turn in chat. */
+  readonly billingPerTurn: boolean;
 }
 
 export type PluginSettingsPatch = Partial<PluginSettingsSnapshot>;
@@ -202,4 +208,31 @@ export interface LoginStartResponse {
   readonly phase: LoginPhase;
   readonly url: string;
   readonly siteId: SiteId;
+}
+
+/**
+ * - `span`: matched by turn `[startedAt, endedAt]` window
+ * - `index`: no span; complete 1:1 ledger aligned by order (approximate)
+ * - `none`: cannot safely attribute this turn; only session totals may be shown
+ */
+export type TurnBillingMatch = 'span' | 'index' | 'none';
+
+export interface TurnBillingResponse {
+  readonly ok: true;
+  readonly siteId: SiteId;
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
+  readonly match: TurnBillingMatch;
+  /** Net credits consumed by this turn (positive = spent). */
+  readonly credits: number;
+  readonly transactions: number;
+  readonly subtaskCount: number;
+  readonly settling: boolean;
+  readonly session: {
+    readonly credits: number;
+    readonly rows: number;
+  };
+  readonly fetchedAt: number;
+  readonly error?: StatusErrorPayload;
 }

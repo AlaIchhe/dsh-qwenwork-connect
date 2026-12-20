@@ -7,10 +7,12 @@ import {
   type DshSettingsSectionIconProps,
   registerComposerQuotaSlot,
   registerProviderSettings,
+  registerTurnTailSlot,
 } from 'dsh-provider-ui';
 import { PLUGIN_PACKAGE_NAME } from '../shared/contracts.js';
 import { ComposerCredits } from './components/ComposerCredits.js';
 import { PluginCard } from './components/PluginCard.js';
+import { TurnBillingBadge } from './components/TurnBilling.js';
 import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from './i18n.js';
 
 interface ClientContext extends DshClientContext {
@@ -75,7 +77,19 @@ export function apply(ctx: ClientContext): void {
       ComposerCredits,
     );
 
+    const disposeTurnTail = registerTurnTailSlot(
+      ctx,
+      {
+        id: 'dsh-qwenwork-connect-turn-credits',
+        order: 40,
+        label: () => t('billingTurnTitle'),
+        messages: () => buildUiMessages(t),
+      },
+      TurnBillingBadge,
+    );
+
     ctx.effect?.(() => () => {
+      disposeTurnTail();
       disposeComposer();
       disposeSettings();
     });

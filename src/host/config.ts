@@ -3,6 +3,7 @@
  * Core and CLI use the pure `src/runtime/config.ts` helpers directly.
  */
 
+import type { Dict, Volatile } from '@deepseek-ai/cosmokit';
 import z from '@deepseek-ai/schemastery';
 import {
   defaultSettingsSnapshot,
@@ -17,6 +18,9 @@ import type { PluginSettingsSnapshot } from '../shared/contracts.js';
 
 export type { ResolvedPluginConfig };
 export { defaultSettingsSnapshot, nextSettingsRawConfig, SETTINGS_BOUNDS, validateSettingsPatch };
+
+export type ConfigFieldDict = Dict<unknown>;
+export type ConfigVolatile<T> = Volatile<T>;
 
 function unwrapRef<T>(field: unknown): T | undefined {
   if (
@@ -152,6 +156,7 @@ export const Config = z.object({
       // Preserve omitted fields so the runtime can distinguish legacy window-only configs.
       mergeMode: z.union([z.const('turn'), z.const('window'), z.const('none')]),
       mergeWindowMs: z.number(),
+      perTurn: z.boolean().default(defaults.billing.perTurn),
     })
     .default(defaults.billing)
     .volatile()

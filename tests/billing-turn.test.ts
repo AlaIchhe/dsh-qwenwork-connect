@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { attributeTurn, readTurnBilling, SiteRuntime } from 'dsh-qwenwork-connect';
+import {
+  type BillingLedger,
+  fetchBillingLedger,
+  normalizeCredential,
+  normalizeDesktopSessionUuid,
+  siteOf,
+} from 'dsh-qwenwork-connect/core';
+import type { HostContext, SessionLike } from '../src/host/dsh-services.ts';
+import { installSessionTitleSync } from '../src/host/session-title-sync.ts';
+import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
+
+const T0 = Date.parse('2026-12-20T14:40:00.000+08:00');
+const min = (n: number) => n * 60_000;
+
+function credFor(siteId: 'cn' | 'intl') {
+  return normalizeCredential(
+    {
+      token: fakeJwt({ user_id: `u-${siteId}`, exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: `rt-${siteId}`,
+      loginDeviceId: `dev-${siteId}`,
+    },
+    siteId,
+  );
+}
+
+function ledgerResponse(
+  items: unknown[],
+  opts: { sessionAmount?: number; hasMore?: boolean; nextCursor?: string } = {},
+) {
+  return new Response(
+    JSON.stringify({
+      code: 'ok',
+      data: {
+        items,
+        session_amount: opts.sessionAmount ?? 0,
+        has_more: opts.hasMore ?? false,
+        next_cursor: opts.nextCursor ?? '',
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  );
+}
+
+test('fetchBillingLedger paginates, deduplicates, respects olderThanMs, and avoids false truncation', async () => {
+  const urls: string[] = [];
+  const headersSeen: Record<string, string>[] = [];
+  const pages = [
+    ledgerResponse(
+      [
+        {
+          turn_id: 'r2',
+          turn_time: new Date(T0 + min(2)).toISOString(),
+          amount: -0.5,
+          details: [{ transaction_count: 2 }],
+        },
+        {
+          turn_id: 'r1',
+          turn_time: new Date(T0).toISOString(),
+          amount: -0.3,
+          details: [{ transaction_count: 1 }],
+        },
+      ],
+      { sessionAmount: -0.8, hasMore: true, nextCursor: 'c2' },
+    ),
+    ledgerResponse(
+      [
+        {
+          turn_id: 'r1',
+          turn_time: new Date(T0).toISOString(),
+          amount: -0.3,
+          details: [{ transaction_count: 1 }],
+        },
+        {
+          turn_id: 'r0',
+          turn_time: new Date(T0 - min(1)).toISOString(),
+          amount: -0.1,
+          details: [],
+        },
+      ],
+      { sessionAmount: -0.9, hasMore: false },
+    ),
+  ];
+
+  const result = await fetchBillingLedger(
+    {
+      origin: siteOf('intl').billing,
+      site: siteOf('intl'),
+      token: 'tok',
+      fetchImpl: async (url, init) => {
+        urls.push(String(url));
+        headersSeen.push((init?.headers ?? {}) as Record<string, string>);
+        return pages[urls.length - 1] ?? ledgerResponse([]);
+      },
+    },
+    'session-uuid-1',
+    { maxPages: 2, pageDelayMs: 0 },
+  );
+
+  assert.equal(urls.length, 2);
+  assert.ok(urls[0]?.startsWith('https://qwenwork.ai/user/billings/sessions/session-uuid-1?'));
+  assert.match(urls[1] ?? '', /cursor=c2/);
+  assert.equal(headersSeen[0]?.['x-mule-language'], 'en-US');
+  // Reached maxPages with has_more=false -> complete, NOT truncated.
+  assert.equal(result.truncated, false);
+  assert.deepEqual(
+    result.rows.map((row) => [row.turnId, row.transactions]),
+    [
+      ['r2', 2],
+      ['r1', 1],
+      ['r0', 1],
+    ],
+  );
+
+  // Stop early on olderThanMs while retaining truncated=true when server still has more.
+  const stopped = await fetchBillingLedger(
+    {
+      origin: siteOf('cn').billing,
+      site: siteOf('cn'),
+      token: 'tok',
+      fetchImpl: async (_url, init) => {
+        assert.equal(((init?.headers ?? {}) as Record<string, string>)['x-mule-language'], 'zh-CN');
+        return ledgerResponse(
+          [
+            {
+              turn_id: 'r1',
+              turn_time: new Date(T0).toISOString(),
+              amount: -0.3,
+              details: [{ transaction_count: 1 }],
+            },
+          ],
+          { hasMore: true, nextCursor: 'more' },
+        );
+      },
+    },
+    'session-uuid-cn',
+    { olderThanMs: T0 + 1_000, pageDelayMs: 0 },
+  );
+  assert.equal(stopped.truncated, true);
+});
+
+test('attributeTurn clamps trailing slack, folds subtasks, supports free turns and honest fallbacks', () => {
+  const row = (turnId: string, at: number, amount: number, transactions = 1) => ({
+    turnId,
+    turnTime: new Date(at).toISOString(),
+    epochMs: at,
+    amount,
+    transactions,
+  });
+  const self: BillingLedger = {
+    billingSessionId: 'root',
+    sessionAmount: -10,
+    pages: 1,
+    truncated: false,
+    rows: [row('a', T0 + 10_000, -4, 3), row('b', T0 + 40_000, -6, 2)],
+  };
+  const subtask: BillingLedger = {
+    billingSessionId: 'sub',
+    sessionAmount: -1.5,
+    pages: 1,
+    truncated: false,
+    rows: [row('s1', T0 + 15_000, -1.5, 4)],
+  };
+
+  // Turn 1 ends at T0+20s and turn 2 starts at T0+35s; row `b` at T0+40s must NOT leak into turn 1.
+  const turn1 = attributeTurn({
+    turn: 1,
+    spans: [
+      { turn: 1, startedAt: T0, endedAt: T0 + 20_000 },
+      { turn: 2, startedAt: T0 + 35_000, endedAt: T0 + 50_000 },
+    ],
+    self,
+    subtasks: [subtask],
+    mergeMode: 'turn',
+    now: T0 + min(10),
+  });
+  assert.equal(turn1.match, 'span');
+  assert.equal(turn1.credits, 5.5);
+  assert.equal(turn1.transactions, 7);
+  assert.equal(turn1.settling, false);
+
+  // Free (flash) turn inside a known span reports 0 rather than missing.
+  const freeTurn = attributeTurn({
+    turn: 3,
+    spans: [{ turn: 3, startedAt: T0 + min(2), endedAt: T0 + min(2) + 5_000 }],
+    self: { billingSessionId: 'root', sessionAmount: 0, pages: 1, truncated: false, rows: [] },
+    mergeMode: 'turn',
+    now: T0 + min(3),
+  });
+  assert.equal(freeTurn.match, 'span');
+  assert.equal(freeTurn.credits, 0);
+  assert.equal(freeTurn.transactions, 0);
+
+  // No spans: 1:1 complete turn-mode ledger aligns by order; truncated or mismatched reports none.
+  const byOrder = attributeTurn({
+    turn: 2,
+    spans: [],
+    self,
+    mergeMode: 'turn',
+    turnCount: 2,
+  });
+  assert.equal(byOrder.match, 'index');
+  assert.equal(byOrder.credits, 6);
+
+  const mismatched = attributeTurn({
+    turn: 2,
+    spans: [],
+    self,
+    mergeMode: 'turn',
+    turnCount: 3,
+  });
+  assert.equal(mismatched.match, 'none');
+  assert.equal(mismatched.sessionCredits, 10);
+  assert.equal(mismatched.sessionRows, 2);
+});
+
+test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-out intl overwrite it', async () => {
+  const cnUrls: string[] = [];
+  const cnRuntime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async (url) => {
+      cnUrls.push(String(url));
+      return ledgerResponse([], { sessionAmount: 0 });
+    },
+  });
+  const intlRuntime = new SiteRuntime({
+    siteId: 'intl',
+    store: createMemoryStore(),
+    rawConfig: {},
+    fetchImpl: async () => {
+      throw new Error('intl should fail with missing credentials');
+    },
+  });
+
+  try {
+    const sessionId = 'session-c27a1a12-694e-4b95-9dd7-965bb664410e';
+    const result = await readTurnBilling(
+      {
+        runtimes: new Map([
+          ['cn', cnRuntime],
+          ['intl', intlRuntime],
+        ]),
+        billingIds: () => ({ root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
+          turnCount: 1,
+        }),
+      },
+      { sessionId, turn: 1 },
+    );
+
+    assert.equal(cnUrls.length, 1);
+    assert.match(
+      cnUrls[0] ?? '',
+      new RegExp(`/user/billings/sessions/${normalizeDesktopSessionUuid(sessionId)}\\?`),
+    );
+    assert.equal(result.siteId, 'cn');
+    assert.equal(result.match, 'span');
+    assert.equal(result.credits, 0);
+    assert.equal(result.transactions, 0);
+    assert.equal(result.error, undefined);
+
+    // Calling again reuses the empty ledger cache; force=true bypasses it.
+    await readTurnBilling(
+      {
+        runtimes: new Map([['cn', cnRuntime]]),
+        billingIds: () => ({ root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
+          turnCount: 1,
+        }),
+      },
+      { sessionId, turn: 1 },
+    );
+    assert.equal(cnUrls.length, 1);
+    await readTurnBilling(
+      {
+        runtimes: new Map([['cn', cnRuntime]]),
+        billingIds: () => ({ root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
+          turnCount: 1,
+        }),
+      },
+      { sessionId, turn: 1, force: true },
+    );
+    assert.equal(cnUrls.length, 2);
+  } finally {
+    cnRuntime.dispose();
+    intlRuntime.dispose();
+  }
+});
+
+test('installSessionTitleSync derives closed turnHistory memoized by seq and resolves restored root ids', async () => {
+  let snapshotCalls = 0;
+  const events: Array<{ type: string; data?: Record<string, unknown>; time?: number }> = [
+    { type: 'turn/start', data: { turn: 1 }, time: T0 },
+    { type: 'turn/end', data: { turn: 1 }, time: T0 + 5_000 },
+    { type: 'turn/start', data: { turn: 2 }, time: T0 + 10_000 },
+  ];
+  const rootSession: SessionLike = {
+    id: 'root-1',
+    header: { id: 'root-1', origin: 'user' },
+    get seq() {
+      return events.length;
+    },
+    snapshotEvents() {
+      snapshotCalls += 1;
+      return events;
+    },
+  };
+  const subSession: SessionLike = {
+    id: 'sub-1',
+    header: { id: 'sub-1', origin: 'subagent', parentSession: 'root-1' },
+  };
+  const sessions = new Map<string, SessionLike>([
+    ['root-1', rootSession],
+    ['sub-1', subSession],
+  ]);
+  const ctx = {
+    get: (name: string) =>
+      name === 'sessions' ? { get: (id: string) => sessions.get(id) } : undefined,
+    on: () => () => undefined,
+  } as unknown as HostContext;
+
+  const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
+  try {
+    // Restored top-level session resolves lazily; delegated session stays unbound.
+    assert.deepEqual(sync.billingIds('root-1'), { root: 'root-1', subtasks: [] });
+    assert.deepEqual(sync.billingIds('sub-1'), { subtasks: [] });
+
+    const first = await sync.turnHistory('root-1');
+    assert.equal(snapshotCalls, 1);
+    assert.deepEqual(first, {
+      spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }],
+      turnCount: 2,
+    });
+
+    // Unchanged seq hits WeakMap memo without re-decoding events.
+    const second = await sync.turnHistory('root-1');
+    assert.equal(snapshotCalls, 1);
+    assert.deepEqual(second, first);
+
+    // Closing turn 2 advances seq and updates the memo cleanly.
+    events.push({ type: 'turn/end', data: { turn: 2 }, time: T0 + 18_000 });
+    const third = await sync.turnHistory('root-1');
+    assert.equal(snapshotCalls, 2);
+    assert.deepEqual(third, {
+      spans: [
+        { turn: 1, startedAt: T0, endedAt: T0 + 5_000 },
+        { turn: 2, startedAt: T0 + 10_000, endedAt: T0 + 18_000 },
+      ],
+      turnCount: 2,
+    });
+  } finally {
+    sync.dispose();
+  }
+});

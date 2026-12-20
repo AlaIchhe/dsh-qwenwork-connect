@@ -23,6 +23,8 @@ const { outputFiles } = await build({
       export { PluginCard } from './client/components/PluginCard';
       export { SettingsSection, useSettingsEditor } from './client/components/SettingsSection';
       export { ComposerCredits } from './client/components/ComposerCredits';
+      export { TurnBillingBadge } from './client/components/TurnBilling';
+      export { readBillingPerTurn } from './client/billing-store';
       export { ModelsSection } from './client/components/ModelsSection';
       export { QuotaBar } from './client/components/QuotaBar';
       export { IdentitiesSection } from './client/components/IdentitiesSection';
@@ -62,6 +64,8 @@ const {
   SettingsSection,
   useSettingsEditor,
   ComposerCredits,
+  TurnBillingBadge,
+  readBillingPerTurn,
   ModelsSection,
   QuotaBar,
   IdentitiesSection,
@@ -75,6 +79,7 @@ const {
   PING_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
+  BILLING_TURN_PATH,
 } = uiMod;
 
 const translateEn = (key: string, params?: Record<string, string | number>): string => {
@@ -573,6 +578,21 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
   assert.equal(miniBars.length, 1);
   const miniFill = miniBars[0]?.querySelector('.dp2-quota-mini-fill');
   assert.match(miniFill?.getAttribute('style') ?? '', /width:\s*75%/);
+  // Opening the popover places Refresh in the header and omits close button + footer row (v1.2.0 API).
+  const pill = container.querySelector('.dp2-quota-pill') as HTMLButtonElement | null;
+  assert.ok(pill);
+  await act(async () => {
+    pill.click();
+  });
+  const popover = container.ownerDocument.querySelector('.dp2-quota-popover');
+  assert.ok(popover);
+  assert.equal(popover.getAttribute('aria-label'), 'China (.cn) · Enterprise');
+  assert.equal(popover.querySelector('.dp2-overlay-close'), null);
+  assert.equal(popover.querySelector('.dp2-quota-popover-footer'), null);
+  assert.match(
+    popover.querySelector('.dp2-overlay-head .dp2-overlay-actions')?.textContent ?? '',
+    /Refresh/,
+  );
 
   // Signed-out / unavailable state omits the inline progress bar.
   await act(async () => {
@@ -873,7 +893,7 @@ test('PluginCard respects read-only host form state in embedded plugin config vi
   assert.equal(fieldset?.hasAttribute('disabled'), true);
 });
 
-test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer quota slots via dsh-provider-ui', () => {
+test('client apply() registers settings, icon, composer quota, and per-turn credit slots', () => {
   const injectedDeps: string[][] = [];
   const injectedSlots: string[] = [];
   const registered: Array<{
@@ -928,9 +948,11 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   assert.deepEqual(injectedDeps, [
     ['slots', 'theme', 'uiResponsive'],
     ['slots', 'theme', 'uiResponsive'],
+    ['slots', 'theme', 'uiResponsive'],
   ]);
   const slotNames = registered.map((entry) => entry.options.name).sort();
   assert.deepEqual(slotNames, [
+    'conversation.chat.turnTail',
     'conversation.input.right',
     'plugins.bundle.config',
     'settings.section',
@@ -944,6 +966,8 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   assert.equal(byName.get('plugins.bundle.config')?.key, 'dsh-qwenwork-connect');
   assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
   assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
+  assert.equal(byName.get('conversation.chat.turnTail')?.id, 'dsh-qwenwork-connect-turn-credits');
+  assert.equal(byName.get('conversation.chat.turnTail')?.order, 40);
 
   // Bundle config slot renders only for view === 'page'
   const bundleConfigComponent = registered.find(
@@ -954,4 +978,153 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   for (const dispose of disposers) dispose();
   assert.deepEqual(disposedSlots.sort(), slotNames);
   assert.deepEqual(disposedInjections.sort(), slotNames);
+});
+
+test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetch when disabled', async () => {
+  const win = new Window();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+  const requested: string[] = [];
+  let perTurnEnabled = false;
+  let billingReply: Record<string, unknown> = {
+    ok: true,
+    siteId: 'cn',
+    sessionId: 's-1',
+    turn: 1,
+    mergeMode: 'turn',
+    match: 'span',
+    credits: 0,
+    transactions: 0,
+    subtaskCount: 0,
+    settling: false,
+    session: { credits: 0, rows: 0 },
+    fetchedAt: Date.now(),
+  };
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const target = String(url);
+    requested.push(target);
+    if (target.startsWith(SETTINGS_PATH)) {
+      return new Response(
+        JSON.stringify({ ok: true, settings: { billingPerTurn: perTurnEnabled } }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    }
+    return new Response(JSON.stringify(billingReply), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const host = win.document.createElement('div');
+  win.document.body.appendChild(host);
+  let root = createRoot(host as unknown as Element);
+  try {
+    // Disabled setting: zero requests to BILLING_TURN_PATH even on first mount.
+    await act(async () => {
+      root.render(
+        React.createElement(TurnBillingBadge, {
+          sessionId: 's-disabled',
+          turn: { turn: 1, start: { time: 1_700_000_000_000 }, end: { time: 1_700_000_005_000 } },
+          t: translateEn,
+        }),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.equal(requested.filter((u) => u.startsWith(BILLING_TURN_PATH)).length, 0);
+    assert.equal(host.textContent, '');
+
+    // Remount after enabling the flag to verify paid/free/unattributed/unavailable rendering.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host as unknown as Element);
+    perTurnEnabled = true;
+    await readBillingPerTurn(true);
+    const cases: Array<{ sessionId: string; reply: Record<string, unknown>; expectText: RegExp }> =
+      [
+        {
+          sessionId: 's-free',
+          reply: {
+            ...billingReply,
+            sessionId: 's-free',
+            match: 'span',
+            credits: 0,
+            transactions: 0,
+            session: { credits: 0, rows: 0 },
+          },
+          expectText: /Requests:\s*0.*Credits:\s*0\.00.*Session total:\s*0\.00/,
+        },
+        {
+          sessionId: 's-paid',
+          reply: {
+            ...billingReply,
+            sessionId: 's-paid',
+            match: 'span',
+            credits: 5.94,
+            transactions: 31,
+            session: { credits: 10.09, rows: 2 },
+          },
+          expectText: /Requests:\s*31.*Credits:\s*5\.94.*Session total:\s*10\.09/,
+        },
+        {
+          sessionId: 's-unattr',
+          reply: {
+            ...billingReply,
+            sessionId: 's-unattr',
+            match: 'none',
+            session: { credits: 5, rows: 1 },
+          },
+          expectText: /Requests:\s*--.*Credits:\s*--.*Session total:\s*5\.00/,
+        },
+        {
+          sessionId: 's-unavail',
+          reply: {
+            ...billingReply,
+            sessionId: 's-unavail',
+            match: 'none',
+            session: { credits: 0, rows: 0 },
+          },
+          expectText: /Credits unavailable.*Session total:\s*--/,
+        },
+      ];
+    for (const c of cases) {
+      billingReply = c.reply;
+      await act(async () => {
+        root.render(
+          React.createElement(TurnBillingBadge, {
+            sessionId: c.sessionId,
+            turn: { turn: 1, start: { time: 1_700_000_000_000 }, end: { time: 1_700_000_005_000 } },
+            t: translateEn,
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.match(host.textContent ?? '', c.expectText);
+    }
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    Object.assign(globalThis, {
+      window: prevWindow,
+      document: prevDocument,
+      fetch: prevFetch,
+      IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+    });
+    await win.happyDOM.close();
+  }
 });

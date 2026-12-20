@@ -13,6 +13,7 @@
 
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import type { SiteId } from '../shared/sites.js';
+import type { BillingIds, TurnHistory, TurnSpan } from './billing-ledger.js';
 import type {
   HostContext,
   LoggerLike,
@@ -49,6 +50,10 @@ export interface SessionTitleSyncHandle {
   /** Remember a model call's active site; returns its billing identity. */
   remember(siteId: SiteId, sessionId: string, purpose?: string): string;
   activeTurn(sessionId: string): Promise<number | undefined>;
+  /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
+  turnHistory(sessionId: string): Promise<TurnHistory | undefined>;
+  /** Active billing identity for a session and any delegated/review rows folded into it. */
+  billingIds(sessionId: string): BillingIds;
   dispose(): void;
 }
 
@@ -67,6 +72,31 @@ function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
     turn > 0
     ? turn
     : undefined;
+}
+
+function readTurnHistory(events: readonly SessionLikeEvent[]): TurnHistory {
+  const started = new Map<number, number>();
+  const spans: TurnSpan[] = [];
+  let turnCount = 0;
+  for (const event of events) {
+    if (event.type !== 'turn/start' && event.type !== 'turn/end') continue;
+    if (event.type === 'turn/start') turnCount += 1;
+    const turn = event.data?.turn;
+    const at = event.time;
+    if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) continue;
+    if (typeof at !== 'number' || !Number.isFinite(at)) continue;
+    if (event.type === 'turn/start') {
+      started.set(turn, at);
+    } else {
+      const startedAt = started.get(turn);
+      started.delete(turn);
+      if (startedAt !== undefined && at >= startedAt) {
+        spans.push({ turn, startedAt, endedAt: at });
+      }
+    }
+  }
+  spans.sort((a, b) => a.turn - b.turn);
+  return { spans, turnCount };
 }
 
 /** All tool variants emitted by the auto-review plugin belong to one bill row. */
@@ -137,6 +167,7 @@ export function installSessionTitleSync(
   const children = new Map<string, Set<string>>();
   // Session objects change on restore. Never reuse the previous object's live turn.
   const turns = new WeakMap<SessionLike, number | undefined>();
+  const histories = new WeakMap<SessionLike, { seq: number; value: TurnHistory }>();
   let disposed = false;
 
   const forget = (id: string) => {
@@ -403,6 +434,49 @@ export function installSessionTitleSync(
         }
       }
       return turns.get(session);
+    },
+    async turnHistory(sessionId) {
+      if (disposed) return undefined;
+      const session = getSession(sessionId);
+      if (!session) return undefined;
+      const seq = typeof session.seq === 'number' ? session.seq : undefined;
+      if (seq !== undefined) {
+        const cached = histories.get(session);
+        if (cached !== undefined && cached.seq === seq) return cached.value;
+      }
+      try {
+        const from = session.inheritedEventCount ?? 0;
+        const events =
+          typeof session.snapshotEvents === 'function'
+            ? session.snapshotEvents().slice(from)
+            : ((await session.readEvents?.(from)) ?? []);
+        if (disposed || getSession(sessionId) !== session) return undefined;
+        const value = readTurnHistory(events);
+        if (seq !== undefined) histories.set(session, { seq, value });
+        return value;
+      } catch (error) {
+        options.logger?.debug?.('dsh-qwenwork-connect: 读取会话轮次日志失败', error);
+        return undefined;
+      }
+    },
+    billingIds(sessionId) {
+      const self = bindings.get(sessionId);
+      const subtasks: string[] = [];
+      for (const child of children.get(sessionId) ?? []) {
+        const binding = bindings.get(child);
+        if (binding === undefined || binding.rootId !== sessionId) continue;
+        if (self !== undefined && binding.epoch !== self.epoch) continue;
+        subtasks.push(binding.billingId);
+      }
+      const header = getSession(sessionId)?.header;
+      const root =
+        self?.billingId ??
+        (header !== undefined && header.origin !== 'subagent' ? sessionId : undefined);
+      return {
+        ...(self === undefined ? {} : { siteId: self.siteId }),
+        ...(root === undefined ? {} : { root }),
+        subtasks,
+      };
     },
     dispose() {
       if (disposed) return;

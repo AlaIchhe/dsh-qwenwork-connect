@@ -7,6 +7,7 @@ type UiSettings = Pick<
   | 'billingSyncSessionTitle'
   | 'billingMergeMode'
   | 'billingMergeWindowMin'
+  | 'billingPerTurn'
 >;
 export type UiChanges = Partial<UiSettings>;
 
@@ -16,6 +17,7 @@ export const DEFAULT_UI_DRAFT: UiSettings = {
   billingSyncSessionTitle: false,
   billingMergeMode: 'turn',
   billingMergeWindowMin: 15,
+  billingPerTurn: true,
 };
 
 /** Keep local edits only; untouched fields always follow the latest server snapshot. */
@@ -37,6 +39,9 @@ export function settingsChanges(base: UiSettings, draft: UiChanges): UiChanges {
     ...(draft.billingMergeWindowMin !== undefined &&
     draft.billingMergeWindowMin !== base.billingMergeWindowMin
       ? { billingMergeWindowMin: draft.billingMergeWindowMin }
+      : {}),
+    ...(draft.billingPerTurn !== undefined && draft.billingPerTurn !== base.billingPerTurn
+      ? { billingPerTurn: draft.billingPerTurn }
       : {}),
   };
 }

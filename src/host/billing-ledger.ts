@@ -1,0 +1,306 @@
+/**
+ * Pure turn attribution and host-route orchestration for per-turn credit reads.
+ *
+ * Confidence ladder (`match`):
+ * - `span`:  rows landed inside this turn's `[startedAt, endedAt]` window
+ * - `index`: no span; complete `turn`-mode ledger holds 1 row per turn (rank-aligned)
+ * - `none`:  attribution impossible; only session totals are trustworthy
+ */
+
+import type { BillingLedger, BillingLedgerRow } from '../protocol/account/billing-api.js';
+import type { SiteRuntime } from '../runtime/site-runtime.js';
+import {
+  BILLING_SETTLE_WINDOW_MS,
+  type PluginSettingsSnapshot,
+  type TurnBillingMatch,
+  type TurnBillingResponse,
+} from '../shared/contracts.js';
+import { SITE_CN, type SiteId } from '../shared/sites.js';
+import type { LoggerLike } from './dsh-services.js';
+
+export interface TurnSpan {
+  readonly turn: number;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+}
+
+export interface TurnHistory {
+  readonly spans: readonly TurnSpan[];
+  readonly turnCount: number;
+}
+
+export interface BillingIds {
+  readonly siteId?: SiteId;
+  readonly root?: string;
+  readonly subtasks: readonly string[];
+}
+
+export interface AttributionInput {
+  readonly turn: number;
+  readonly spans: readonly TurnSpan[];
+  readonly self?: BillingLedger;
+  readonly subtasks?: readonly (BillingLedger | undefined)[];
+  readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
+  readonly turnCount?: number;
+  readonly now?: number;
+}
+
+export interface Attribution {
+  readonly match: TurnBillingMatch;
+  readonly credits: number;
+  readonly transactions: number;
+  readonly settling: boolean;
+  readonly sessionCredits: number;
+  readonly sessionRows: number;
+}
+
+/** Vendor timestamps reflect settlement time; allow slight slack without leaking across turns. */
+const SLACK_BEFORE_MS = 2_000;
+const SLACK_AFTER_MS = 5 * 60_000;
+
+function spendOf(rows: readonly BillingLedgerRow[]): number {
+  let credits = 0;
+  for (const row of rows) credits -= row.amount;
+  return credits;
+}
+
+function transactionsOf(rows: readonly BillingLedgerRow[]): number {
+  let count = 0;
+  for (const row of rows) count += row.transactions;
+  return count;
+}
+
+function nextSpanStart(spans: readonly TurnSpan[], span: TurnSpan): number | undefined {
+  let best: number | undefined;
+  for (const other of spans) {
+    if (other.turn === span.turn || other.startedAt <= span.startedAt) continue;
+    if (best === undefined || other.startedAt < best) best = other.startedAt;
+  }
+  return best;
+}
+
+function inSpan(row: BillingLedgerRow, span: TurnSpan, nextStart: number | undefined, now: number) {
+  if (!Number.isFinite(row.epochMs)) return false;
+  const rawEnd = span.endedAt ?? now;
+  const end =
+    nextStart === undefined
+      ? rawEnd + SLACK_AFTER_MS
+      : Math.min(rawEnd + SLACK_AFTER_MS, nextStart - SLACK_BEFORE_MS);
+  return row.epochMs >= span.startedAt - SLACK_BEFORE_MS && row.epochMs <= end;
+}
+
+export function attributeTurn(input: AttributionInput): Attribution {
+  const now = input.now ?? Date.now();
+  const selfRows = input.self?.rows ?? [];
+  const base: Attribution = {
+    match: 'none',
+    credits: 0,
+    transactions: 0,
+    settling: false,
+    sessionCredits: -(input.self?.sessionAmount ?? 0),
+    sessionRows: selfRows.length,
+  };
+
+  const span = input.spans.find((entry) => entry.turn === input.turn);
+  if (span !== undefined) {
+    const nextStart = nextSpanStart(input.spans, span);
+    const allRows = [
+      ...selfRows,
+      ...(input.subtasks ?? []).flatMap((ledger) => ledger?.rows ?? []),
+    ];
+    const matched = allRows.filter((row) => inSpan(row, span, nextStart, now));
+    const closedAt = span.endedAt ?? nextStart;
+    return {
+      ...base,
+      match: 'span',
+      credits: spendOf(matched),
+      transactions: transactionsOf(matched),
+      settling: closedAt === undefined || now - closedAt < BILLING_SETTLE_WINDOW_MS,
+    };
+  }
+
+  const total = input.turnCount ?? 0;
+  const canAlignByOrder =
+    input.mergeMode === 'turn' &&
+    input.self !== undefined &&
+    !input.self.truncated &&
+    total > 0 &&
+    selfRows.length === total;
+  if (canAlignByOrder) {
+    const ascending = [...selfRows].sort((a, b) => a.epochMs - b.epochMs);
+    const hit = ascending[input.turn - 1];
+    return {
+      ...base,
+      match: 'index',
+      credits: hit === undefined ? 0 : spendOf([hit]),
+      transactions: hit?.transactions ?? 0,
+    };
+  }
+
+  return base;
+}
+
+export interface BillingLedgerDeps {
+  readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
+  readonly turnHistory: (sessionId: string) => Promise<TurnHistory | undefined>;
+  readonly billingIds: (sessionId: string) => BillingIds;
+  readonly logger?: LoggerLike;
+}
+
+export interface TurnBillingParams {
+  readonly siteId?: SiteId;
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly force?: boolean;
+  readonly startedAtMs?: number;
+  readonly endedAtMs?: number;
+}
+
+const ERROR_TEXT = {
+  SITE_UNAVAILABLE: '该站点的运行时不可用。',
+  SESSION_INVALID: '缺少有效的会话或轮次参数。',
+  NOT_BILLED: '该会话还没有计费记录。',
+  LEDGER_UNAVAILABLE: '账单读取失败，稍后自动重试。',
+} as const;
+
+interface CandidateResult {
+  readonly siteId: SiteId;
+  readonly runtime: SiteRuntime;
+  readonly self?: BillingLedger;
+  readonly subtasks: readonly (BillingLedger | undefined)[];
+  readonly fetched: boolean;
+  /** 2 = has ledger rows, 1 = valid empty ledger (free model), 0 = read failed. */
+  readonly rank: 0 | 1 | 2;
+}
+
+export async function readTurnBilling(
+  deps: BillingLedgerDeps,
+  params: TurnBillingParams,
+): Promise<TurnBillingResponse> {
+  const failure = (code: keyof typeof ERROR_TEXT, extra?: Partial<TurnBillingResponse>) => ({
+    ok: true as const,
+    siteId: params.siteId ?? SITE_CN,
+    sessionId: params.sessionId,
+    turn: params.turn,
+    mergeMode: 'turn' as const,
+    match: 'none' as const,
+    credits: 0,
+    transactions: 0,
+    subtaskCount: 0,
+    settling: false,
+    session: { credits: 0, rows: 0 },
+    fetchedAt: Date.now(),
+    error: { code, message: ERROR_TEXT[code], retryable: code === 'LEDGER_UNAVAILABLE' },
+    ...extra,
+  });
+
+  if (!params.sessionId || !Number.isSafeInteger(params.turn) || params.turn <= 0) {
+    return failure('SESSION_INVALID');
+  }
+  const ids = deps.billingIds(params.sessionId);
+  if (ids.root === undefined) return failure('NOT_BILLED');
+
+  const history = await deps.turnHistory(params.sessionId).catch(() => undefined);
+  const baseSpans = history?.spans ?? [];
+  const hasClientWindow =
+    params.startedAtMs !== undefined &&
+    params.endedAtMs !== undefined &&
+    Number.isFinite(params.startedAtMs) &&
+    Number.isFinite(params.endedAtMs) &&
+    params.startedAtMs >= 1e11 &&
+    params.endedAtMs >= params.startedAtMs;
+  const spans =
+    baseSpans.some((entry) => entry.turn === params.turn) || !hasClientWindow
+      ? baseSpans
+      : [
+          ...baseSpans,
+          { turn: params.turn, startedAt: params.startedAtMs!, endedAt: params.endedAtMs! },
+        ].sort((a, b) => a.turn - b.turn);
+
+  const span = spans.find((entry) => entry.turn === params.turn);
+  const boundSite = params.siteId ?? ids.siteId;
+  const preferred = boundSite ?? SITE_CN;
+  const candidates =
+    boundSite === undefined
+      ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
+      : [preferred];
+
+  let best: CandidateResult | undefined;
+  for (const siteId of candidates) {
+    const runtime = deps.runtimes.get(siteId);
+    if (runtime === undefined) continue;
+    let ledgers: Map<string, BillingLedger | undefined>;
+    try {
+      ledgers = await runtime.readBillingLedgers([ids.root, ...ids.subtasks], {
+        force: params.force === true,
+        ...(span !== undefined && Number.isFinite(span.startedAt)
+          ? { olderThanMs: span.startedAt - SLACK_BEFORE_MS }
+          : {}),
+      });
+    } catch (error) {
+      deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
+      ledgers = new Map();
+    }
+    const self = ledgers.get(ids.root) ?? runtime.cachedBillingLedger(ids.root);
+    const subtasks = ids.subtasks.map((id) => ledgers.get(id) ?? runtime.cachedBillingLedger(id));
+    const rowCount =
+      (self?.rows.length ?? 0) +
+      subtasks.reduce((sum, ledger) => sum + (ledger?.rows.length ?? 0), 0);
+    const rank: 0 | 1 | 2 = rowCount > 0 ? 2 : self !== undefined ? 1 : 0;
+    const current: CandidateResult = {
+      siteId,
+      runtime,
+      self,
+      subtasks,
+      fetched: ledgers.get(ids.root) !== undefined,
+      rank,
+    };
+    // Keep the highest-quality result; a valid empty cn ledger must never be replaced by an unauth intl error.
+    if (best === undefined || current.rank > best.rank) best = current;
+    if (rank === 2) break;
+  }
+
+  if (best === undefined) return failure('SITE_UNAVAILABLE', { siteId: preferred });
+  const mergeMode = best.runtime.config().billing.mergeMode;
+  if (best.self === undefined) {
+    return failure('LEDGER_UNAVAILABLE', {
+      siteId: best.siteId,
+      mergeMode,
+      subtaskCount: best.subtasks.length,
+    });
+  }
+
+  const attribution = attributeTurn({
+    turn: params.turn,
+    spans,
+    self: best.self,
+    subtasks: best.subtasks,
+    mergeMode,
+    turnCount: history?.turnCount,
+  });
+  const failed = !best.fetched || best.subtasks.some((ledger) => ledger === undefined);
+
+  return {
+    ok: true,
+    siteId: best.siteId,
+    sessionId: params.sessionId,
+    turn: params.turn,
+    mergeMode,
+    match: attribution.match,
+    credits: attribution.credits,
+    transactions: attribution.transactions,
+    subtaskCount: best.subtasks.length,
+    settling: attribution.settling,
+    session: { credits: attribution.sessionCredits, rows: attribution.sessionRows },
+    fetchedAt: Date.now(),
+    ...(failed
+      ? {
+          error: {
+            code: 'LEDGER_UNAVAILABLE',
+            message: ERROR_TEXT.LEDGER_UNAVAILABLE,
+            retryable: true,
+          },
+        }
+      : {}),
+  };
+}
