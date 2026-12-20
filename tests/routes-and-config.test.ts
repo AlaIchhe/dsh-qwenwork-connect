@@ -181,12 +181,17 @@ test('validateSettingsPatch validates bounds and cross-field image limits', () =
 });
 
 test('billing defaults survive the host schema and distinguish explicit legacy windows', () => {
-  const defaults = { syncSessionTitle: false, mergeMode: 'turn', mergeWindowMs: 1_800_000 };
+  const defaults = { syncSessionTitle: false, mergeMode: 'turn', mergeWindowMs: 900_000 };
   for (const raw of [{}, { billing: {} }, { billing: { syncSessionTitle: false } }]) {
     assert.deepEqual(readPluginConfig(raw).billing, defaults);
     assert.deepEqual(readPluginConfig(Config(raw)).billing, defaults);
   }
-  assert.equal(defaultSettingsSnapshot().billingMergeWindowMin, 30);
+  assert.equal(defaultSettingsSnapshot().billingMergeMode, 'turn');
+  assert.equal(defaultSettingsSnapshot().billingMergeWindowMin, 15);
+  assert.equal(
+    readPluginConfig({ billing: { mergeMode: 'window' } }).billing.mergeWindowMs,
+    900_000,
+  );
   for (const [mergeWindowMs, mergeMode] of [
     [0, 'none'],
     [900_000, 'window'],
@@ -201,7 +206,7 @@ test('billing defaults survive the host schema and distinguish explicit legacy w
   );
   assert.equal(
     readPluginConfig({ billing: { mergeWindowMs: 0, mergeMode: 'window' } }).billing.mergeWindowMs,
-    1_800_000,
+    900_000,
   );
 });
 

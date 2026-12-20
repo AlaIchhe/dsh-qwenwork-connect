@@ -313,6 +313,172 @@ test('SettingsSection toggles dataPolicy and saves global preferences through Di
   assert.match(container.textContent ?? '', /Settings saved and applied/);
 });
 
+const defaultBillingSettings = {
+  maxOutputTokens: 0,
+  contextWindowTier: 0,
+  stallGuardEnabled: true,
+  stallGuardMaxContinues: 2,
+  headerTimeoutSec: 300,
+  firstContentTimeoutSec: 90,
+  idleTimeoutSec: 600,
+  imageMaxTotalMiB: 12,
+  imageMaxPerImageMiB: 4,
+  imageMaxCount: 10,
+  imageMaxPixels: 0,
+  vpcCaCertPath: '',
+  vpcInsecureTls: false,
+  debugTraceEnabled: false,
+  debugTraceLogPath: '',
+  billingSyncSessionTitle: false,
+  billingMergeMode: 'turn' as 'turn' | 'window' | 'none',
+  billingMergeWindowMin: 15,
+};
+type BillingTestSettings = typeof defaultBillingSettings;
+type TestRadioButton = {
+  readonly textContent: string | null;
+  getAttribute(name: string): string | null;
+  click(): void;
+};
+
+function BillingSettingsHarness(props: {
+  readonly initialSettings: BillingTestSettings;
+  readonly onSaved?: (next: BillingTestSettings) => void;
+}) {
+  const editor = useSettingsEditor(translateEn);
+  const [settings, setSettings] = React.useState(props.initialSettings);
+  return React.createElement(SettingsSection, {
+    siteId: 'cn',
+    signedIn: false,
+    settings,
+    editor,
+    onSaved: (next: BillingTestSettings) => {
+      props.onSaved?.(next);
+      setSettings(next);
+    },
+    onDataPolicyChanged: () => undefined,
+    t: translateEn,
+  });
+}
+
+test('SettingsSection offers 5, 10, 15 and 30 minute billing windows with 15 minutes selected by default', async (t) => {
+  const { container, root } = setupDom(t);
+  const calls: Array<{ url: string; body: unknown }> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    calls.push({ url: String(url), body });
+    return Response.json({ settings: { ...defaultBillingSettings, ...body } });
+  });
+  const radios = (label: string) =>
+    Array.from(
+      container.querySelectorAll(`[aria-label="${label}"] button[role="radio"]`),
+    ) as unknown as TestRadioButton[];
+  const click = async (button: { click(): void }) => {
+    await act(async () => {
+      button.click();
+    });
+  };
+
+  await act(async () => {
+    root.render(
+      React.createElement(BillingSettingsHarness, { initialSettings: defaultBillingSettings }),
+    );
+  });
+
+  assert.equal(radios('Window length').length, 0, 'window length is hidden while grouping by turn');
+  const fixedWindow = radios('Billing grouping').find(
+    (button) => button.textContent?.trim() === 'Fixed window',
+  );
+  assert.ok(fixedWindow, 'expected Fixed window billing grouping');
+  await click(fixedWindow);
+
+  const windows = radios('Window length');
+  assert.deepEqual(
+    windows.map((button) => button.textContent?.trim()),
+    ['5 min', '10 min', '15 min', '30 min'],
+  );
+  assert.deepEqual(
+    windows
+      .filter((button) => button.getAttribute('aria-checked') === 'true')
+      .map((button) => button.textContent?.trim()),
+    ['15 min'],
+  );
+
+  const tenMinutes = windows.find((button) => button.textContent?.trim() === '10 min');
+  assert.ok(tenMinutes, 'expected 10 min billing window');
+  await click(tenMinutes);
+  const saveBtn = Array.from(container.querySelectorAll('button')).find((button) =>
+    button.textContent?.includes('Save settings'),
+  );
+  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
+  await click(saveBtn);
+
+  assert.deepEqual(calls, [
+    {
+      url: SETTINGS_PATH,
+      body: { billingMergeMode: 'window', billingMergeWindowMin: 10 },
+    },
+  ]);
+  assert.match(container.textContent ?? '', /Settings saved and applied/);
+});
+
+test('SettingsSection keeps a previously configured non-preset billing window selected', async (t) => {
+  const { container, root } = setupDom(t);
+  const calls: Array<{ url: string; body: unknown }> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    calls.push({ url: String(url), body });
+    return Response.json({ settings: { ...initial, ...body } });
+  });
+  const initial: BillingTestSettings = {
+    ...defaultBillingSettings,
+    billingMergeMode: 'window',
+    billingMergeWindowMin: 120,
+  };
+  await act(async () => {
+    root.render(React.createElement(BillingSettingsHarness, { initialSettings: initial }));
+  });
+  const radios = (label: string) =>
+    Array.from(
+      container.querySelectorAll(`[aria-label="${label}"] button[role="radio"]`),
+    ) as unknown as TestRadioButton[];
+  const click = async (button: { click(): void }) => {
+    await act(async () => {
+      button.click();
+    });
+  };
+
+  const windows = radios('Window length');
+  assert.deepEqual(
+    windows.map((button) => button.textContent?.trim()),
+    ['5 min', '10 min', '15 min', '30 min', '2 h'],
+  );
+  assert.deepEqual(
+    windows
+      .filter((button) => button.getAttribute('aria-checked') === 'true')
+      .map((button) => button.textContent?.trim()),
+    ['2 h'],
+  );
+
+  const tier400k = radios('Context window tier').find(
+    (button) => button.textContent?.trim() === '400K',
+  );
+  assert.ok(tier400k, 'expected 400K context window tier');
+  await click(tier400k);
+  const saveBtn = Array.from(container.querySelectorAll('button')).find((button) =>
+    button.textContent?.includes('Save settings'),
+  );
+  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
+  await click(saveBtn);
+
+  assert.deepEqual(calls, [{ url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } }]);
+  assert.deepEqual(
+    radios('Window length')
+      .filter((button) => button.getAttribute('aria-checked') === 'true')
+      .map((button) => button.textContent?.trim()),
+    ['2 h'],
+  );
+});
+
 function ReadOnlyDataPolicyHarness() {
   const editor = useSettingsEditor(translateEn);
   return React.createElement(SettingsSection, {

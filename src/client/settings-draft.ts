@@ -15,7 +15,7 @@ export const DEFAULT_UI_DRAFT: UiSettings = {
   stallGuardEnabled: true,
   billingSyncSessionTitle: false,
   billingMergeMode: 'turn',
-  billingMergeWindowMin: 30,
+  billingMergeWindowMin: 15,
 };
 
 /** Keep local edits only; untouched fields always follow the latest server snapshot. */

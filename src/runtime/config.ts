@@ -30,7 +30,7 @@ export const DEFAULT_IMAGE_PIXEL_BUDGET = 4_194_304; // 2048 x 2048
 export const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 export const DEFAULT_PACING_MIN_INTERVAL_MS = 0;
 export const DEFAULT_PACING_COOLDOWN_BUFFER_MS = 500;
-export const DEFAULT_BILLING_MERGE_WINDOW_MIN = 30;
+export const DEFAULT_BILLING_MERGE_WINDOW_MIN = 15;
 
 export const SETTINGS_BOUNDS = Object.freeze({
   minOutputTokens: 256,

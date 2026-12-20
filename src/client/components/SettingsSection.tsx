@@ -226,7 +226,7 @@ export function SettingsSection(props: {
                     billingMergeMode: value,
                     billingMergeWindowMin:
                       value === 'window'
-                        ? draft.billingMergeWindowMin || 30
+                        ? draft.billingMergeWindowMin || 15
                         : settings.billingMergeWindowMin,
                   });
                 }
@@ -280,7 +280,7 @@ export function SettingsSection(props: {
 }
 
 function mergeWindowOptions(t: TranslateFn, current: number) {
-  const presets = [15, 30, 60, 120];
+  const presets = [5, 10, 15, 30];
   const values = presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
   return values.map((minutes) => ({
     value: String(minutes),
