@@ -26,7 +26,12 @@ import {
 } from '../shared/contracts.js';
 import { normalizeSiteId, SITE_CN, type SiteId } from '../shared/sites.js';
 import { type BillingLedgerDeps, readTurnBilling } from './billing-ledger.js';
-import { nextSettingsRawConfig, settingsSnapshotOf, validateSettingsPatch } from './config.js';
+import {
+  nextSettingsRawConfig,
+  readPluginConfig,
+  settingsSnapshotOf,
+  validateSettingsPatch,
+} from './config.js';
 import type {
   HostContext,
   LoggerLike,
@@ -247,6 +252,24 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
         GET: async ({ res, rawUrl }) => {
           if (deps.billing === undefined) {
             sendJson(res, 503, { error: 'billing-unavailable', hint: '按轮账单未启用。' });
+            return;
+          }
+          if (!readPluginConfig(deps.rawConfig).billing.perTurn) {
+            sendJson(res, 200, {
+              ok: true,
+              siteId: SITE_CN,
+              sessionId: queryParam(rawUrl, 'sessionId') ?? '',
+              turn: Number(queryParam(rawUrl, 'turn')),
+              mergeMode: readPluginConfig(deps.rawConfig).billing.mergeMode,
+              match: 'none',
+              credits: 0,
+              transactions: 0,
+              subtaskCount: 0,
+              settling: false,
+              session: { credits: 0, rows: 0 },
+              fetchedAt: Date.now(),
+              error: { code: 'NOT_BILLED', message: '每轮积分显示已关闭。', retryable: false },
+            });
             return;
           }
           const rawSite = queryParam(rawUrl, 'site');

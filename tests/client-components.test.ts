@@ -24,7 +24,7 @@ const { outputFiles } = await build({
       export { SettingsSection, useSettingsEditor } from './client/components/SettingsSection';
       export { ComposerCredits } from './client/components/ComposerCredits';
       export { TurnBillingBadge } from './client/components/TurnBilling';
-      export { readBillingPerTurn } from './client/billing-store';
+      export { readBillingPerTurn, setBillingPerTurn } from './client/billing-store';
       export { ModelsSection } from './client/components/ModelsSection';
       export { QuotaBar } from './client/components/QuotaBar';
       export { IdentitiesSection } from './client/components/IdentitiesSection';
@@ -66,6 +66,7 @@ const {
   ComposerCredits,
   TurnBillingBadge,
   readBillingPerTurn,
+  setBillingPerTurn,
   ModelsSection,
   QuotaBar,
   IdentitiesSection,
@@ -1114,7 +1115,110 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         await new Promise((r) => setTimeout(r, 0));
       });
       assert.match(host.textContent ?? '', c.expectText);
+      assert.match(host.textContent ?? '', /^QwenWork/);
     }
+
+    // Non-QwenWork turn (`routes` present without QwenWork provider) renders null with zero requests.
+    const beforeThirdParty = requested.filter((u) => u.startsWith(BILLING_TURN_PATH)).length;
+    await act(async () => {
+      root.render(
+        React.createElement(TurnBillingBadge, {
+          sessionId: 's-antigravity',
+          turn: {
+            turn: 1,
+            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
+            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+            data: {
+              get: (key: string) =>
+                key === 'turn-tail'
+                  ? { tokenUsage: { routes: [{ provider: 'antigravity', model: 'gemini' }] } }
+                  : undefined,
+            },
+          },
+          t: translateEn,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    assert.equal(requested.filter((u) => u.startsWith(BILLING_TURN_PATH)).length, beforeThirdParty);
+    assert.equal(host.textContent, '');
+
+    // Host NOT_BILLED hides the row cleanly even if routes were unavailable.
+    billingReply = {
+      ...billingReply,
+      sessionId: 's-not-billed',
+      match: 'none',
+      session: { credits: 0, rows: 0 },
+      error: { code: 'NOT_BILLED', message: 'not billed', retryable: false },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(TurnBillingBadge, {
+          sessionId: 's-not-billed',
+          turn: {
+            turn: 1,
+            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
+            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+          },
+          t: translateEn,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    assert.equal(host.textContent, '');
+
+    // Partial/cached error surfaces in tooltip and warn tone instead of failing silently.
+    billingReply = {
+      ...billingReply,
+      siteId: 'intl',
+      sessionId: 's-cached-err',
+      match: 'span',
+      credits: 2.5,
+      transactions: 3,
+      session: { credits: 2.5, rows: 1 },
+      error: { code: 'LEDGER_UNAVAILABLE', message: 'upstream hiccup', retryable: true },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(TurnBillingBadge, {
+          sessionId: 's-cached-err',
+          turn: {
+            turn: 1,
+            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
+            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+            data: {
+              get: (key: string) =>
+                key === 'turn-tail'
+                  ? { tokenUsage: { routes: [{ provider: 'qwenwork-intl', model: 'pro' }] } }
+                  : undefined,
+            },
+          },
+          t: translateEn,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    assert.match(host.textContent ?? '', /^QwenWork \(\.ai\)/);
+    assert.match(
+      host.querySelector('.dp2-turn-usage')?.getAttribute('title') ?? '',
+      /upstream hiccup/,
+    );
+    assert.ok(host.querySelector('.dp2-turn-usage-item[data-tone="warn"]'));
+    assert.ok(
+      requested.some((u) => u.includes('sessionId=s-cached-err') && u.includes('site=intl')),
+    );
+
+    // Instant hide when settings toggle turns billingPerTurn off.
+    await act(async () => {
+      setBillingPerTurn(false);
+    });
+    assert.equal(host.textContent, '');
   } finally {
     await act(async () => {
       root.unmount();

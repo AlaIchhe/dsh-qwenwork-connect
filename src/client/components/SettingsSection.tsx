@@ -18,6 +18,7 @@ import {
   type SettingsResponse,
 } from '../../shared/contracts.js';
 import type { SiteId } from '../../shared/sites.js';
+import { setBillingPerTurn } from '../billing-store.js';
 import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
@@ -55,6 +56,9 @@ export function useSettingsEditor(t: TranslateFn) {
       const body = await requestJson<SettingsResponse>(SETTINGS_PATH, { body: patch, signal });
       if (signal.aborted) return;
       if (!body.settings) throw new Error(t('requestFailed'));
+      if (typeof body.settings.billingPerTurn === 'boolean') {
+        setBillingPerTurn(body.settings.billingPerTurn);
+      }
       onSaved(body.settings);
       setChanges({});
       setSavedNotice(true);

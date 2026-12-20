@@ -98,7 +98,7 @@ function parseLedgerPage(payload: unknown) {
   const rows = items.map(parseRow).filter((row): row is BillingLedgerRow => row !== undefined);
   return {
     rows,
-    sessionAmount: asFiniteNumber(data.session_amount ?? data.sessionAmount) ?? 0,
+    sessionAmount: asFiniteNumber(data.session_amount ?? data.sessionAmount) ?? undefined,
     nextCursor:
       typeof data.next_cursor === 'string' && data.next_cursor !== ''
         ? data.next_cursor
@@ -136,7 +136,7 @@ export async function fetchBillingLedger(
       signal: options.signal,
     });
     const parsed = parseLedgerPage(data);
-    sessionAmount = parsed.sessionAmount;
+    if (parsed.sessionAmount !== undefined) sessionAmount = parsed.sessionAmount;
     pages += 1;
     for (const row of parsed.rows) {
       if (seen.has(row.turnId)) continue;

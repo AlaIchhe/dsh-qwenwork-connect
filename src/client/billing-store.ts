@@ -22,6 +22,11 @@ let flagsPending: Promise<boolean> | undefined;
 const flagWatchers = new Set<(value: boolean) => void>();
 let flagTicker: ReturnType<typeof setInterval> | undefined;
 
+export function setBillingPerTurn(perTurn: boolean): void {
+  flags = { perTurn, at: Date.now() };
+  for (const watcher of flagWatchers) watcher(perTurn);
+}
+
 export function readBillingPerTurn(force = false): Promise<boolean> {
   if (!force && flags !== undefined && Date.now() - flags.at < FLAGS_TTL_MS) {
     return Promise.resolve(flags.perTurn);
@@ -186,7 +191,7 @@ export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
       if (cancelled || activeKey.current !== key) return;
       setData(result);
       setLoading(false);
-      const retryable = result.settling || result.error !== undefined;
+      const retryable = result.settling || result.error?.retryable === true;
       if (!frontier || !retryable || tries >= MAX_SETTLE_TRIES) return;
       if (Date.now() - mountedAt > BILLING_SETTLE_WINDOW_MS) return;
       tries += 1;

@@ -11,6 +11,7 @@ import {
   type TurnUsageMetric,
 } from 'dsh-provider-ui';
 import type { TurnBillingResponse } from '../../shared/contracts.js';
+import { type SiteId, siteIdOfProvider } from '../../shared/sites.js';
 import { useBillingPerTurn, useTurnBilling } from '../billing-store.js';
 import { formatNumber, getClientTranslator, type TranslateFn } from '../i18n.js';
 
@@ -20,6 +21,7 @@ export interface TurnLocationLike {
   readonly turn: number;
   readonly start?: TurnBoundaryLike;
   readonly end?: TurnBoundaryLike;
+  readonly data?: { get(key: string): unknown };
 }
 
 export type TurnBillingBadgeProps = Omit<Partial<DshTurnTailSlotProps>, 'turn'> & {
@@ -42,6 +44,26 @@ function eventTime(event: TurnBoundaryLike | undefined): number | undefined {
   return typeof event?.time === 'number' && Number.isFinite(event.time) ? event.time : undefined;
 }
 
+type TurnRouteInfo =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'qwenwork'; readonly siteId: SiteId }
+  | { readonly kind: 'unknown' };
+
+function routeOf(turn: TurnLocationLike | undefined): TurnRouteInfo {
+  const tail = turn?.data?.get('turn-tail') as
+    | { readonly tokenUsage?: { readonly routes?: readonly { readonly provider?: unknown }[] } }
+    | undefined;
+  const routes = tail?.tokenUsage?.routes;
+  if (!Array.isArray(routes) || routes.length === 0) return { kind: 'unknown' };
+  for (const route of routes) {
+    const siteId = siteIdOfProvider(route?.provider);
+    if (siteId !== undefined) return { kind: 'qwenwork', siteId };
+  }
+  return { kind: 'none' };
+}
+
+const leadingOf = (siteId?: SiteId): string => (siteId === 'intl' ? 'QwenWork (.ai)' : 'QwenWork');
+
 function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   const parts: string[] = [];
   if (data.match === 'index') parts.push(t('billingTurnOrdered'));
@@ -55,6 +77,9 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   if (data.mergeMode !== 'turn') parts.push(t('billingTurnWindowHint'));
   if (data.settling) parts.push(t('billingTurnSettling'));
   if (data.subtaskCount > 0) parts.push(t('billingTurnSubtasks', { count: data.subtaskCount }));
+  if (data.error !== undefined && !(data.match === 'none' && data.session.rows === 0)) {
+    parts.push(data.error.message);
+  }
   return parts.length > 0 ? parts.join(' · ') : t('billingTurnTitle');
 }
 
@@ -64,10 +89,13 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
   const turn = props.turn?.turn ?? 0;
   const startedAt = eventTime(props.turn?.start);
   const endedAt = eventTime(props.turn?.end);
+  const route = routeOf(props.turn);
+  const siteId = route.kind === 'qwenwork' ? route.siteId : undefined;
   const perTurn = useBillingPerTurn();
-  const active = perTurn === true && sessionId !== '' && turn > 0;
+  const active = perTurn === true && sessionId !== '' && turn > 0 && route.kind !== 'none';
   const { data, loading, refresh } = useTurnBilling(
     {
+      ...(siteId === undefined ? {} : { siteId }),
       sessionId,
       turn,
       ...(startedAt !== undefined ? { startedAt } : {}),
@@ -82,6 +110,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
     return (
       <div style={RIGHT_ALIGN_STYLE}>
         <TurnUsageLine
+          leading={leadingOf(siteId)}
           items={loading ? [] : [{ id: 'status', value: t('billingTurnUnavailable') }]}
           loading={loading}
           loadingLabel={t('billingTurnPending')}
@@ -93,6 +122,8 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       </div>
     );
   }
+
+  if (data.error?.code === 'NOT_BILLED') return null;
 
   const unavailable = data.match === 'none' && data.session.rows === 0;
   const unattributed = data.match === 'none' && data.session.rows > 0;
@@ -115,6 +146,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
           ? '--'
           : formatCredits(data.credits),
       approximate: !unavailable && !unattributed && estimated,
+      ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
     },
     {
       id: 'total',
@@ -126,6 +158,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
   return (
     <div style={RIGHT_ALIGN_STYLE}>
       <TurnUsageLine
+        leading={leadingOf(data.siteId)}
         items={items}
         loading={loading}
         tooltip={hint}

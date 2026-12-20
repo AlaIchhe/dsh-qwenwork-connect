@@ -2,6 +2,26 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.4.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.0...v3.4.1)
+
+### 修复
+
+- **杜绝非 QwenWork 会话、混用会话与分叉继承轮次误显全 `0` 并外发账单查询**：
+  - 客户端读取 `turn.data.get('turn-tail')?.tokenUsage?.routes` 做快速过滤，非 QwenWork 轮次直接返回 `null`（零请求），命中时透传精确站点（`cn` / `intl`）。
+  - 宿主在 `readTurnHistory` 中结合 `request/context`、`assistant/attempt`、`assistant/message` 生成逐轮 `turnSites`（不再误在 `step/start` 污染下一轮），当本轮不属于 QwenWork 时一律返回不可重试的 `NOT_BILLED`（即使会话已绑定过 QwenWork、客户端传入 `siteId` 或为分叉会话继承轮次）。
+  - 客户端收到 `NOT_BILLED` 直接隐藏该行，并严格保留 QwenWork 免费（`flash`）轮次显示 `0` 的行为。
+- **消除「积分」归属歧义**：`TurnUsageLine` 的 `leading` 明确标示 `QwenWork` / `QwenWork (.ai)`。
+- **修正统计口径与边界**：
+  - `sessionCredits` 与 `sessionRows` 同样合并 `subtasks`（含 `auto-review`），避免出现「本轮积分 > 会话累计」；
+  - `match: 'index'` 仅在对应站点的 QwenWork 轮次列表内对齐下标，防止混用会话串行错位；
+  - 移除 2 分钟空账本长缓存（统一 20s TTL），解决 `flash` → `pro` 切换后的结算卡顿；
+  - `fetchBillingLedger` 仅在后续页明确返回有限数值时更新 `sessionAmount`，防止首页总额被覆盖为 `0`。
+- **契约与交互完善**：
+  - `turnHistory` 改用 `readEvents(from)` 替代已废弃的 `snapshotEvents()`；
+  - 客户端结算轮询尊重 `error.retryable`，避免对 `NOT_BILLED` 等错误反复重试；
+  - 缓存或部分子任务读账失败时，在 tooltip 与 `warn` 色阶显示错误，不再静默吞掉；
+  - 宿主 `GET /billing/turn` 强制执行 `billing.perTurn` 开关，设置页保存后立即通知已挂载组件刷新显示状态。
+
 ## [v3.4.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.3.0...v3.4.0)
 
 ### 新增

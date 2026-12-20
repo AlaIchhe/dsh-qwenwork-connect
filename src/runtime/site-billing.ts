@@ -22,8 +22,6 @@ interface Entry {
   controller?: AbortController;
 }
 
-const EMPTY_REUSE_MS = 2 * 60_000;
-
 function covers(ledger: BillingLedger, olderThanMs?: number): boolean {
   if (olderThanMs === undefined || !ledger.truncated) return true;
   return ledger.rows.some((row) => Number.isFinite(row.epochMs) && row.epochMs <= olderThanMs);
@@ -57,8 +55,9 @@ export class SiteBilling {
     }
     const cached = entry.ledger;
     if (cached !== undefined && !read.force) {
-      const ttl = cached.rows.length === 0 ? Math.max(this.ttlMs, EMPTY_REUSE_MS) : this.ttlMs;
-      if (Date.now() - entry.fetchedAt < ttl && covers(cached, read.olderThanMs)) return cached;
+      if (Date.now() - entry.fetchedAt < this.ttlMs && covers(cached, read.olderThanMs)) {
+        return cached;
+      }
     }
     if (entry.pending) return entry.pending;
 

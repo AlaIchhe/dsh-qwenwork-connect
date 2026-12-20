@@ -27,6 +27,8 @@ export interface TurnSpan {
 export interface TurnHistory {
   readonly spans: readonly TurnSpan[];
   readonly turnCount: number;
+  /** Per-turn QwenWork site attribution derived from the session's own events (`inheritedEventCount` onward). */
+  readonly turnSites?: ReadonlyMap<number, readonly SiteId[]>;
 }
 
 export interface BillingIds {
@@ -42,6 +44,8 @@ export interface AttributionInput {
   readonly subtasks?: readonly (BillingLedger | undefined)[];
   readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
   readonly turnCount?: number;
+  /** Sorted turn numbers belonging to this site (prevents cross-provider index misalignment). */
+  readonly siteTurns?: readonly number[];
   readonly now?: number;
 }
 
@@ -92,13 +96,19 @@ function inSpan(row: BillingLedgerRow, span: TurnSpan, nextStart: number | undef
 export function attributeTurn(input: AttributionInput): Attribution {
   const now = input.now ?? Date.now();
   const selfRows = input.self?.rows ?? [];
+  const subtaskLedgers = (input.subtasks ?? []).filter(
+    (ledger): ledger is BillingLedger => ledger !== undefined,
+  );
+  const allLedgers = input.self === undefined ? subtaskLedgers : [input.self, ...subtaskLedgers];
+  const sessionCredits = allLedgers.reduce((sum, ledger) => sum - ledger.sessionAmount, 0);
+  const sessionRows = allLedgers.reduce((sum, ledger) => sum + ledger.rows.length, 0);
   const base: Attribution = {
     match: 'none',
     credits: 0,
     transactions: 0,
     settling: false,
-    sessionCredits: -(input.self?.sessionAmount ?? 0),
-    sessionRows: selfRows.length,
+    sessionCredits,
+    sessionRows,
   };
 
   const span = input.spans.find((entry) => entry.turn === input.turn);
@@ -119,22 +129,25 @@ export function attributeTurn(input: AttributionInput): Attribution {
     };
   }
 
-  const total = input.turnCount ?? 0;
-  const canAlignByOrder =
-    input.mergeMode === 'turn' &&
-    input.self !== undefined &&
-    !input.self.truncated &&
-    total > 0 &&
-    selfRows.length === total;
-  if (canAlignByOrder) {
-    const ascending = [...selfRows].sort((a, b) => a.epochMs - b.epochMs);
-    const hit = ascending[input.turn - 1];
-    return {
-      ...base,
-      match: 'index',
-      credits: hit === undefined ? 0 : spendOf([hit]),
-      transactions: hit?.transactions ?? 0,
-    };
+  if (input.mergeMode === 'turn' && input.self !== undefined && !input.self.truncated) {
+    const rank =
+      input.siteTurns !== undefined
+        ? selfRows.length === input.siteTurns.length
+          ? input.siteTurns.indexOf(input.turn)
+          : -1
+        : (input.turnCount ?? 0) > 0 && selfRows.length === input.turnCount
+          ? input.turn - 1
+          : -1;
+    if (rank >= 0) {
+      const ascending = [...selfRows].sort((a, b) => a.epochMs - b.epochMs);
+      const hit = ascending[rank];
+      return {
+        ...base,
+        match: 'index',
+        credits: hit === undefined ? 0 : spendOf([hit]),
+        transactions: hit?.transactions ?? 0,
+      };
+    }
   }
 
   return base;
@@ -201,6 +214,13 @@ export async function readTurnBilling(
   if (ids.root === undefined) return failure('NOT_BILLED');
 
   const history = await deps.turnHistory(params.sessionId).catch(() => undefined);
+  const turnSites = history?.turnSites?.get(params.turn);
+  // When the session's own log metadata is available, require this exact turn to belong
+  // to QwenWork. This blocks third-party sessions, mixed-provider turns, and inherited
+  // parent turns inside side/rewind forks from querying this session's ledger.
+  if (history?.turnSites !== undefined && (turnSites === undefined || turnSites.length === 0)) {
+    return failure('NOT_BILLED');
+  }
   const baseSpans = history?.spans ?? [];
   const hasClientWindow =
     params.startedAtMs !== undefined &&
@@ -221,9 +241,13 @@ export async function readTurnBilling(
   const boundSite = params.siteId ?? ids.siteId;
   const preferred = boundSite ?? SITE_CN;
   const candidates =
-    boundSite === undefined
-      ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
-      : [preferred];
+    turnSites !== undefined && turnSites.length > 0
+      ? params.siteId !== undefined && turnSites.includes(params.siteId)
+        ? [params.siteId]
+        : [...turnSites]
+      : boundSite === undefined
+        ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
+        : [preferred];
 
   let best: CandidateResult | undefined;
   for (const siteId of candidates) {
@@ -270,6 +294,13 @@ export async function readTurnBilling(
     });
   }
 
+  const siteTurns =
+    history?.turnSites === undefined
+      ? undefined
+      : [...history.turnSites.entries()]
+          .filter(([, sites]) => sites.includes(best.siteId))
+          .map(([turn]) => turn)
+          .sort((a, b) => a - b);
   const attribution = attributeTurn({
     turn: params.turn,
     spans,
@@ -277,6 +308,7 @@ export async function readTurnBilling(
     subtasks: best.subtasks,
     mergeMode,
     turnCount: history?.turnCount,
+    ...(siteTurns === undefined ? {} : { siteTurns }),
   });
   const failed = !best.fetched || best.subtasks.some((ledger) => ledger === undefined);
 

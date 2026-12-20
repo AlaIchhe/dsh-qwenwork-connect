@@ -74,29 +74,71 @@ function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
     : undefined;
 }
 
+const siteOfProvider = (provider: unknown): SiteId | undefined =>
+  provider === 'qwenwork' ? 'cn' : provider === 'qwenwork-intl' ? 'intl' : undefined;
+
 function readTurnHistory(events: readonly SessionLikeEvent[]): TurnHistory {
   const started = new Map<number, number>();
   const spans: TurnSpan[] = [];
+  const turnSites = new Map<number, SiteId[]>();
+  const recordSite = (turn: number | undefined, provider: unknown) => {
+    if (turn === undefined || !Number.isSafeInteger(turn) || turn <= 0) return;
+    const siteId = siteOfProvider(provider);
+    if (siteId === undefined) return;
+    const list = turnSites.get(turn);
+    if (list === undefined) turnSites.set(turn, [siteId]);
+    else if (!list.includes(siteId)) list.push(siteId);
+  };
   let turnCount = 0;
+  let currentTurn: number | undefined;
+  let activeProvider: unknown;
   for (const event of events) {
-    if (event.type !== 'turn/start' && event.type !== 'turn/end') continue;
-    if (event.type === 'turn/start') turnCount += 1;
-    const turn = event.data?.turn;
-    const at = event.time;
-    if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) continue;
-    if (typeof at !== 'number' || !Number.isFinite(at)) continue;
     if (event.type === 'turn/start') {
-      started.set(turn, at);
-    } else {
+      turnCount += 1;
+      const turn = event.data?.turn;
+      if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0) {
+        currentTurn = turn;
+        if (typeof event.time === 'number' && Number.isFinite(event.time)) {
+          started.set(turn, event.time);
+        }
+      }
+      continue;
+    }
+    if (event.type === 'turn/end') {
+      const turn = event.data?.turn;
+      if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) continue;
       const startedAt = started.get(turn);
       started.delete(turn);
-      if (startedAt !== undefined && at >= startedAt) {
-        spans.push({ turn, startedAt, endedAt: at });
+      if (
+        startedAt !== undefined &&
+        typeof event.time === 'number' &&
+        Number.isFinite(event.time) &&
+        event.time >= startedAt
+      ) {
+        spans.push({ turn, startedAt, endedAt: event.time });
       }
+      if (currentTurn === turn) currentTurn = undefined;
+      continue;
+    }
+    if (event.type === 'request/context') {
+      activeProvider = event.data?.provider;
+      recordSite(currentTurn, activeProvider);
+      continue;
+    }
+    if (event.type === 'assistant/message') {
+      const turn = event.data?.turn;
+      const message = event.data?.message as { source?: { provider?: unknown } } | undefined;
+      const provider = message?.source?.provider ?? activeProvider;
+      recordSite(typeof turn === 'number' ? turn : currentTurn, provider);
+      continue;
+    }
+    if (event.type === 'assistant/attempt') {
+      const turn = event.data?.turn;
+      recordSite(typeof turn === 'number' ? turn : currentTurn, activeProvider);
     }
   }
   spans.sort((a, b) => a.turn - b.turn);
-  return { spans, turnCount };
+  return { spans, turnCount, turnSites };
 }
 
 /** All tool variants emitted by the auto-review plugin belong to one bill row. */
@@ -447,9 +489,9 @@ export function installSessionTitleSync(
       try {
         const from = session.inheritedEventCount ?? 0;
         const events =
-          typeof session.snapshotEvents === 'function'
-            ? session.snapshotEvents().slice(from)
-            : ((await session.readEvents?.(from)) ?? []);
+          typeof session.readEvents === 'function'
+            ? await session.readEvents(from)
+            : (session.snapshotEvents?.().slice(from) ?? []);
         if (disposed || getSession(sessionId) !== session) return undefined;
         const value = readTurnHistory(events);
         if (seq !== undefined) histories.set(session, { seq, value });

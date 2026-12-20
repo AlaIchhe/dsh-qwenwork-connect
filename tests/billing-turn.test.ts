@@ -179,6 +179,8 @@ test('attributeTurn clamps trailing slack, folds subtasks, supports free turns a
   assert.equal(turn1.match, 'span');
   assert.equal(turn1.credits, 5.5);
   assert.equal(turn1.transactions, 7);
+  assert.equal(turn1.sessionCredits, 11.5);
+  assert.equal(turn1.sessionRows, 3);
   assert.equal(turn1.settling, false);
 
   // Free (flash) turn inside a known span reports 0 rather than missing.
@@ -214,6 +216,28 @@ test('attributeTurn clamps trailing slack, folds subtasks, supports free turns a
   assert.equal(mismatched.match, 'none');
   assert.equal(mismatched.sessionCredits, 10);
   assert.equal(mismatched.sessionRows, 2);
+
+  // Mixed-provider session: align strictly within QwenWork turns (`siteTurns`), never total turn count.
+  const mixedAligned = attributeTurn({
+    turn: 3,
+    spans: [],
+    self,
+    mergeMode: 'turn',
+    turnCount: 3,
+    siteTurns: [2, 3],
+  });
+  assert.equal(mixedAligned.match, 'index');
+  assert.equal(mixedAligned.credits, 6);
+
+  const nonQwInMixed = attributeTurn({
+    turn: 1,
+    spans: [],
+    self,
+    mergeMode: 'turn',
+    turnCount: 3,
+    siteTurns: [2, 3],
+  });
+  assert.equal(nonQwInMixed.match, 'none');
 });
 
 test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-out intl overwrite it', async () => {
@@ -264,7 +288,7 @@ test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-ou
     assert.equal(result.transactions, 0);
     assert.equal(result.error, undefined);
 
-    // Calling again reuses the empty ledger cache; force=true bypasses it.
+    // Calling again inside TTL reuses cache; force=true bypasses it.
     await readTurnBilling(
       {
         runtimes: new Map([['cn', cnRuntime]]),
@@ -295,12 +319,95 @@ test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-ou
   }
 });
 
-test('installSessionTitleSync derives closed turnHistory memoized by seq and resolves restored root ids', async () => {
-  let snapshotCalls = 0;
+test('readTurnBilling blocks third-party, mixed-provider, and fork-inherited turns with zero upstream calls', async () => {
+  let calls = 0;
+  const cnRuntime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async () => {
+      calls += 1;
+      return ledgerResponse([], { sessionAmount: 0 });
+    },
+  });
+  try {
+    const sessionId = 'session-mixed-1';
+    const blocked = await readTurnBilling(
+      {
+        runtimes: new Map([['cn', cnRuntime]]),
+        billingIds: () => ({ siteId: 'cn', root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [
+            { turn: 1, startedAt: T0, endedAt: T0 + 5_000 },
+            { turn: 2, startedAt: T0 + 10_000, endedAt: T0 + 15_000 },
+          ],
+          turnCount: 2,
+          turnSites: new Map([[2, ['cn']]]),
+        }),
+      },
+      // Even when caller passes siteId: 'cn' (e.g. inherited fork turn), host refuses turn 1.
+      { sessionId, turn: 1, siteId: 'cn' },
+    );
+    assert.equal(blocked.error?.code, 'NOT_BILLED');
+    assert.equal(blocked.error?.retryable, false);
+    assert.equal(calls, 0);
+  } finally {
+    cnRuntime.dispose();
+  }
+});
+
+test('fetchBillingLedger preserves page 1 session_amount when later pages omit it', async () => {
+  const responses = [
+    ledgerResponse(
+      [{ turn_id: 'r2', turn_time: new Date(T0 + 1_000).toISOString(), amount: -2, details: [] }],
+      { sessionAmount: -5, hasMore: true, nextCursor: 'p2' },
+    ),
+    new Response(
+      JSON.stringify({
+        code: 'ok',
+        data: {
+          items: [
+            { turn_id: 'r1', turn_time: new Date(T0).toISOString(), amount: -3, details: [] },
+          ],
+          has_more: false,
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  ];
+  let index = 0;
+  const ledger = await fetchBillingLedger(
+    {
+      origin: siteOf('cn').billing,
+      site: siteOf('cn'),
+      token: 'tok',
+      fetchImpl: async () => responses[index++] ?? ledgerResponse([]),
+    },
+    'session-uuid-amt',
+    { pageDelayMs: 0 },
+  );
+  assert.equal(ledger.sessionAmount, -5);
+  assert.equal(ledger.rows.length, 2);
+});
+
+test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites, and memoizes by seq', async () => {
+  let readCalls = 0;
   const events: Array<{ type: string; data?: Record<string, unknown>; time?: number }> = [
     { type: 'turn/start', data: { turn: 1 }, time: T0 },
+    { type: 'request/context', data: { provider: 'qwenwork', model: 'pro' } },
+    {
+      type: 'assistant/message',
+      data: { turn: 1, message: { source: { provider: 'qwenwork', model: 'pro' } } },
+    },
     { type: 'turn/end', data: { turn: 1 }, time: T0 + 5_000 },
     { type: 'turn/start', data: { turn: 2 }, time: T0 + 10_000 },
+    // Switching to another provider must NOT pollute turn 2 on step/start.
+    { type: 'step/start', data: { turn: 2 } },
+    { type: 'request/context', data: { provider: 'antigravity', model: 'gemini' } },
+    {
+      type: 'assistant/message',
+      data: { turn: 2, message: { source: { provider: 'antigravity', model: 'gemini' } } },
+    },
   ];
   const rootSession: SessionLike = {
     id: 'root-1',
@@ -308,9 +415,12 @@ test('installSessionTitleSync derives closed turnHistory memoized by seq and res
     get seq() {
       return events.length;
     },
+    async readEvents(from = 0) {
+      readCalls += 1;
+      return events.slice(from);
+    },
     snapshotEvents() {
-      snapshotCalls += 1;
-      return events;
+      throw new Error('deprecated snapshotEvents must not be called when readEvents exists');
     },
   };
   const subSession: SessionLike = {
@@ -334,29 +444,77 @@ test('installSessionTitleSync derives closed turnHistory memoized by seq and res
     assert.deepEqual(sync.billingIds('sub-1'), { subtasks: [] });
 
     const first = await sync.turnHistory('root-1');
-    assert.equal(snapshotCalls, 1);
-    assert.deepEqual(first, {
-      spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }],
-      turnCount: 2,
-    });
+    assert.equal(readCalls, 1);
+    assert.deepEqual(first?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
+    assert.equal(first?.turnCount, 2);
+    assert.deepEqual([...(first?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
 
-    // Unchanged seq hits WeakMap memo without re-decoding events.
+    // Unchanged seq hits WeakMap memo without re-reading events.
     const second = await sync.turnHistory('root-1');
-    assert.equal(snapshotCalls, 1);
+    assert.equal(readCalls, 1);
     assert.deepEqual(second, first);
 
-    // Closing turn 2 advances seq and updates the memo cleanly.
+    // Closing turn 2 advances seq and updates the memo cleanly without tagging turn 2 as QwenWork.
     events.push({ type: 'turn/end', data: { turn: 2 }, time: T0 + 18_000 });
     const third = await sync.turnHistory('root-1');
-    assert.equal(snapshotCalls, 2);
-    assert.deepEqual(third, {
-      spans: [
-        { turn: 1, startedAt: T0, endedAt: T0 + 5_000 },
-        { turn: 2, startedAt: T0 + 10_000, endedAt: T0 + 18_000 },
-      ],
-      turnCount: 2,
-    });
+    assert.equal(readCalls, 2);
+    assert.deepEqual(third?.spans, [
+      { turn: 1, startedAt: T0, endedAt: T0 + 5_000 },
+      { turn: 2, startedAt: T0 + 10_000, endedAt: T0 + 18_000 },
+    ]);
+    assert.deepEqual([...(third?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
   } finally {
     sync.dispose();
+  }
+});
+
+test('routes /billing/turn stays silent when billing.perTurn is disabled', async () => {
+  let calls = 0;
+  const cnRuntime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async () => {
+      calls += 1;
+      return ledgerResponse([]);
+    },
+  });
+  try {
+    const { createPluginRoutesHandler } = await import('dsh-qwenwork-connect');
+    const { EventEmitter } = await import('node:events');
+    const handler = createPluginRoutesHandler({
+      rootCtx: { get: () => undefined } as unknown as HostContext,
+      rawConfig: { billing: { perTurn: false } },
+      runtimes: new Map([['cn', cnRuntime]]),
+      billing: {
+        billingIds: () => ({ siteId: 'cn', root: 's1', subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }],
+          turnCount: 1,
+          turnSites: new Map([[1, ['cn']]]),
+        }),
+      },
+    });
+    const req = Object.assign(new EventEmitter(), {
+      method: 'GET',
+      url: '/plugins/dsh-qwenwork-connect/billing/turn?sessionId=s1&turn=1',
+    });
+    let body = '';
+    const res = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      destroyed: false,
+      writeHead: () => res,
+      end: (chunk: string) => {
+        body += chunk;
+        res.writableEnded = true;
+      },
+    });
+    await handler(req as never, res as never, { principal: { kind: 'owner' } });
+    const payload = JSON.parse(body) as { error?: { code?: string; retryable?: boolean } };
+    assert.equal(payload.error?.code, 'NOT_BILLED');
+    assert.equal(payload.error?.retryable, false);
+    assert.equal(calls, 0);
+  } finally {
+    cnRuntime.dispose();
   }
 });
