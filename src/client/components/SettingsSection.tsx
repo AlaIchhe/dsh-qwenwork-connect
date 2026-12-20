@@ -212,6 +212,18 @@ export function SettingsSection(props: {
           }
         />
         <SettingsRow
+          title={t('settingsBillingPerTurn')}
+          description={t('settingsBillingPerTurnHint')}
+          control={
+            <Switch
+              checked={draft.billingPerTurn}
+              disabled={saving}
+              aria-label={t('settingsBillingPerTurn')}
+              onChange={(checked) => updateDraft({ billingPerTurn: checked })}
+            />
+          }
+        />
+        <SettingsRow
           title={t('settingsBillingMerge')}
           description={t('settingsBillingMergeHint')}
           controlWidth="wide"

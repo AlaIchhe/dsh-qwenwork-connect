@@ -18,6 +18,8 @@ export interface SitePreset {
   readonly label: string;
   readonly provider: string;
   readonly gateway: string;
+  /** Site origin serving the web-parity account APIs (`/user/billings/*`). */
+  readonly billing: string;
   readonly clientId: string;
   readonly redirectUri: string;
   readonly appVersion: string;
@@ -43,6 +45,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     label: 'QwenWork',
     provider: 'qwenwork',
     gateway: 'https://gateway.qwenwork.cn',
+    billing: 'https://qwenwork.cn',
     clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
     redirectUri: 'qwenwork-cn://',
     ...appDefaults,
@@ -54,6 +57,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     label: 'QwenWork Global',
     provider: 'qwenwork-intl',
     gateway: 'https://gateway.qwenwork.ai',
+    billing: 'https://qwenwork.ai',
     clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
     redirectUri: 'qwenwork://',
     ...appDefaults,

@@ -13,6 +13,7 @@
 
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import type { SiteId } from '../shared/sites.js';
+import type { TurnSpan } from './billing-ledger.js';
 import type {
   HostContext,
   LoggerLike,
@@ -49,6 +50,29 @@ export interface SessionTitleSyncHandle {
   /** Remember a model call's active site; returns its billing identity. */
   remember(siteId: SiteId, sessionId: string, purpose?: string): string;
   activeTurn(sessionId: string): Promise<number | undefined>;
+  /**
+   * Turn spans observed while this process ran, ascending. Turns from before a hot
+   * reload or restart have no entry; `recoverSpans` rebuilds them from the session log.
+   */
+  turnSpans(sessionId: string): TurnSpan[];
+  /**
+   * Closed turn windows rebuilt from the session's own log (`turn/start`/`turn/end`
+   * carry their timestamps), for turns this process never observed live.
+   */
+  recoverSpans(sessionId: string): Promise<TurnSpan[]>;
+  /** Number of turns this session billed under its own id (owned log, not inherited). */
+  turnCount(sessionId: string): Promise<number | undefined>;
+  /**
+   * Root billing id of a DSH session plus the delegated sessions folded into it.
+   * A top-level session resolves from its own header even before its first billed
+   * request; a delegated one stays unbound until its synthetic group id is known,
+   * because that id is derived from the subagent's title.
+   */
+  billingIds(sessionId: string): {
+    readonly siteId?: SiteId;
+    readonly root?: string;
+    readonly subtasks: readonly { billingId: string; label?: string }[];
+  };
   dispose(): void;
 }
 
@@ -59,6 +83,21 @@ const MAX_BINDINGS = 1024;
 const groupId = (root: string, label: string) =>
   `dsh-qwenwork-subagent:${JSON.stringify([root, label])}`;
 
+/** Live turn span, mutable while open so `turn/end` can close it in place. */
+interface SpanRecord {
+  turn: number;
+  startedAt: number;
+  endedAt?: number;
+}
+
+/** Bounded per session: attribution only ever needs recent turns, and old ones lack spans. */
+const MAX_SPANS = 200;
+
+const eventTurn = (event: SessionLikeEvent): number | undefined => {
+  const turn = event.data?.turn;
+  return typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined;
+};
+
 function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
   const turn = event?.data?.turn;
   return event?.type === 'turn/start' &&
@@ -67,6 +106,31 @@ function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
     turn > 0
     ? turn
     : undefined;
+}
+
+/**
+ * Rebuild closed turn windows from raw session events. Canonical DSH turn events carry
+ * an epoch-millisecond `time`; a turn still open at read time is skipped, because an
+ * unclosed window would let later rows leak into it.
+ */
+function spansFromLog(events: readonly SessionLikeEvent[]): TurnSpan[] {
+  const started = new Map<number, number>();
+  const closed: TurnSpan[] = [];
+  for (const event of events) {
+    const turn = eventTurn(event);
+    const at =
+      typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined;
+    if (turn === undefined || at === undefined) continue;
+    if (event.type === 'turn/start') {
+      started.set(turn, at);
+    } else if (event.type === 'turn/end') {
+      const startedAt = started.get(turn);
+      started.delete(turn);
+      if (startedAt === undefined || at < startedAt) continue;
+      closed.push({ turn, startedAt, endedAt: at });
+    }
+  }
+  return closed.sort((a, b) => a.turn - b.turn);
 }
 
 /** All tool variants emitted by the auto-review plugin belong to one bill row. */
@@ -137,7 +201,88 @@ export function installSessionTitleSync(
   const children = new Map<string, Set<string>>();
   // Session objects change on restore. Never reuse the previous object's live turn.
   const turns = new WeakMap<SessionLike, number | undefined>();
+  const spans = new Map<string, SpanRecord[]>();
+  /** One log decode feeds window recovery and the turn count for a short while. */
+  const logTurns = new Map<string, { at: number; spans: TurnSpan[]; starts: number }>();
+  const LOG_TURNS_TTL_MS = 15_000;
+  const LOG_TURNS_IDLE_MS = 10 * 60_000;
   let disposed = false;
+
+  /** Open a span on `turn/start`, close the open one on `turn/end`. */
+  const recordSpan = (sessionId: string, type: string, turn: number | undefined, now: number) => {
+    const list = spans.get(sessionId) ?? [];
+    if (type === 'turn/start') {
+      if (turn === undefined) return;
+      for (const entry of list) {
+        if (entry.endedAt === undefined && entry.turn !== turn) entry.endedAt = now;
+      }
+      if (!list.some((entry) => entry.turn === turn && entry.endedAt === undefined)) {
+        list.push({ turn, startedAt: now });
+      }
+      if (list.length > MAX_SPANS) list.splice(0, list.length - MAX_SPANS);
+      spans.set(sessionId, list);
+      return;
+    }
+    const open = list.filter((entry) => entry.endedAt === undefined);
+    const target = turn === undefined ? open.at(-1) : open.find((entry) => entry.turn === turn);
+    if (target !== undefined) target.endedAt = now;
+  };
+
+  /**
+   * Adopt windows rebuilt from the log as live spans. Attribution then keeps working from
+   * memory, so a restored session decodes its log once instead of on every badge read.
+   */
+  const adoptSpans = (sessionId: string, closed: readonly TurnSpan[]) => {
+    if (closed.length === 0) return;
+    const list = spans.get(sessionId) ?? [];
+    for (const entry of closed) {
+      const known = list.find((candidate) => candidate.turn === entry.turn);
+      if (known === undefined) {
+        list.push({ turn: entry.turn, startedAt: entry.startedAt, endedAt: entry.endedAt });
+        continue;
+      }
+      if (entry.startedAt < known.startedAt) known.startedAt = entry.startedAt;
+      if (known.endedAt === undefined) known.endedAt = entry.endedAt;
+    }
+    list.sort((a, b) => a.startedAt - b.startedAt);
+    if (list.length > MAX_SPANS) list.splice(0, list.length - MAX_SPANS);
+    spans.set(sessionId, list);
+  };
+
+  /** Read the session's own log once, returning closed windows plus the turn tally. */
+  const logTurnSummary = async (sessionId: string) => {
+    if (disposed) return undefined;
+    const memo = logTurns.get(sessionId);
+    if (memo !== undefined) {
+      // A log with no turn windows will not grow new ones this process cannot see (live
+      // turns are observed directly), so that answer is held much longer than a real one.
+      const hold = memo.spans.length === 0 ? LOG_TURNS_IDLE_MS : LOG_TURNS_TTL_MS;
+      if (Date.now() - memo.at < hold) return memo;
+    }
+    const session = getSession(sessionId);
+    if (session === undefined) return memo;
+    try {
+      const from = session.inheritedEventCount ?? 0;
+      const events =
+        typeof session.snapshotEvents === 'function'
+          ? session.snapshotEvents().slice(from)
+          : ((await session.readEvents?.(from)) ?? []);
+      let starts = 0;
+      for (const event of events) if (event.type === 'turn/start') starts += 1;
+      const summary = { at: Date.now(), spans: spansFromLog(events), starts };
+      logTurns.set(sessionId, summary);
+      if (logTurns.size > 16) {
+        const oldest = [...logTurns.keys()].sort(
+          (a, b) => (logTurns.get(a)?.at ?? 0) - (logTurns.get(b)?.at ?? 0),
+        );
+        for (const stale of oldest.slice(0, logTurns.size - 16)) logTurns.delete(stale);
+      }
+      return summary;
+    } catch (error) {
+      options.logger?.debug?.('dsh-qwenwork-connect: 读取会话轮次日志失败', error);
+      return memo;
+    }
+  };
 
   const forget = (id: string) => {
     const root = bindings.get(id)?.rootId;
@@ -308,6 +453,13 @@ export function installSessionTitleSync(
     }
   };
 
+  /** Billing id of a top-level session that never went through the gateway this run. */
+  const provisionalRoot = (sessionId: string): string | undefined => {
+    const header = getSession(sessionId)?.header;
+    if (header === undefined) return undefined;
+    return header.origin === 'subagent' ? undefined : sessionId;
+  };
+
   const hydrateFromLog = (sessionId: string, session: SessionLike, raw: RawTitleState) => {
     if (raw.hydration !== undefined || raw.title !== undefined) return;
     if (typeof session.snapshotEvents === 'function') {
@@ -363,6 +515,7 @@ export function installSessionTitleSync(
     if (record === undefined || sessionId === undefined) return;
     if (record.type === 'turn/start' || record.type === 'turn/end') {
       turns.set(session as SessionLike, turnNumber(record));
+      recordSpan(sessionId, record.type, eventTurn(record), Date.now());
     } else if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
       applyRawTitle(sessionId, record.data.title, 'title');
     } else if (record.type === 'subagent/descriptor' && isNonEmptyString(record.data?.label)) {
@@ -375,6 +528,7 @@ export function installSessionTitleSync(
     if (!id) return;
     turns.delete(session as SessionLike);
     rawTitles.delete(id);
+    spans.delete(id);
     forget(id);
     for (const child of children.get(id) ?? []) forget(child);
   });
@@ -404,6 +558,52 @@ export function installSessionTitleSync(
       }
       return turns.get(session);
     },
+    turnSpans(sessionId) {
+      const list = spans.get(sessionId);
+      return list === undefined ? [] : list.map((entry) => ({ ...entry }));
+    },
+    async recoverSpans(sessionId) {
+      const summary = await logTurnSummary(sessionId);
+      if (summary === undefined) return [];
+      adoptSpans(sessionId, summary.spans);
+      return summary.spans.map((entry) => ({ ...entry }));
+    },
+    async turnCount(sessionId) {
+      if (disposed) return undefined;
+      // Live spans already count every turn this process saw.
+      const list = spans.get(sessionId);
+      if (list?.length) return list.reduce((max, entry) => Math.max(max, entry.turn), 0);
+      const summary = await logTurnSummary(sessionId);
+      const count = Math.max(summary?.starts ?? 0, summary?.spans.length ?? 0);
+      return count > 0 ? count : undefined;
+    },
+    billingIds(sessionId) {
+      const self = bindings.get(sessionId);
+      const parentTitle = rawTitles.get(sessionId)?.title;
+      const subtasks: { billingId: string; label?: string }[] = [];
+      for (const child of children.get(sessionId) ?? []) {
+        const binding = bindings.get(child);
+        if (binding === undefined || binding.rootId !== sessionId) continue;
+        // An identity switch rebinds rows; never fold a stale epoch's ledger into it.
+        if (self !== undefined && binding.epoch !== self.epoch) continue;
+        const raw = binding.review ? 'auto-review' : rawTitles.get(child)?.title;
+        subtasks.push({
+          billingId: binding.billingId,
+          ...(raw === undefined
+            ? {}
+            : { label: displayTitle(parentTitle, normalizeSubagentTitle(raw)) }),
+        });
+      }
+      // A session restored after a restart has no binding until it issues a request, but
+      // a top-level session's billing id is its own id, so its ledger stays readable.
+      // Delegated sessions need their title first (the synthetic id derives from it).
+      const root = self?.billingId ?? provisionalRoot(sessionId);
+      return {
+        ...(self === undefined ? {} : { siteId: self.siteId }),
+        ...(root === undefined ? {} : { root }),
+        subtasks,
+      };
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -412,6 +612,8 @@ export function installSessionTitleSync(
       rawTitles.clear();
       bindings.clear();
       children.clear();
+      spans.clear();
+      logTurns.clear();
     },
   };
 }

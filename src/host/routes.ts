@@ -9,6 +9,7 @@ import { isQwenError, redactSecrets } from '../protocol/errors.js';
 import { nextRawConfig } from '../runtime/model-preferences.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
+  BILLING_TURN_PATH,
   DATA_POLICY_PATH,
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
@@ -23,7 +24,8 @@ import {
   STATUS_PATH,
   siteFromRequestUrl,
 } from '../shared/contracts.js';
-import type { SiteId } from '../shared/sites.js';
+import { normalizeSiteId, SITE_CN, type SiteId } from '../shared/sites.js';
+import { type BillingLedgerDeps, readTurnBilling, type TurnSpan } from './billing-ledger.js';
 import { nextSettingsRawConfig, settingsSnapshotOf, validateSettingsPatch } from './config.js';
 import type {
   HostContext,
@@ -51,6 +53,12 @@ export interface PluginRoutesDeps {
   readonly rawConfig: unknown;
   readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
   readonly onModelsChanged?: (siteId: SiteId) => void;
+  readonly billing?: {
+    readonly turnSpans: (sessionId: string) => TurnSpan[];
+    readonly recoverSpans?: (sessionId: string) => Promise<TurnSpan[]>;
+    readonly turnCount: (sessionId: string) => Promise<number | undefined>;
+    readonly billingIds: BillingLedgerDeps['billingIds'];
+  };
   readonly logger?: LoggerLike;
 }
 
@@ -234,6 +242,44 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
           const force = queryParam(rawUrl, 'force') === '1';
           const status = await runtime!.buildStatusResponse(force, signal);
           sendJson(res, 200, status);
+        },
+      },
+    },
+    {
+      path: BILLING_TURN_PATH,
+      requiresSite: false,
+      handlers: {
+        GET: async ({ res, rawUrl }) => {
+          const sessionId = queryParam(rawUrl, 'sessionId') ?? '';
+          const turn = Number(queryParam(rawUrl, 'turn'));
+          const rawSite = queryParam(rawUrl, 'site');
+          const rawStartedAt = Number(queryParam(rawUrl, 'startedAt') ?? Number.NaN);
+          const rawEndedAt = Number(queryParam(rawUrl, 'endedAt') ?? Number.NaN);
+          const billing = deps.billing;
+          if (billing === undefined) {
+            sendJson(res, 503, { error: 'billing-unavailable', hint: '按轮账单未启用。' });
+            return;
+          }
+          const payload = await readTurnBilling(
+            {
+              runtimes: deps.runtimes,
+              logger: deps.logger,
+              turnSpans: billing.turnSpans,
+              recoverSpans: billing.recoverSpans,
+              turnCount: billing.turnCount,
+              billingIds: billing.billingIds,
+            },
+            {
+              ...(rawSite === null ? {} : { siteId: normalizeSiteId(rawSite, SITE_CN) }),
+              sessionId,
+              turn,
+              ...(Number.isFinite(rawStartedAt) ? { startedAtMs: rawStartedAt } : {}),
+              ...(Number.isFinite(rawEndedAt) ? { endedAtMs: rawEndedAt } : {}),
+              force: queryParam(rawUrl, 'force') === '1',
+              detail: queryParam(rawUrl, 'detail') === '1',
+            },
+          );
+          sendJson(res, 200, payload);
         },
       },
     },

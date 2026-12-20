@@ -4,6 +4,7 @@
  */
 
 export * from '../protocol/account/account-api.js';
+export * from '../protocol/account/billing-api.js';
 export * from '../protocol/auth/credentials.js';
 export * from '../protocol/auth/device-flow.js';
 export * from '../protocol/auth/identities.js';

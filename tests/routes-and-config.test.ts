@@ -181,7 +181,12 @@ test('validateSettingsPatch validates bounds and cross-field image limits', () =
 });
 
 test('billing defaults survive the host schema and distinguish explicit legacy windows', () => {
-  const defaults = { syncSessionTitle: false, mergeMode: 'turn', mergeWindowMs: 900_000 };
+  const defaults = {
+    syncSessionTitle: false,
+    mergeMode: 'turn',
+    mergeWindowMs: 900_000,
+    perTurn: true,
+  };
   for (const raw of [{}, { billing: {} }, { billing: { syncSessionTitle: false } }]) {
     assert.deepEqual(readPluginConfig(raw).billing, defaults);
     assert.deepEqual(readPluginConfig(Config(raw)).billing, defaults);
@@ -204,6 +209,8 @@ test('billing defaults survive the host schema and distinguish explicit legacy w
     readPluginConfig({ billing: { mergeWindowMs: 900_000, mergeMode: 'turn' } }).billing.mergeMode,
     'turn',
   );
+  assert.equal(readPluginConfig({ billing: { perTurn: false } }).billing.perTurn, false);
+  assert.equal(readPluginConfig({ billing: { perTurn: 'yes' } }).billing.perTurn, true);
   assert.equal(
     readPluginConfig({ billing: { mergeWindowMs: 0, mergeMode: 'window' } }).billing.mergeWindowMs,
     900_000,
@@ -257,6 +264,7 @@ test('all settings round-trip through their units, keeping unknown fields and un
     billingSyncSessionTitle: true,
     billingMergeMode: 'window',
     billingMergeWindowMin: 60,
+    billingPerTurn: false,
   };
   const validated = validateSettingsPatch(settings, defaultSettingsSnapshot());
   assert.ok(validated.ok);

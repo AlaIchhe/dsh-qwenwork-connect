@@ -873,7 +873,7 @@ test('PluginCard respects read-only host form state in embedded plugin config vi
   assert.equal(fieldset?.hasAttribute('disabled'), true);
 });
 
-test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer quota slots via dsh-provider-ui', () => {
+test('client apply() registers settings, icon, composer quota, and per-turn credit slots', () => {
   const injectedDeps: string[][] = [];
   const injectedSlots: string[] = [];
   const registered: Array<{
@@ -928,9 +928,12 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   assert.deepEqual(injectedDeps, [
     ['slots', 'theme', 'uiResponsive'],
     ['slots', 'theme', 'uiResponsive'],
+    // The turn-tail slot goes straight to the raw registry (the adapter types its names narrowly).
+    ['slots'],
   ]);
   const slotNames = registered.map((entry) => entry.options.name).sort();
   assert.deepEqual(slotNames, [
+    'conversation.chat.turnTail',
     'conversation.input.right',
     'plugins.bundle.config',
     'settings.section',
@@ -944,6 +947,8 @@ test('client apply() registers DSH 0.3 dual-seat settings, icon, and composer qu
   assert.equal(byName.get('plugins.bundle.config')?.key, 'dsh-qwenwork-connect');
   assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
   assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
+  assert.equal(byName.get('conversation.chat.turnTail')?.id, 'dsh-qwenwork-connect-turn-credits');
+  assert.equal(typeof byName.get('conversation.chat.turnTail')?.order, 'number');
 
   // Bundle config slot renders only for view === 'page'
   const bundleConfigComponent = registered.find(

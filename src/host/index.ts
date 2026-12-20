@@ -169,6 +169,12 @@ export function apply(ctx: HostContext, config?: unknown): void {
       rawConfig: config,
       runtimes,
       onModelsChanged: publishModelsChanged,
+      billing: {
+        turnSpans: sessionTitleSync.turnSpans,
+        recoverSpans: sessionTitleSync.recoverSpans,
+        turnCount: sessionTitleSync.turnCount,
+        billingIds: sessionTitleSync.billingIds,
+      },
       logger: ctx.logger,
     });
   });
@@ -190,6 +196,8 @@ export function apply(ctx: HostContext, config?: unknown): void {
   }
 }
 
+export type { AttributionInput, SubtaskSource, TurnSpan } from './billing-ledger.js';
+export { attributeTurn, mergeTurnSpans, readTurnBilling } from './billing-ledger.js';
 export {
   defaultSettingsSnapshot,
   nextSettingsRawConfig,

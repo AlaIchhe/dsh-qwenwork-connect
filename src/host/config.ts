@@ -3,6 +3,7 @@
  * Core and CLI use the pure `src/runtime/config.ts` helpers directly.
  */
 
+import type { Dict, Volatile } from '@deepseek-ai/cosmokit';
 import z from '@deepseek-ai/schemastery';
 import {
   defaultSettingsSnapshot,
@@ -17,6 +18,15 @@ import type { PluginSettingsSnapshot } from '../shared/contracts.js';
 
 export type { ResolvedPluginConfig };
 export { defaultSettingsSnapshot, nextSettingsRawConfig, SETTINGS_BOUNDS, validateSettingsPatch };
+
+/**
+ * Schemastery leaks these cosmokit helpers into every inferred schema type, so
+ * naming them here keeps the emitted declaration of `Config` portable — without
+ * a direct reference in this file `tsc --declaration` reports TS2742.
+ */
+export type ConfigFieldDict = Dict<unknown>;
+/** Volatile wrapper produced by `.volatile()` fields such as `disabledModels`. */
+export type ConfigVolatile<T> = Volatile<T>;
 
 function unwrapRef<T>(field: unknown): T | undefined {
   if (

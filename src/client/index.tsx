@@ -8,9 +8,11 @@ import {
   registerComposerQuotaSlot,
   registerProviderSettings,
 } from 'dsh-provider-ui';
+import type React from 'react';
 import { PLUGIN_PACKAGE_NAME } from '../shared/contracts.js';
 import { ComposerCredits } from './components/ComposerCredits.js';
 import { PluginCard } from './components/PluginCard.js';
+import { TurnBillingSlot, type TurnTailProps } from './components/TurnBilling.js';
 import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from './i18n.js';
 
 interface ClientContext extends DshClientContext {
@@ -41,6 +43,65 @@ function QwenWorkSectionIcon({ size, active }: DshSettingsSectionIconProps) {
 
 export const name = PLUGIN_PACKAGE_NAME;
 export const inject = ['slots', 'locale'] as const;
+
+/**
+ * The published adapter types only name the settings/composer slots, while the Web GUI
+ * runtime accepts any declared slot name. Register `conversation.chat.turnTail` through a
+ * local view of the same service, following the adapter's inject→register lifetime.
+ */
+interface RawSlotOptions {
+  readonly name: string;
+  readonly id: string;
+  readonly order?: number;
+  readonly label?: string | (() => string);
+  /**
+   * Session-scoped slots hand the binding key (the session id) to this function, and whatever it
+   * returns is merged into the component's props. The standard kit does not carry `sessionId`, so
+   * a session-scoped entry has to map it itself — that is what `dsh-mnemon` does for the same slot.
+   */
+  readonly inject?: (binding: unknown) => Record<string, unknown>;
+}
+interface RawSlots {
+  inject(name: string, callback: () => () => void): () => void;
+  register(options: RawSlotOptions, component: React.ComponentType<never>): () => void;
+}
+type RawClientContext = {
+  inject(
+    deps: string[],
+    callback: (scope: { slots: RawSlots }) => () => void,
+  ): { dispose: () => void };
+};
+
+const TURN_TAIL_SLOT = 'conversation.chat.turnTail';
+
+function registerTurnTailSlot(
+  ctx: ClientContext,
+  id: string,
+  order: number,
+  label: () => string,
+  Component: React.ComponentType<TurnTailProps>,
+): () => void {
+  const raw = ctx as unknown as RawClientContext;
+  const fiber = raw.inject(['slots'], ({ slots }) => {
+    const release = slots.inject(TURN_TAIL_SLOT, () =>
+      slots.register(
+        {
+          name: TURN_TAIL_SLOT,
+          id,
+          order,
+          label,
+          // The renderer calls this with the session binding key; without it the badge has no
+          // session to ask about and can only report "not readable".
+          inject: (binding) =>
+            typeof binding === 'string' && binding !== '' ? { sessionId: binding } : {},
+        },
+        Component as React.ComponentType<never>,
+      ),
+    );
+    return () => release();
+  });
+  return () => fiber.dispose();
+}
 
 export function apply(ctx: ClientContext): void {
   try {
@@ -75,7 +136,16 @@ export function apply(ctx: ClientContext): void {
       ComposerCredits,
     );
 
+    const disposeTurnTail = registerTurnTailSlot(
+      ctx,
+      'dsh-qwenwork-connect-turn-credits',
+      40,
+      () => t('billingTurnTitle'),
+      TurnBillingSlot,
+    );
+
     ctx.effect?.(() => () => {
+      disposeTurnTail();
       disposeComposer();
       disposeSettings();
     });

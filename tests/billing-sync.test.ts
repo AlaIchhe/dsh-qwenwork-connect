@@ -33,6 +33,135 @@ const CATALOG_RESPONSE = {
   ],
 };
 
+test('billing ledger reads address the vendor by the normalized session uuid', async () => {
+  const urls: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credential()),
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          code: 'ok',
+          data: {
+            items: [
+              {
+                turn_id: 't1',
+                turn_time: '2026-12-20T07:00:00.000+08:00',
+                amount: -5.94,
+                details: [{ transaction_count: 31 }],
+              },
+            ],
+            next_cursor: '',
+            has_more: false,
+            session_amount: -5.94,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+
+  try {
+    const sessionId = 'session-c27a1a12-694e-4b95-9dd7-965bb664410e';
+    const ledgers = await runtime.readBillingLedgers([sessionId]);
+    assert.equal(urls.length, 1);
+    // Ledger rows are keyed by the uuid the gateway sends, not by the DSH session id.
+    assert.match(
+      urls[0] ?? '',
+      new RegExp(`/user/billings/sessions/${normalizeDesktopSessionUuid(sessionId)}\\?`),
+    );
+    assert.equal(ledgers.get(sessionId)?.billingSessionId, sessionId);
+    assert.equal(ledgers.get(sessionId)?.rows[0]?.turnId, 't1');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+// A site that does not hold this session keeps not holding it: probing it every turn is
+// the cost this reuse window removes, and `force` (the refresh button) still gets a read.
+test('billing ledger reads reuse an empty answer until a forced read', async () => {
+  const urls: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credential()),
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ code: 'ok', data: { items: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  try {
+    const first = await runtime.readBillingLedgers(['session-empty']);
+    assert.equal(urls.length, 1);
+    assert.equal(first.get('session-empty')?.rows.length, 0);
+
+    await runtime.readBillingLedgers(['session-empty']);
+    assert.equal(urls.length, 1);
+
+    await runtime.readBillingLedgers(['session-empty'], { force: true });
+    assert.equal(urls.length, 2);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+// The intl preset is the only thing standing between a global account and a cn-domain read;
+// every other billing test runs on cn, so pin the intl origin explicitly.
+test('intl billing ledger reads hit the .ai site origin', async () => {
+  const urls: string[] = [];
+  const intlCredential = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u9', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-9',
+      loginDeviceId: 'dev-9',
+    },
+    'intl',
+  );
+  const runtime = new SiteRuntime({
+    siteId: 'intl',
+    store: createMemoryStore(intlCredential),
+    rawConfig: { billing: { syncSessionTitle: true } },
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          code: 'ok',
+          data: {
+            items: [
+              {
+                turn_id: 't1',
+                turn_time: '2026-12-20T07:00:00.000+08:00',
+                amount: -1.25,
+                details: [{ transaction_count: 4 }],
+              },
+            ],
+            next_cursor: '',
+            has_more: false,
+            session_amount: -1.25,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+
+  try {
+    const sessionId = 'session-intl-ledger';
+    const ledgers = await runtime.readBillingLedgers([sessionId]);
+    assert.equal(urls.length, 1);
+    assert.match(urls[0] ?? '', /^https:\/\/qwenwork\.ai\/user\/billings\/sessions\//);
+    assert.equal(ledgers.get(sessionId)?.rows[0]?.amount, -1.25);
+  } finally {
+    runtime.dispose();
+  }
+});
+
 test('syncSessionTitle posts normalized names and recovers from a timestamp conflict', async () => {
   const reports: Array<Record<string, unknown>> = [];
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
@@ -721,4 +850,47 @@ test('session title sync follows title events for the active site', () => {
   handle.dispose();
   listeners.get('session/event')?.(session, { type: 'session/title', data: { title: '已销毁' } });
   assert.equal(synced.length, 2);
+});
+
+test('a restored session keeps its turn windows and root billing id without a gateway call', async () => {
+  const T = Date.parse('2026-12-20T09:00:00+08:00');
+  const sessions: Record<string, unknown> = {
+    restored: {
+      id: 'restored',
+      header: { id: 'restored' },
+      snapshotEvents: () => [
+        { type: 'turn/start', seq: 1, time: T, data: { turn: 1 } },
+        { type: 'turn/end', seq: 2, time: T + 30_000, data: { turn: 1 } },
+        { type: 'turn/start', seq: 3, time: T + 60_000, data: { turn: 2 } },
+        { type: 'tool/call', seq: 4, time: T + 70_000, data: { turn: 2 } },
+        // An unclosed turn must not open a window that later rows could leak into.
+        { type: 'turn/start', seq: 5, time: T + 90_000, data: { turn: 3 } },
+      ],
+    },
+    delegated: { id: 'delegated', header: { id: 'delegated', origin: 'subagent' } },
+  };
+  const ctx = {
+    get: (service: string) =>
+      service === 'sessions' ? { get: (id: string) => sessions[id] } : undefined,
+    on: () => () => {},
+  } as unknown as HostContext;
+  const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
+
+  try {
+    assert.deepEqual(await sync.recoverSpans('restored'), [
+      { turn: 1, startedAt: T, endedAt: T + 30_000 },
+    ]);
+    // Nothing was observed live, so the log is the only source of the window — and it now
+    // feeds the live span list, so a later read does not decode the log a second time.
+    assert.deepEqual(sync.turnSpans('restored'), [{ turn: 1, startedAt: T, endedAt: T + 30_000 }]);
+    assert.deepEqual(await sync.recoverSpans('restored'), [
+      { turn: 1, startedAt: T, endedAt: T + 30_000 },
+    ]);
+    assert.deepEqual(sync.billingIds('restored'), { root: 'restored', subtasks: [] });
+    // A delegated session needs its title to derive the synthetic id, so it stays unbound.
+    assert.deepEqual(sync.billingIds('delegated'), { subtasks: [] });
+    assert.deepEqual(await sync.recoverSpans('missing'), []);
+  } finally {
+    sync.dispose();
+  }
 });

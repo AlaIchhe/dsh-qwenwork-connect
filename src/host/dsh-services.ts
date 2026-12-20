@@ -115,6 +115,8 @@ export interface OptionalSessionProjectionRegistry {
 export interface SessionLikeEvent {
   readonly type: string;
   readonly data?: Record<string, unknown>;
+  /** Epoch milliseconds, on canonical DSH event records. */
+  readonly time?: number;
 }
 
 export interface SessionHeaderLike {
