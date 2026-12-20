@@ -2,6 +2,14 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## Unreleased
+
+### 新增
+
+- **账单归集**：高级设置新增「账单记录」。`billing.mergeMode` 默认 `turn`，按 DSH 真实轮次归集，轮次未知时逐请求记录。也可选 `none` 不合并，或 `window` 使用固定窗口（`billing.mergeWindowMs` 默认 `900000`，即 15 分钟；面板可选 5、10、15、30 分钟，旧配置的非预设档位仍保留）。
+- **子智能体独立归集**：按顶层会话区分普通子智能体和审查，兼容内置 `purpose: auto-review` 与旧版审查子会话，保留真实模型缓存身份。
+- **会话名称同步**：`billing.syncSessionTitle` 默认关闭，开启后才向千问办公发送标题，包括自动标题、可能含首条消息片段的回退标题及子智能体名称。与账号数据共享设置独立；注册与改名分开处理，失败不阻塞对话。
+
 ## [v3.2.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.2.1...v3.2.2)
 
 ### 协议适配与优化

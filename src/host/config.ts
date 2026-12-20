@@ -146,4 +146,16 @@ export const Config = z.object({
     .default(defaults.debugTrace)
     .volatile()
     .description('请求级异步 JSONL 诊断日志（默认关闭）'),
+  billing: z
+    .object({
+      syncSessionTitle: z.boolean().default(defaults.billing.syncSessionTitle),
+      // Preserve omitted fields so the runtime can distinguish legacy window-only configs.
+      mergeMode: z.union([z.const('turn'), z.const('window'), z.const('none')]),
+      mergeWindowMs: z.number(),
+    })
+    .default(defaults.billing)
+    .volatile()
+    .description(
+      '默认按 DSH 轮次归集，支持固定窗口或不合并。开启标题同步将向千问办公发送会话名称，可能包含首条消息片段。',
+    ),
 });

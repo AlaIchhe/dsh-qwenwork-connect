@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import {
+  Config,
   createPluginRoutesHandler,
   defaultSettingsSnapshot,
   type HostContext,
@@ -179,6 +180,58 @@ test('validateSettingsPatch validates bounds and cross-field image limits', () =
   assert.equal(badImg.ok, false);
 });
 
+test('billing defaults survive the host schema and distinguish explicit legacy windows', () => {
+  const defaults = { syncSessionTitle: false, mergeMode: 'turn', mergeWindowMs: 900_000 };
+  for (const raw of [{}, { billing: {} }, { billing: { syncSessionTitle: false } }]) {
+    assert.deepEqual(readPluginConfig(raw).billing, defaults);
+    assert.deepEqual(readPluginConfig(Config(raw)).billing, defaults);
+  }
+  assert.equal(defaultSettingsSnapshot().billingMergeMode, 'turn');
+  assert.equal(defaultSettingsSnapshot().billingMergeWindowMin, 15);
+  assert.equal(
+    readPluginConfig({ billing: { mergeMode: 'window' } }).billing.mergeWindowMs,
+    900_000,
+  );
+  for (const [mergeWindowMs, mergeMode] of [
+    [0, 'none'],
+    [900_000, 'window'],
+  ] as const) {
+    const config = Config({ billing: { mergeWindowMs } });
+    assert.deepEqual(readPluginConfig(config).billing, { ...defaults, mergeMode, mergeWindowMs });
+    assert.equal(settingsSnapshotOf(config).billingMergeMode, mergeMode);
+  }
+  assert.equal(
+    readPluginConfig({ billing: { mergeWindowMs: 900_000, mergeMode: 'turn' } }).billing.mergeMode,
+    'turn',
+  );
+  assert.equal(
+    readPluginConfig({ billing: { mergeWindowMs: 0, mergeMode: 'window' } }).billing.mergeWindowMs,
+    900_000,
+  );
+});
+
+test('billing mode and title authorization can be changed independently', () => {
+  const defaults = defaultSettingsSnapshot();
+  for (const billingMergeMode of ['none', 'turn', 'window'] as const) {
+    const valid = validateSettingsPatch({ billingMergeMode }, defaults);
+    assert.ok(valid.ok);
+    const raw = nextSettingsRawConfig({ billing: { syncSessionTitle: true } }, valid.patch);
+    assert.deepEqual(settingsSnapshotOf(raw), {
+      ...defaults,
+      billingMergeMode,
+      billingSyncSessionTitle: true,
+    });
+  }
+  for (const patch of [
+    { billingMergeMode: 'daily' },
+    { billingMergeMode: 0 },
+    { billingSyncSessionTitle: 'true' },
+    { billingMergeWindowMin: 1441 },
+  ]) {
+    assert.equal(validateSettingsPatch(patch, defaults).ok, false);
+  }
+});
+
 test('all settings round-trip through their units, keeping unknown fields and untouched groups', () => {
   const current = {
     generation: { custom: 1 },
@@ -201,6 +254,9 @@ test('all settings round-trip through their units, keeping unknown fields and un
     vpcInsecureTls: false,
     debugTraceEnabled: true,
     debugTraceLogPath: '/example/log',
+    billingSyncSessionTitle: true,
+    billingMergeMode: 'window',
+    billingMergeWindowMin: 60,
   };
   const validated = validateSettingsPatch(settings, defaultSettingsSnapshot());
   assert.ok(validated.ok);

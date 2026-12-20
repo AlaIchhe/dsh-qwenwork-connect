@@ -198,6 +198,65 @@ export function SettingsSection(props: {
         />
       </SettingsGroup>
 
+      <SettingsGroup title={t('settingsBillingHeading')}>
+        <SettingsRow
+          title={t('settingsBillingTitleSync')}
+          description={t('settingsBillingTitleSyncHint')}
+          control={
+            <Switch
+              checked={draft.billingSyncSessionTitle}
+              disabled={saving}
+              aria-label={t('settingsBillingTitleSync')}
+              onChange={(checked) => updateDraft({ billingSyncSessionTitle: checked })}
+            />
+          }
+        />
+        <SettingsRow
+          title={t('settingsBillingMerge')}
+          description={t('settingsBillingMergeHint')}
+          controlWidth="wide"
+          control={
+            <SegmentedControl
+              ariaLabel={t('settingsBillingMerge')}
+              value={draft.billingMergeMode}
+              disabled={saving}
+              onChange={(value) => {
+                if (value === 'turn' || value === 'window' || value === 'none') {
+                  updateDraft({
+                    billingMergeMode: value,
+                    billingMergeWindowMin:
+                      value === 'window'
+                        ? draft.billingMergeWindowMin || 15
+                        : settings.billingMergeWindowMin,
+                  });
+                }
+              }}
+              options={[
+                { value: 'turn', label: t('settingsBillingTurn') },
+                { value: 'window', label: t('settingsBillingWindow') },
+                { value: 'none', label: t('settingsBillingMergeOff') },
+              ]}
+            />
+          }
+        />
+        {draft.billingMergeMode === 'window' && (
+          <SettingsRow
+            title={t('settingsBillingWindowLength')}
+            description={t('settingsBillingWindowHint')}
+            controlWidth="wide"
+            control={
+              <SegmentedControl
+                ariaLabel={t('settingsBillingWindowLength')}
+                value={String(draft.billingMergeWindowMin)}
+                disabled={saving}
+                onChange={(value) => updateDraft({ billingMergeWindowMin: Number(value) })}
+                options={mergeWindowOptions(t, draft.billingMergeWindowMin)}
+              />
+            }
+          />
+        )}
+      </SettingsGroup>
+
       {error || savedNotice || dirty ? (
         <Stack gap="10px" style={{ marginTop: 10 }}>
           {error ? <Notice kind="error">{error}</Notice> : null}
@@ -218,4 +277,16 @@ export function SettingsSection(props: {
       ) : null}
     </>
   );
+}
+
+function mergeWindowOptions(t: TranslateFn, current: number) {
+  const presets = [5, 10, 15, 30];
+  const values = presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
+  return values.map((minutes) => ({
+    value: String(minutes),
+    label:
+      minutes >= 60 && minutes % 60 === 0
+        ? t('settingsBillingMergeHours', { hours: minutes / 60 })
+        : t('settingsBillingMergeMinutes', { minutes }),
+  }));
 }

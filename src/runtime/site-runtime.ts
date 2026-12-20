@@ -1,14 +1,19 @@
 /** Public per-site facade. Owns login transitions and the lifetime of identity-bound state. */
+import { createHash } from 'node:crypto';
 import type { AccountOverview } from '../protocol/account/account-api.js';
 import {
   type CredentialStore,
+  deriveIdentityScopeKey,
   resolveGatewayOrigin,
   type StoredCredential,
 } from '../protocol/auth/credentials.js';
 import { createDeviceLoginSession } from '../protocol/auth/device-flow.js';
 import type { SwitchIdentityTarget } from '../protocol/auth/identities.js';
 import { isAuthQwenError, isQwenError, QwenErrorCode, redactSecrets } from '../protocol/errors.js';
-import type { FetchLike } from '../protocol/request.js';
+import { buildGatewayClientHeaders } from '../protocol/headers.js';
+import { isRecord } from '../protocol/http.js';
+import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
+import { type FetchLike, requestText } from '../protocol/request.js';
 import type { WebSearchResponse } from '../protocol/tools/web-search.js';
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from '../shared/catalog.js';
 import type {
@@ -53,6 +58,17 @@ export interface SiteRuntimeOptions {
 
 type LoginSlot = Omit<LoginStatusResponse, 'siteId' | 'siteLabel'>;
 const IDLE: LoginSlot = { phase: 'idle', url: null, error: null, account: null };
+const MAX_SESSION_TITLE_CODE_POINTS = 50;
+const MAX_SESSION_TITLE_ROWS = 512;
+
+function normalizeQwenSessionTitle(raw: string): string {
+  const withoutControlCharacters = Array.from(raw, (character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code <= 0x1f || code === 0x7f ? ' ' : character;
+  }).join('');
+  const cleaned = withoutControlCharacters.replace(/\s+/g, ' ').trim();
+  return Array.from(cleaned).slice(0, MAX_SESSION_TITLE_CODE_POINTS).join('');
+}
 
 export class SiteRuntime {
   readonly siteId: SiteId;
@@ -66,6 +82,11 @@ export class SiteRuntime {
   private login: LoginSlot = IDLE;
   private loginController?: AbortController;
   private identityWrites = Promise.resolve();
+  private titleEpoch = 0;
+  private titleController = new AbortController();
+  private titleOwner?: string;
+  private readonly sessionTitleSynced = new Map<string, string>();
+  private readonly sessionTitleSyncs = new Map<string, { name: string; task: Promise<boolean> }>();
   private disposed = false;
 
   constructor(private readonly options: SiteRuntimeOptions) {
@@ -74,7 +95,11 @@ export class SiteRuntime {
     this.site = siteOf(siteId);
     this.transport = createSiteTransport(() => this.config().vpc, fetchImpl);
     this.credentials = new SiteCredentials(siteId, store, this.transport, requestTimeoutMs, logger);
-    this.gateway = new ModelGateway(this.credentials, this.transport, requestTimeoutMs);
+    this.gateway = new ModelGateway(this.credentials, this.transport, requestTimeoutMs, () => {
+      // Bind even an untitled session to the scope actually used for T2 acquisition.
+      const epoch = this.identityEpoch;
+      return (scope, credential) => this.observeTitleOwner(epoch, scope, credential);
+    });
     this.catalog = new SiteCatalog(this.credentials, onCatalogChanged, logger);
     this.account = new SiteAccount(this.credentials);
   }
@@ -142,6 +167,152 @@ export class SiteRuntime {
 
   openModelStream(options: OpenModelStreamOptions): Promise<OpenModelStreamResult> {
     return this.gateway.openModelStream(options);
+  }
+
+  /** Capture when a model call binds a session; title events must reuse that epoch. */
+  get identityEpoch(): number {
+    return this.titleEpoch;
+  }
+
+  private invalidateTitleBindings(): void {
+    const previous = this.titleController;
+    this.titleEpoch++;
+    this.titleController = new AbortController();
+    this.titleOwner = undefined;
+    this.sessionTitleSynced.clear();
+    this.sessionTitleSyncs.clear();
+    previous.abort();
+  }
+
+  private canSyncTitle(epoch: number): boolean {
+    return !this.disposed && this.titleEpoch === epoch && this.config().billing.syncSessionTitle;
+  }
+
+  private observeTitleOwner(epoch: number, scope: string, credential: StoredCredential): boolean {
+    if (this.disposed || this.titleEpoch !== epoch) return false;
+    // Opaque credentials without a stable user ID must not share the anonymous scope.
+    const fallback = credential.user.id
+      ? null
+      : createHash('sha256').update(credential.token).digest('hex');
+    const owner = JSON.stringify([scope, credential.user.teamId, fallback]);
+    this.titleOwner ??= owner;
+    if (this.titleOwner === owner) return true;
+    // Another process replaced credentials without going through changeIdentity.
+    this.invalidateTitleBindings();
+    return false;
+  }
+
+  /** Reserve the queue position before any asynchronous credential lookup. */
+  async syncSessionTitle(
+    sessionId: string,
+    title: string,
+    expectedEpoch = this.identityEpoch,
+  ): Promise<boolean> {
+    if (!this.canSyncTitle(expectedEpoch)) return false;
+    const uuid = normalizeDesktopSessionUuid(sessionId);
+    const name = normalizeQwenSessionTitle(title);
+    if (uuid === undefined || name === '') return false;
+    const pending = this.sessionTitleSyncs.get(uuid);
+    if (pending?.name === name) return pending.task;
+    if (!pending && this.sessionTitleSyncs.size >= MAX_SESSION_TITLE_ROWS) return false;
+    const previous = pending?.task ?? Promise.resolve(true);
+    const task = previous
+      .then(() => this.sendSessionTitle(uuid, name, expectedEpoch))
+      .catch(() => {
+        // Do not log a server response that may echo private title data.
+        this.options.logger?.debug?.('dsh-qwenwork-connect: 会话标题同步失败');
+        return false;
+      })
+      .finally(() => {
+        if (this.sessionTitleSyncs.get(uuid)?.task === task) this.sessionTitleSyncs.delete(uuid);
+      });
+    this.sessionTitleSyncs.set(uuid, { name, task });
+    return task;
+  }
+
+  private async sendSessionTitle(uuid: string, name: string, epoch: number): Promise<boolean> {
+    await this.identityWrites;
+    if (!this.canSyncTitle(epoch)) return false;
+    const path = `/api/chat-sessions/${uuid}`;
+    const request = async (method: 'GET' | 'PATCH' | 'POST', body?: object) => {
+      if (!this.canSyncTitle(epoch)) return;
+      const credential = await this.credentials.getValidCredential();
+      if (!this.canSyncTitle(epoch)) return;
+      const endpoint = resolveGatewayOrigin(credential, this.siteId);
+      const owner = deriveIdentityScopeKey(credential, endpoint);
+      if (!this.observeTitleOwner(epoch, owner, credential)) return;
+      const url = endpoint + (method === 'POST' ? '/api/desktop-sessions/report' : path);
+      const fetchImpl = this.transport.forEndpoint(endpoint);
+      const result = await requestText(
+        {
+          label: 'syncSessionTitle',
+          timeoutMs: this.options.requestTimeoutMs ?? 15_000,
+          signal: this.titleController.signal,
+        },
+        (signal) =>
+          fetchImpl(url, {
+            method,
+            signal,
+            headers: {
+              ...buildGatewayClientHeaders(this.site, { token: credential.token }),
+              'Content-Type': 'application/json',
+              'x-client-source': 'desktop',
+            },
+            ...(body && { body: JSON.stringify(body) }),
+          }),
+      );
+      return this.canSyncTitle(epoch) ? result : undefined;
+    };
+
+    // Check the cache only at the head of the queue (A → B → A).
+    const previous = this.sessionTitleSynced.get(uuid);
+    if (previous === name) return true;
+    let result = previous ? await request('PATCH', { name }) : undefined;
+    if (result?.response.status === 404) {
+      // A missing route or gateway error is not evidence of a missing session.
+      const error: unknown = JSON.parse(result.text);
+      if (
+        !isRecord(error) ||
+        error.code !== 'NOT_FOUND' ||
+        !isRecord(error.detail) ||
+        error.detail.resource_type !== 'Session' ||
+        error.detail.resource_id !== uuid
+      )
+        return false;
+    }
+    if (!previous || result?.response.status === 404) {
+      const register = (createdAt: string) =>
+        request('POST', {
+          session_id: uuid,
+          session_name: name,
+          created_at: createdAt,
+          updated_at: new Date().toISOString(),
+        });
+      const createdAt = new Date().toISOString();
+      result = await register(createdAt);
+      if (result?.response.status === 409) {
+        const existing = await request('GET');
+        if (!existing?.response.ok) return false;
+        const record: unknown = JSON.parse(existing.text);
+        if (
+          !isRecord(record) ||
+          record.id !== uuid ||
+          typeof record.created_at !== 'string' ||
+          !Number.isFinite(Date.parse(record.created_at)) ||
+          record.created_at === createdAt
+        )
+          return false;
+        result = await register(record.created_at);
+      }
+    }
+    if (!result?.response.ok || !this.canSyncTitle(epoch)) return false;
+    this.sessionTitleSynced.delete(uuid);
+    this.sessionTitleSynced.set(uuid, name);
+    if (this.sessionTitleSynced.size > MAX_SESSION_TITLE_ROWS) {
+      const oldest = this.sessionTitleSynced.keys().next();
+      if (!oldest.done) this.sessionTitleSynced.delete(oldest.value);
+    }
+    return true;
   }
 
   runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {
@@ -263,6 +434,7 @@ export class SiteRuntime {
     signal?: AbortSignal,
   ): Promise<StoredCredential> {
     const scope = this.beginLogin(signal);
+    this.invalidateTitleBindings();
     const next = await this.credentials.switchIdentity(target, scope);
     return this.commitLogin(next, scope, false);
   }
@@ -337,6 +509,7 @@ export class SiteRuntime {
   }
 
   invalidateCaches(): void {
+    this.invalidateTitleBindings();
     this.account.dispose();
     this.account = new SiteAccount(this.credentials);
     this.credentials.reset();
@@ -350,6 +523,7 @@ export class SiteRuntime {
     this.catalog.dispose();
     this.account.dispose();
     this.gateway.clear();
+    this.invalidateTitleBindings();
     this.transport.dispose();
   }
 
@@ -375,6 +549,7 @@ export class SiteRuntime {
   // A store write already in progress cannot be aborted. Order clear after it,
   // without making logout wait for a remote login or a catalog refresh.
   private changeIdentity<T>(write: () => Promise<T>): Promise<T> {
+    this.invalidateTitleBindings();
     const run = this.identityWrites.then(async () => {
       const result = await write();
       if (!this.disposed) this.resetIdentity();

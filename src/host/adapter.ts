@@ -30,6 +30,7 @@ import {
   redactSecrets,
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
+import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
@@ -82,6 +83,17 @@ function checkAbort(signal?: AbortSignal): void {
   }
 }
 
+function deterministicRequestId(key: string): string {
+  const hex = crypto.createHash('sha256').update(key).digest('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
+}
+
 function modelInfo(
   provider: string,
   entry: ModelCatalogEntry,
@@ -103,6 +115,16 @@ export interface QwenWorkAdapterOptions {
   readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   readonly getFs?: () => OptionalFsService | undefined;
   readonly tracer?: DebugTracer;
+  /**
+   * Notify the host that this DSH session uses a QwenWork site and return the
+   * billing identity: the session itself, or its subagent billing group.
+   */
+  readonly onSessionUsed?: (
+    siteId: SiteId,
+    sessionId: string,
+    purpose?: string,
+  ) => string | undefined;
+  readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
 
 export class QwenWorkLlmAdapter extends LlmAdapter {
@@ -110,6 +132,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
   private readonly getFs?: () => OptionalFsService | undefined;
   private readonly tracer?: DebugTracer;
+  private readonly onSessionUsed: QwenWorkAdapterOptions['onSessionUsed'];
+  private readonly getActiveTurn: QwenWorkAdapterOptions['getActiveTurn'];
   private readonly pacer = new RequestPacer();
   private cachedRetryPolicy?: { readonly maxDelayMs: number; readonly policy: ResolvedRetryPolicy };
 
@@ -119,6 +143,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     this.getAttachments = options.getAttachments;
     this.getFs = options.getFs;
     this.tracer = options.tracer;
+    this.onSessionUsed = options.onSessionUsed;
+    this.getActiveTurn = options.getActiveTurn;
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -327,6 +353,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       options.sessionId !== undefined && String(options.sessionId) !== ''
         ? String(options.sessionId)
         : crypto.randomUUID();
+    const hasExplicitSession = options.sessionId !== undefined && String(options.sessionId) !== '';
+    const { mergeMode, mergeWindowMs } = cfg.billing;
+    const mergeable = hasExplicitSession && options.purpose !== 'session-title';
+    const turn =
+      mergeable && mergeMode === 'turn' ? await this.getActiveTurn?.(sessionId) : undefined;
 
     const maxOutputTokens =
       typeof options.maxTokens === 'number' && options.maxTokens > 0
@@ -368,6 +399,25 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         () => runtime.config().pacing,
         options.signal,
       );
+      checkAbort(options.signal);
+      const billingSessionId = hasExplicitSession
+        ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose) ?? sessionId)
+        : sessionId;
+      // Turn numbers are local to the executing session. Two delegated tasks can
+      // share a billing row without their independent first turns colliding.
+      const group =
+        turn !== undefined
+          ? ['turn', sessionId, turn]
+          : mergeable && mergeMode === 'window' && mergeWindowMs > 0
+            ? ['window', mergeWindowMs, Math.floor(Date.now() / mergeWindowMs)]
+            : undefined;
+      const normalized = normalizeDesktopSessionUuid(billingSessionId);
+      const mergeRequestId =
+        group && normalized
+          ? deterministicRequestId(
+              JSON.stringify(['dsh-qwenwork', runtime.siteId, normalized, ...group]),
+            )
+          : undefined;
       startedAt = Date.now();
       const { response, requestId, events } = await runtime.openModelStream({
         protocol: effectiveProtocol,
@@ -389,7 +439,10 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...(options.stop !== undefined ? { stop: options.stop } : {}),
           ...(effectiveModelParams !== undefined ? { modelParams: effectiveModelParams } : {}),
         },
-        sessionId,
+        // QwenWork attributes charges by the MaaS session; input.sessionId
+        // keeps the real DSH session ID for the model prompt cache.
+        sessionId: billingSessionId,
+        ...(mergeRequestId !== undefined ? { requestId: mergeRequestId } : {}),
         taskType: options.purpose,
         signal: options.signal,
         headerTimeoutMs: cfg.timeouts.headerMs,

@@ -1,5 +1,9 @@
 /** MaaS transport. Retry at most once and only invalidate the rejected attempt. */
-import { deriveIdentityScopeKey, resolveGatewayOrigin } from '../protocol/auth/credentials.js';
+import {
+  deriveIdentityScopeKey,
+  resolveGatewayOrigin,
+  type StoredCredential,
+} from '../protocol/auth/credentials.js';
 import {
   type DriverRequestInput,
   type DriverStreamEvent,
@@ -68,16 +72,20 @@ export class ModelGateway {
     private readonly credentials: SiteCredentials,
     private readonly transport: SiteTransport,
     private readonly requestTimeoutMs?: number,
+    captureIdentity?: () => (scope: string, credential: StoredCredential) => void,
   ) {
     this.sessionBroker = new MaasSessionBroker({
       siteId: credentials.siteId,
       getHostToken: async () => {
+        const observe = captureIdentity?.();
         const cred = await credentials.getValidCredential();
         const endpoint = resolveGatewayOrigin(cred, credentials.siteId);
+        const identityScopeKey = deriveIdentityScopeKey(cred, endpoint);
+        observe?.(identityScopeKey, cred);
         return {
           token: cred.token,
           endpoint,
-          identityScopeKey: deriveIdentityScopeKey(cred, endpoint),
+          identityScopeKey,
         };
       },
       fetchForEndpoint: (endpoint) => transport.forEndpoint(endpoint),
