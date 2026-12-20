@@ -1,4 +1,5 @@
 import {
+  Button,
   ComposerQuotaPill,
   type DshComposerSlotProps,
   resolveQuotaTone,
@@ -20,6 +21,22 @@ interface ModelSelectionProjection {
 }
 
 const useNoopProjection = (_key: string): ModelSelectionProjection | undefined => undefined;
+
+/**
+ * `ComposerQuotaPill` always renders a close button in the popover head and puts the refresh
+ * action in a bordered footer row. Both are redundant here: the popover already closes on an
+ * outside pointer, on a second click of the pill and on Escape. The rules below drop the close
+ * button and let the head's title row carry the refresh button in its place, so the popover
+ * shows one control where it used to show two. They are scoped to `POPOVER_CLASS` and mounted
+ * with the popover itself, so nothing leaks into other bundles' popovers.
+ */
+const POPOVER_CLASS = 'qwenwork-credits-pop';
+const POPOVER_TITLE_CLASS = 'qwenwork-credits-pop-title';
+const POPOVER_CSS = [
+  `.${POPOVER_CLASS} .dp2-overlay-close{display:none}`,
+  `.${POPOVER_CLASS} .dp2-overlay-title{flex:1 1 auto;display:flex;align-items:center;justify-content:space-between;gap:10px}`,
+  `.${POPOVER_CLASS} .${POPOVER_TITLE_CLASS}{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`,
+].join('\n');
 
 export interface ComposerCreditsProps extends DshComposerSlotProps {
   readonly t?: TranslateFn;
@@ -82,18 +99,30 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   return (
     <ComposerQuotaPill
       label={`${siteText} · ${value}`}
-      title={state?.tierName ? `${siteText} · ${state.tierName}` : siteText}
+      title={
+        <>
+          <span className={POPOVER_TITLE_CLASS}>
+            {state?.tierName ? `${siteText} · ${state.tierName}` : siteText}
+          </span>
+          <Button
+            size="sm"
+            variant="subtle"
+            loading={refreshing}
+            onClick={() => {
+              void handleRefresh();
+            }}
+          >
+            {refreshing ? t('refreshing') : t('refresh')}
+          </Button>
+        </>
+      }
       percent={percent ?? null}
       tone={tone}
       unavailable={!hasQuota}
       ariaLabel={`${siteText} · ${value}`}
-      onRefresh={() => {
-        void handleRefresh();
-      }}
-      refreshing={refreshing}
-      refreshLabel={t('refresh')}
-      closeLabel={t('close')}
+      popoverClassName={POPOVER_CLASS}
     >
+      <style>{POPOVER_CSS}</style>
       {hasQuota && state ? (
         <QuotaBar status={state} t={t} />
       ) : (
