@@ -1,6 +1,6 @@
 # 千问办公（QwenWork Connect）
 
-将你的千问办公账号（国内版 `.cn` / 国际版 `.ai`）原生接入 DeepSeek Harness（DSH 0.3），无需手填模型 ID，无需另起本地代理。
+将你的千问办公账号（国内版 `.cn` / 国际版 `.ai`）原生接入 DeepSeek Harness（DSH 0.3 / 0.4），无需手填模型 ID，无需另起本地代理。
 
 ## 核心特性
 
@@ -19,7 +19,7 @@
 
 ## 运行要求
 
-- **DeepSeek Harness**：`>= 0.3.0-rc.1`
+- **DeepSeek Harness**：`^0.3.0-rc.1 || ^0.4.0-alpha.1`
 - **Node.js**：`>= 24.22.3`
 
 ## 更多文档

@@ -1,6 +1,6 @@
 /**
  * Registers QwenWork MaaS managed web search (`POST {maasBase}/v1/tools/web-search`)
- * into DSH 0.3's native `ctx.web` search-provider registry (`@deepseek-ai/dsh-web`).
+ * into DSH's native `ctx.web` search-provider registry (`@deepseek-ai/dsh-web`).
  */
 
 import { HarnessError } from '@deepseek-ai/dsh-llm';

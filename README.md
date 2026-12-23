@@ -23,7 +23,7 @@ QwenWork Connect 是 DeepSeek Harness（DSH）的第三方模型插件。登录�
 
 | 环境 | 插件支持范围 |
 | --- | --- |
-| DSH | 0.3.x 从 `0.3.0-rc.1` 起（不再兼容 0.2.x），详见 [版本声明](./package.json) |
+| DSH | 0.3.x（`>=0.3.0-rc.1`）与 0.4.x（`>=0.4.0-alpha.1`），详见 [版本声明](./package.json) |
 | Node.js | `24.22.3` 及以上 |
 
 > **从其他插件迁移？** 如果已经启用了注册 `qwenwork` 或 `qwenwork-intl` 的插件（如 `dsh-qwenwork-connector`），请先停用，避免重复注册。

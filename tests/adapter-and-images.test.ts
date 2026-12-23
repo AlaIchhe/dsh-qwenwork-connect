@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { LlmAdapter, ReasoningEffortId, StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm';
+import { Context } from '@deepseek-ai/cordis';
+import {
+  type LlmAdapter,
+  LlmError,
+  LlmRuntime,
+  type ReasoningEffortId,
+  type StreamChunk,
+  type ToolCallId,
+} from '@deepseek-ai/dsh-llm';
 import { QwenWorkLlmAdapter, SiteRuntime } from 'dsh-qwenwork-connect';
 import { normalizeCredential } from 'dsh-qwenwork-connect/core';
 import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
@@ -158,6 +166,8 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
       (c): c is Extract<StreamChunk, { type: 'finish' }> => c.type === 'finish',
     );
     assert.deepEqual(finishChunk?.reason, { kind: 'stop' });
+    assert.equal(finishChunk?.traceId, 'trace-123');
+    assert.equal(finishChunk?.requestId, undefined);
 
     const imgTarget = adapter.imageRequestTarget('qwenwork', 'qwen4-max', {
       attachmentId: 'a1' as AttachmentId,
@@ -587,6 +597,176 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
     assert.equal(titleReq?.temperature, 0.1);
     assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'Short Title'));
   } finally {
+    runtime.dispose();
+  }
+});
+
+test('DSH 0.4.0-alpha.1 contract: propagates requestId/traceId on finish and failures, and integrates with LlmRuntime fitOutputCap', async (t) => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-04', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-04',
+      loginDeviceId: 'dev-04',
+    },
+    'cn',
+  );
+
+  let callIndex = 0;
+  const seenMaxTokens: number[] = [];
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.endsWith('/api/desktop/chat-modes')) {
+      return new Response(
+        JSON.stringify({
+          schema_version: 2,
+          catalog: [
+            {
+              key: 'qwen-04-cap',
+              i18n: { display_name: { zh: 'Qwen 0.4 Cap' } },
+              enable: true,
+              format: 'anthropic/messages',
+              is_vl: false,
+              is_reasoning: false,
+              price_factor: 1,
+              max_input_tokens: 16_384,
+              max_tokens: 16_000,
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith('/api/desktop-sessions')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { session_id?: string };
+      return new Response(
+        JSON.stringify({
+          access_token: 't2-04',
+          base_url: 'https://api9.qwenwork.cn',
+          session_id: body.session_id ?? 'sess-04',
+          ttl_ms: 3_600_000,
+          expires_at_ms: Date.now() + 3_600_000,
+        }),
+        { status: 201 },
+      );
+    }
+    if (u === 'https://api9.qwenwork.cn/v1/messages') {
+      callIndex += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number };
+      if (typeof body.max_tokens === 'number') seenMaxTokens.push(body.max_tokens);
+      if (callIndex === 1) {
+        // 1. Success ending with max_tokens + both requestId and traceId headers.
+        const sse = [
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":8000,"output_tokens":0}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"capped"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":12}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream',
+            'x-request-id': 'req-04-ok',
+            'x-mm-trace-id': 'trace-04-ok',
+          },
+        });
+      }
+      if (callIndex === 2) {
+        // 2. Non-2xx upstream error with both requestId and traceId.
+        return new Response('{"error":{"type":"api_error","message":"boom"}}', {
+          status: 500,
+          headers: {
+            'x-request-id': 'req-04-err',
+            'x-mm-trace-id': 'trace-04-err',
+          },
+        });
+      }
+      // 3. Truncated stream with traceId only (no requestId).
+      return new Response('event: message_start\ndata: {"type":"message_start","message":{}}\n\n', {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream',
+          'x-mm-trace-id': 'trace-04-closed',
+        },
+      });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+
+  const ctx = new Context();
+  t.after(async () => {
+    await ctx.fiber.dispose();
+  });
+  const llm = new LlmRuntime(ctx);
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(cred),
+    rawConfig: { generation: { maxOutputTokens: 0 } },
+    fetchImpl,
+  });
+  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+  const release = llm.registerAdapter(['qwenwork'], adapter);
+
+  try {
+    // Large user prompt (~8000 est. tokens) inside 16384 context window triggers DSH 0.4 fitOutputCap.
+    const chunks: StreamChunk[] = [];
+    for await (const chunk of llm.stream({
+      provider: 'qwenwork',
+      model: 'qwen-04-cap',
+      maxTokens: 16_000,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'a'.repeat(32_000) }] }],
+    })) {
+      chunks.push(chunk);
+    }
+    assert.equal(seenMaxTokens.length, 1);
+    assert.ok(
+      seenMaxTokens[0]! < 16_000,
+      `expected fitted max_tokens < 16000, got ${seenMaxTokens[0]}`,
+    );
+    const finish = chunks.find(
+      (c): c is Extract<StreamChunk, { type: 'finish' }> => c.type === 'finish',
+    );
+    assert.deepEqual(finish?.reason, { kind: 'max-tokens', maxTokens: seenMaxTokens[0] });
+    assert.equal(finish?.requestId, 'req-04-ok');
+    assert.equal(finish?.traceId, 'trace-04-ok');
+
+    // Non-2xx failure preserves both requestId and traceId on LlmError.failure.
+    await assert.rejects(
+      async () => {
+        for await (const _ of adapter.stream({
+          provider: 'qwenwork',
+          model: 'qwen-04-cap',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'fail 500' }] }],
+        })) {
+          // consume
+        }
+      },
+      (err: unknown) =>
+        err instanceof LlmError &&
+        err.code === 'SERVER' &&
+        err.failure.requestId === 'req-04-err' &&
+        err.failure.traceId === 'trace-04-err',
+    );
+
+    // Stream closed without finish preserves traceId even without requestId.
+    await assert.rejects(
+      async () => {
+        for await (const _ of adapter.stream({
+          provider: 'qwenwork',
+          model: 'qwen-04-cap',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'fail closed' }] }],
+        })) {
+          // consume
+        }
+      },
+      (err: unknown) =>
+        err instanceof LlmError &&
+        err.code === 'STREAM_CLOSED' &&
+        err.failure.requestId === undefined &&
+        err.failure.traceId === 'trace-04-closed',
+    );
+  } finally {
+    release();
     runtime.dispose();
   }
 });

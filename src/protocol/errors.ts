@@ -1,11 +1,11 @@
 /**
  * Structured QwenWork error taxonomy, secret redaction, and upstream
- * multi-protocol error classification mapped directly to DSH 0.3 LlmFailure codes.
+ * multi-protocol error classification mapped directly to DSH LlmFailure codes.
  */
 
 import type { StatusErrorPayload } from '../shared/contracts.js';
 
-/** Canonical DSH 0.3 built-in `LlmError` failure codes emitted by this plugin. */
+/** Canonical DSH built-in `LlmError` failure codes emitted by this plugin. */
 export type DshFailureCode =
   | 'AUTH'
   | 'QUOTA'

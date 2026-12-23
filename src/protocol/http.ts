@@ -205,16 +205,38 @@ export function unwrapAdapterData(payload: unknown, operation: string): Record<s
   return payload;
 }
 
-export function pickRequestId(headers: Headers): string | undefined {
-  for (const name of [
-    'x-mm-trace-id',
-    'x-request-id',
-    'x-qoder-request-id',
-    'request-id',
-    'x-trace-id',
-  ]) {
+export interface UpstreamResponseIdentity {
+  readonly requestId?: string;
+  readonly traceId?: string;
+}
+
+const REQUEST_ID_HEADERS = [
+  'x-request-id',
+  'x-qoder-request-id',
+  'request-id',
+  'x-dashscope-request-id',
+] as const;
+
+const TRACE_ID_HEADERS = ['x-mm-trace-id', 'x-trace-id', 'eagleeye-traceid'] as const;
+
+function firstHeader(headers: Headers, names: readonly string[]): string | undefined {
+  for (const name of names) {
     const value = headers.get(name);
     if (value !== null && value.trim() !== '') return value.trim();
   }
   return undefined;
+}
+
+export function pickResponseIdentity(headers: Headers): UpstreamResponseIdentity {
+  const requestId = firstHeader(headers, REQUEST_ID_HEADERS);
+  const traceId = firstHeader(headers, TRACE_ID_HEADERS);
+  return {
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(traceId !== undefined ? { traceId } : {}),
+  };
+}
+
+export function pickRequestId(headers: Headers): string | undefined {
+  const identity = pickResponseIdentity(headers);
+  return identity.requestId ?? identity.traceId;
 }

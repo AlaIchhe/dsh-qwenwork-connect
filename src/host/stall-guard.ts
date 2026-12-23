@@ -1,5 +1,5 @@
 /**
- * Auto-continue at the DSH 0.3 `agent/turn-stopping` boundary, using only
+ * Auto-continue at the DSH `agent/turn-stopping` boundary, using only
  * committed session events folded through `ctx.sessionProjections`.
  */
 

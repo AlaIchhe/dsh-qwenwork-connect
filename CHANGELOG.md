@@ -2,6 +2,19 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.4.3](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.2...v3.4.3)
+
+### DSH `v0.4.0-alpha.1` 契约适配（兼容 `0.3.x`）
+
+- **兼容版本范围升级**：将 `engines.dsh` 与全部 `@deepseek-ai/dsh-*` `peerDependencies` 扩展为 `^0.3.0-rc.1 || ^0.4.0-alpha.1`（同时扩充 `@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` peer 范围），解除 DSH `0.4.0-alpha.1` 插件管理器的 `incompatible-version` 门禁，并保持对 DSH `0.3.0-rc.1+` 的完全向后兼容。
+- **对齐 `dsh-llm` 0.4 诊断身份契约**：
+  - 新增 `pickResponseIdentity`，将网关响应头中的 `requestId`（`x-request-id` / `x-qoder-request-id` / `request-id` / `x-dashscope-request-id`）与 `traceId`（`x-mm-trace-id` / `x-trace-id` / `eagleeye-traceid`）精确分离，同时保留 `pickRequestId` 向后兼容；
+  - 将 `ProviderRequestId` 与 `ProviderTraceId` 同时透传至成功的 `StreamChunk['finish']` 以及全部失败路径的 `LlmError`（含非 2xx、`STREAM_CLOSED`、`EMPTY_RESPONSE`、超时、中断、传输错误），并在 DSH 0.3 运行时上避免对 `LlmError` 做冗余包装。
+
+### 工程与测试
+
+- `devDependencies` 对齐 DSH `0.4.0-alpha.1`（及 `cordis@4.2.2-alpha.3` / `schemastery@3.20.2-alpha.3`）以直接针对 0.4 真实类型做编译校验；补充 `requestId`/`traceId` 透传及真实 `LlmRuntime` `fitOutputCap` 输出上限自适应集成测试（148/148 通过）。
+
 ## [v3.4.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.1...v3.4.2)
 
 ### 协议适配与优化

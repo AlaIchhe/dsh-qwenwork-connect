@@ -1,5 +1,5 @@
 /**
- * Native DSH 0.3 LlmAdapter for QwenWork (.cn & .ai).
+ * Native DSH LlmAdapter for QwenWork (.cn & .ai).
  * Dispatches strictly via `chat-modes-v2` model format to native MaaS ProtocolDrivers
  * (`anthropic/messages`, `openai/chat-completions`, `openai/responses`, `gemini`) with T1->T2 auth.
  */
@@ -16,7 +16,6 @@ import {
   type LlmProviderInfo,
   type LlmResolvedModelInfo,
   type PreparedAdapterCall,
-  ProviderRequestId,
   ReasoningEffortId,
   type ResolvedRetryPolicy,
   resolveRetryPolicy,
@@ -60,7 +59,12 @@ import {
   serializeToolSchemas,
 } from './image-pipeline.js';
 import { RequestPacer } from './pacing.js';
-import { assembleStream, upstreamLlmError } from './stream-assembly.js';
+import {
+  assembleStream,
+  toLlmIdentity,
+  type UpstreamIdentity,
+  upstreamLlmError,
+} from './stream-assembly.js';
 import type { DebugTracer } from './trace.js';
 
 const EFFORT_LABELS: Readonly<Record<ReasoningEffort, string>> = Object.freeze({
@@ -362,7 +366,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     const reasoningEffort = requestedEffort ?? ctx.defaultEffort;
 
     let firstContentAt: number | null = null;
-    let upstreamRequestId: string | undefined;
+    let upstreamIdentity: UpstreamIdentity = {};
 
     const titleSubtask =
       options.purpose === 'session-title' ? runtime.subtaskRoute('title_generation') : undefined;
@@ -409,7 +413,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
               )
             : undefined;
       startedAt = Date.now();
-      const { response, requestId, events } = await runtime.openModelStream({
+      const { response, requestId, traceId, events } = await runtime.openModelStream({
         protocol: effectiveProtocol,
         input: {
           model: effectiveModel,
@@ -440,17 +444,25 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         idleTimeoutMs: cfg.timeouts.idleMs,
         extraHeaders: attributionHeaders(),
         onHeaders: (info) => {
+          upstreamIdentity = {
+            ...(info.requestId !== undefined ? { requestId: info.requestId } : {}),
+            ...(info.traceId !== undefined ? { traceId: info.traceId } : {}),
+          };
           this.tracer?.record('upstream-headers', {
             ...traceTarget,
             maasBaseUrl: info.maasBaseUrl,
             path: info.path,
             status: info.status,
             requestId: info.requestId ?? null,
+            traceId: info.traceId ?? null,
             ms: Date.now() - startedAt,
           });
         },
       });
-      upstreamRequestId = requestId;
+      upstreamIdentity = {
+        ...(requestId !== undefined ? { requestId } : {}),
+        ...(traceId !== undefined ? { traceId } : {}),
+      };
 
       if (!response.ok) {
         const text = await readResponseText(response, {
@@ -465,12 +477,12 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           ...parsed,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         });
-        throw upstreamLlmError(failure, upstreamRequestId);
+        throw upstreamLlmError(failure, upstreamIdentity);
       }
 
       const { outputChars, thinkingChars, toolCalls, finish } = yield* assembleStream(
         events,
-        upstreamRequestId,
+        upstreamIdentity,
         () => {
           firstContentAt = Date.now();
           this.tracer?.record('first-content', {
@@ -516,13 +528,31 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         ms: Date.now() - startedAt,
       });
 
+      const identity = toLlmIdentity(upstreamIdentity);
       if (options.signal?.aborted) {
-        throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: error });
+        throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: error, ...identity });
       }
-      if (error instanceof LlmError) throw error;
+      if (error instanceof LlmError) {
+        const failure = { ...identity, ...error.failure };
+        if (
+          failure.requestId === error.failure.requestId &&
+          failure.traceId === error.failure.traceId
+        ) {
+          throw error;
+        }
+        const enriched = LlmError.fromFailure(failure, { cause: error });
+        if (
+          enriched.failure.requestId === error.failure.requestId &&
+          enriched.failure.traceId === error.failure.traceId
+        ) {
+          throw error;
+        }
+        throw enriched;
+      }
       if (error instanceof DOMException && error.name === 'TimeoutError') {
         throw new LlmError(error.message || 'QwenWork request timed out', 'TIMEOUT', {
           cause: error,
+          ...identity,
         });
       }
       if (isQwenError(error)) {
@@ -542,13 +572,13 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         if (error.code === 'SSE_OVERFLOW') {
           throw new LlmError(`${error.message} ${error.recovery}`, 'INVALID_RESPONSE', {
             cause: error,
-            ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+            ...identity,
           });
         }
       }
       throw new LlmError(`QwenWork transport failed: ${redactSecrets(error)}`, 'TRANSPORT', {
         cause: error,
-        ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+        ...identity,
       });
     }
   }

@@ -35,7 +35,7 @@ flowchart LR
 | [DSH 插件](../src/host/dsh-credential-store.ts) | 优先使用宿主 `credentials` 服务；仅当服务不存在时才使用文件 | 查看对应站点的「账号与额度」或输入框旁的余额胶囊 |
 | [独立 CLI](../src/cli/login.ts) | 使用本地文件 | CLI 的 `status` 只反映它所读取的文件 |
 
-[宿主路由](../src/host/routes.ts)采用声明式路由表，严格要求 DSH 0.3 WebServer 鉴权通过的 `owner` 身份（拒绝缺失或非 `owner` 的 peer，返回 `403`），对不匹配的 HTTP 方法返回 `405` 与 `Allow` 响应头，并将客户端断开事件自动传播为请求级 `AbortSignal`。凭据文件损坏时会显式返回错误状态，不再静默伪装为未登录。
+[宿主路由](../src/host/routes.ts)采用声明式路由表，严格要求 DSH WebServer 鉴权通过的 `owner` 身份（拒绝缺失或非 `owner` 的 peer，返回 `403`），对不匹配的 HTTP 方法返回 `405` 与 `Allow` 响应头，并将客户端断开事件自动传播为请求级 `AbortSignal`。凭据文件损坏时会显式返回错误状态，不再静默伪装为未登录。
 
 因此，宿主启用了凭据服务时，即使其中没有该站点的登录记录，插件也不会自动导入 CLI 的登录状态。要在 DSH 中使用模型，应先在面板确认对应站点已登录。
 
@@ -53,7 +53,7 @@ flowchart LR
 
 ## 一次对话请求如何执行
 
-适配器先根据提供方和模型 ID 定位目录条目，解析上下文窗口与推理选项，再由[消息与图片处理模块](../src/host/image-pipeline.ts)整理历史消息、工具调用、视觉图片以及 DSH 0.3 `FileBlock` 文件附件句柄。普通对话使用所选模型；仅当 DSH 请求生成会话标题且目录提供有效的 `subtask_routing.title_generation` 时，才改用该子任务指定的模型和协议。
+适配器先根据提供方和模型 ID 定位目录条目，解析上下文窗口与推理选项，再由[消息与图片处理模块](../src/host/image-pipeline.ts)整理历史消息、工具调用、视觉图片以及 DSH `FileBlock` 文件附件句柄。普通对话使用所选模型；仅当 DSH 请求生成会话标题且目录提供有效的 `subtask_routing.title_generation` 时，才改用该子任务指定的模型和协议。
 
 [请求节流器](../src/host/pacing.ts)在发往上游前按「站点 + 目标桶」检查配置的最小间隔与 429 冷却窗口（仅冻结被限流的桶，不拖累同站点其它模型），`providerRetryPolicy()` 默认将重试等待上限放宽至 60 秒以承接超过 DSH 默认 10 秒上限的 `Retry-After`。
 
@@ -86,4 +86,4 @@ flowchart LR
 ## 可选宿主能力
 
 - [联网搜索](../src/host/web-search-provider.ts)依赖 `web` 服务。`qwenwork-web-search` 优先选择当前模型对应的已登录站点；若无法匹配，则使用启用顺序中首个有凭据的站点，并以标准 DSH `HarnessError`（`WEB_PROVIDER_CREDENTIAL_MISSING` / `WEB_ABORTED` / `WEB_PROVIDER_ERROR`）回报异常。双站点用户应留意搜索请求可能使用另一个账号。
-- [自动续跑](../src/host/stall-guard.ts)依赖 `sessionProjections` 服务。在 DSH 0.3 的 `agent/turn-stopping` 阶段，插件检查本轮最后一条已记录的回复是否只描述下一步而未调用工具。满足条件时，它向代理发送继续提示，不直接执行工具。回合已中止、发生错误、存在待处理消息或达到续跑上限时不触发。自动提示引出的后续回合共用同一预算，收到新的用户输入才重置。
+- [自动续跑](../src/host/stall-guard.ts)依赖 `sessionProjections` 服务。在 DSH 的 `agent/turn-stopping` 阶段，插件检查本轮最后一条已记录的回复是否只描述下一步而未调用工具。满足条件时，它向代理发送继续提示，不直接执行工具。回合已中止、发生错误、存在待处理消息或达到续跑上限时不触发。自动提示引出的后续回合共用同一预算，收到新的用户输入才重置。

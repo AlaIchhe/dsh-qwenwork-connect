@@ -11,7 +11,7 @@ import {
 } from '../protocol/drivers/index.js';
 import { isQwenError, QwenErrorCode, redactSecrets } from '../protocol/errors.js';
 import { buildMaasRequestHeaders } from '../protocol/headers.js';
-import { pickRequestId } from '../protocol/http.js';
+import { pickResponseIdentity } from '../protocol/http.js';
 import { MaasSessionBroker, type MaasSessionCredential } from '../protocol/maas/session-broker.js';
 import { withRequestTimeout } from '../protocol/request-timeout.js';
 import {
@@ -44,6 +44,7 @@ export interface OpenModelStreamOptions {
   readonly onHeaders?: (info: {
     readonly status: number;
     readonly requestId?: string;
+    readonly traceId?: string;
     readonly contentType: string | null;
     readonly maasBaseUrl: string;
     readonly path: string;
@@ -53,6 +54,7 @@ export interface OpenModelStreamOptions {
 export interface OpenModelStreamResult {
   readonly response: Response;
   readonly requestId?: string;
+  readonly traceId?: string;
   readonly maasBaseUrl: string;
   readonly events: AsyncIterable<DriverStreamEvent>;
 }
@@ -148,10 +150,11 @@ export class ModelGateway {
       attempt = await executeAttempt(attempt.maas.credentialId);
     }
 
-    const requestId = pickRequestId(attempt.response.headers);
+    const { requestId, traceId } = pickResponseIdentity(attempt.response.headers);
     options.onHeaders?.({
       status: attempt.response.status,
       requestId,
+      traceId,
       contentType: attempt.response.headers.get('content-type'),
       maasBaseUrl: attempt.maas.baseUrl,
       path: encoded.path,
@@ -167,6 +170,7 @@ export class ModelGateway {
     return {
       response: attempt.response,
       requestId,
+      traceId,
       maasBaseUrl: attempt.maas.baseUrl,
       events,
     };

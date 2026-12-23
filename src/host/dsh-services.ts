@@ -1,5 +1,5 @@
 /**
- * Structural interfaces aligned with DSH 0.3 optional runtime services accessed
+ * Structural interfaces aligned with DSH optional runtime services accessed
  * via `ctx.get(...)` or `ctx.inject([...])`. Type-only imports from DSH peer
  * packages keep compile-time alignment without adding mandatory runtime imports.
  */

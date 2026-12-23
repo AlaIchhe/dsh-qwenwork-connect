@@ -1,6 +1,6 @@
 /**
  * Declarative local HTTP routes for the browser settings panel & composer quota pill.
- * Delegates request authorization strictly to DSH 0.3 WebServer (`webserver/authorize` peer)
+ * Delegates request authorization strictly to DSH WebServer (`webserver/authorize` peer)
  * and requires an authenticated `owner` principal.
  */
 

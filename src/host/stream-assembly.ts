@@ -1,9 +1,10 @@
-/** Convert protocol-neutral driver events to DSH 0.3 blocks; no runtime or I/O dependencies. */
+/** Convert protocol-neutral driver events to DSH blocks; no runtime or I/O dependencies. */
 import {
   EMPTY_RESPONSE_CODE,
   type FinishReason,
   LlmError,
   ProviderRequestId,
+  type ProviderTraceId,
   type StreamChunk,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm';
@@ -14,9 +15,27 @@ import type {
 } from '../protocol/drivers/types.js';
 import { type ClassifiedUpstreamFailure, classifyUpstreamFailure } from '../protocol/errors.js';
 
+export interface UpstreamIdentity {
+  readonly requestId?: string;
+  readonly traceId?: string;
+}
+
+export interface LlmResponseIdentity {
+  readonly requestId?: ProviderRequestId;
+  readonly traceId?: ProviderTraceId;
+}
+
+export function toLlmIdentity(identity?: UpstreamIdentity): LlmResponseIdentity {
+  if (identity === undefined) return {};
+  return {
+    ...(identity.requestId ? { requestId: ProviderRequestId(identity.requestId) } : {}),
+    ...(identity.traceId ? { traceId: identity.traceId as ProviderTraceId } : {}),
+  };
+}
+
 export function upstreamLlmError(
   failure: ClassifiedUpstreamFailure,
-  upstreamRequestId: string | undefined,
+  identity?: UpstreamIdentity,
 ): LlmError {
   return new LlmError(failure.message, failure.llmCode, {
     status: failure.status,
@@ -25,7 +44,7 @@ export function upstreamLlmError(
     failure.retryAfterMs > 0
       ? { providerRetryAfterMs: failure.retryAfterMs }
       : {}),
-    ...(upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : {}),
+    ...toLlmIdentity(identity),
   });
 }
 
@@ -53,9 +72,10 @@ function* closeText(block: TextBlock | null): Generator<StreamChunk> {
 
 export async function* assembleStream(
   events: AsyncIterable<DriverStreamEvent>,
-  upstreamRequestId: string | undefined,
+  upstreamIdentity: UpstreamIdentity | undefined,
   onFirstContent: () => void,
 ): AsyncGenerator<StreamChunk, StreamSummary> {
+  const identity = toLlmIdentity(upstreamIdentity);
   let outputChars = 0;
   let thinkingChars = 0;
   let nextBlockIndex = 0;
@@ -73,7 +93,7 @@ export async function* assembleStream(
     if (event.kind === 'error') {
       const afterOutput = outputChars > 0 || thinkingChars > 0 || toolBlocks.size > 0;
       const failure = classifyUpstreamFailure(event.error, { afterOutput });
-      throw upstreamLlmError(failure, upstreamRequestId);
+      throw upstreamLlmError(failure, upstreamIdentity);
     }
 
     if (event.kind === 'usage') {
@@ -163,15 +183,11 @@ export async function* assembleStream(
     throw new LlmError(
       `Upstream stream ended without finish or content (thinking ${thinkingChars} chars)`,
       'STREAM_CLOSED',
-      upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : undefined,
+      identity,
     );
   }
   if (!hasOutput && thinkingChars === 0) {
-    throw new LlmError(
-      'QwenWork returned an empty response',
-      EMPTY_RESPONSE_CODE,
-      upstreamRequestId ? { requestId: ProviderRequestId(upstreamRequestId) } : undefined,
-    );
+    throw new LlmError('QwenWork returned an empty response', EMPTY_RESPONSE_CODE, identity);
   }
 
   if (latestUsage !== null) {
@@ -192,6 +208,7 @@ export async function* assembleStream(
       type: 'finish',
       reason: finalReason,
       ...(replayState !== undefined ? { replayState: { response: replayState } } : {}),
+      ...identity,
     },
   };
 }

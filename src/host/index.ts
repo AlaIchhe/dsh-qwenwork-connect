@@ -1,5 +1,5 @@
 /**
- * DSH 0.3 Host plugin entry point for dsh-qwenwork-connect.
+ * DSH Host plugin entry point for dsh-qwenwork-connect (0.3 / 0.4).
  *
  * Registers:
  * - Per-site SiteRuntime instances (cn & intl, MaaS + chat-modes-v2)
