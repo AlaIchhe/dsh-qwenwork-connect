@@ -2,12 +2,14 @@
  * Pure turn attribution and host-route orchestration for per-turn credit reads.
  *
  * Confidence ladder (`match`):
+ * - `exact`: matched directly by deterministic `x-mm-client-request-id` (`turn_id`)
  * - `span`:  rows landed inside this turn's `[startedAt, endedAt]` window
  * - `index`: no span; complete `turn`-mode ledger holds 1 row per turn (rank-aligned)
  * - `none`:  attribution impossible; only session totals are trustworthy
  */
 
 import type { BillingLedger, BillingLedgerRow } from '../protocol/account/billing-api.js';
+import { deterministicTurnRequestId } from '../protocol/maas/session-broker.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
   BILLING_SETTLE_WINDOW_MS,
@@ -46,6 +48,12 @@ export interface AttributionInput {
   readonly turnCount?: number;
   /** Sorted turn numbers belonging to this site (prevents cross-provider index misalignment). */
   readonly siteTurns?: readonly number[];
+  /** Expected deterministic `x-mm-client-request-id` for this turn (when `mergeMode === 'turn'`). */
+  readonly expectedTurnId?: string;
+  /** Deterministic `turn_id` values belonging to other turns of this session (prevents late-settling leaks in span fallback). */
+  readonly otherTurnIds?: ReadonlySet<string>;
+  /** Expected deterministic `turn_id` values for subtask ledgers sharing this session and turn (e.g. auto-review). */
+  readonly expectedSubtaskTurnIds?: ReadonlySet<string>;
   readonly now?: number;
 }
 
@@ -99,6 +107,7 @@ export function attributeTurn(input: AttributionInput): Attribution {
   const subtaskLedgers = (input.subtasks ?? []).filter(
     (ledger): ledger is BillingLedger => ledger !== undefined,
   );
+  const subtaskRows = subtaskLedgers.flatMap((ledger) => ledger.rows);
   const allLedgers = input.self === undefined ? subtaskLedgers : [input.self, ...subtaskLedgers];
   const sessionCredits = allLedgers.reduce((sum, ledger) => sum - ledger.sessionAmount, 0);
   const sessionRows = allLedgers.reduce((sum, ledger) => sum + ledger.rows.length, 0);
@@ -112,20 +121,53 @@ export function attributeTurn(input: AttributionInput): Attribution {
   };
 
   const span = input.spans.find((entry) => entry.turn === input.turn);
+  const nextStart = span === undefined ? undefined : nextSpanStart(input.spans, span);
+  const spanSettling =
+    span === undefined
+      ? false
+      : (span.endedAt ?? nextStart) === undefined ||
+        now - (span.endedAt ?? nextStart)! < BILLING_SETTLE_WINDOW_MS;
+
+  if (input.mergeMode === 'turn') {
+    const exactSelf =
+      input.expectedTurnId !== undefined
+        ? selfRows.filter((row) => row.turnId === input.expectedTurnId)
+        : [];
+    const exactSubtasks =
+      input.expectedSubtaskTurnIds !== undefined && input.expectedSubtaskTurnIds.size > 0
+        ? subtaskRows.filter((row) => input.expectedSubtaskTurnIds!.has(row.turnId))
+        : [];
+    if (exactSelf.length > 0 || exactSubtasks.length > 0) {
+      const seenSubtaskRows = new Set(exactSubtasks);
+      const spanSubtasks =
+        span === undefined
+          ? []
+          : subtaskRows.filter(
+              (row) => !seenSubtaskRows.has(row) && inSpan(row, span, nextStart, now),
+            );
+      const matched = [...exactSelf, ...exactSubtasks, ...spanSubtasks];
+      return {
+        ...base,
+        match: 'exact',
+        credits: spendOf(matched),
+        transactions: transactionsOf(matched),
+        settling: spanSettling,
+      };
+    }
+  }
+
   if (span !== undefined) {
-    const nextStart = nextSpanStart(input.spans, span);
-    const allRows = [
-      ...selfRows,
-      ...(input.subtasks ?? []).flatMap((ledger) => ledger?.rows ?? []),
-    ];
-    const matched = allRows.filter((row) => inSpan(row, span, nextStart, now));
-    const closedAt = span.endedAt ?? nextStart;
+    const matchedSelf = selfRows.filter(
+      (row) => !input.otherTurnIds?.has(row.turnId) && inSpan(row, span, nextStart, now),
+    );
+    const matchedSubtasks = subtaskRows.filter((row) => inSpan(row, span, nextStart, now));
+    const matched = [...matchedSelf, ...matchedSubtasks];
     return {
       ...base,
       match: 'span',
       credits: spendOf(matched),
       transactions: transactionsOf(matched),
-      settling: closedAt === undefined || now - closedAt < BILLING_SETTLE_WINDOW_MS,
+      settling: spanSettling,
     };
   }
 
@@ -301,6 +343,47 @@ export async function readTurnBilling(
           .filter(([, sites]) => sites.includes(best.siteId))
           .map(([turn]) => turn)
           .sort((a, b) => a - b);
+  let expectedTurnId: string | undefined;
+  let otherTurnIds: Set<string> | undefined;
+  let expectedSubtaskTurnIds: Set<string> | undefined;
+  if (mergeMode === 'turn') {
+    expectedTurnId = deterministicTurnRequestId(
+      best.siteId,
+      ids.root,
+      params.sessionId,
+      params.turn,
+    );
+    const neighborTurns = new Set<number>();
+    for (const entry of spans) {
+      if (entry.turn !== params.turn) neighborTurns.add(entry.turn);
+    }
+    if (siteTurns !== undefined) {
+      for (const turn of siteTurns) {
+        if (turn !== params.turn) neighborTurns.add(turn);
+      }
+    }
+    if (params.turn > 1) neighborTurns.add(params.turn - 1);
+    neighborTurns.add(params.turn + 1);
+    const others = new Set<string>();
+    for (const otherTurn of neighborTurns) {
+      const id = deterministicTurnRequestId(best.siteId, ids.root, params.sessionId, otherTurn);
+      if (id !== undefined && id !== expectedTurnId) others.add(id);
+    }
+    if (others.size > 0) otherTurnIds = others;
+    if (ids.subtasks.length > 0) {
+      const subIds = new Set<string>();
+      for (const subBillingId of ids.subtasks) {
+        const id = deterministicTurnRequestId(
+          best.siteId,
+          subBillingId,
+          params.sessionId,
+          params.turn,
+        );
+        if (id !== undefined) subIds.add(id);
+      }
+      if (subIds.size > 0) expectedSubtaskTurnIds = subIds;
+    }
+  }
   const attribution = attributeTurn({
     turn: params.turn,
     spans,
@@ -309,6 +392,9 @@ export async function readTurnBilling(
     mergeMode,
     turnCount: history?.turnCount,
     ...(siteTurns === undefined ? {} : { siteTurns }),
+    ...(expectedTurnId === undefined ? {} : { expectedTurnId }),
+    ...(otherTurnIds === undefined ? {} : { otherTurnIds }),
+    ...(expectedSubtaskTurnIds === undefined ? {} : { expectedSubtaskTurnIds }),
   });
   const failed = !best.fetched || best.subtasks.some((ledger) => ledger === undefined);
 

@@ -30,7 +30,10 @@ import {
   redactSecrets,
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
-import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
+import {
+  deterministicTurnRequestId,
+  deterministicWindowRequestId,
+} from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
@@ -81,17 +84,6 @@ function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: signal.reason });
   }
-}
-
-function deterministicRequestId(key: string): string {
-  const hex = crypto.createHash('sha256').update(key).digest('hex');
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    `4${hex.slice(13, 16)}`,
-    `8${hex.slice(17, 20)}`,
-    hex.slice(20, 32),
-  ].join('-');
 }
 
 function modelInfo(
@@ -405,19 +397,17 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         : sessionId;
       // Turn numbers are local to the executing session. Two delegated tasks can
       // share a billing row without their independent first turns colliding.
-      const group =
-        turn !== undefined
-          ? ['turn', sessionId, turn]
-          : mergeable && mergeMode === 'window' && mergeWindowMs > 0
-            ? ['window', mergeWindowMs, Math.floor(Date.now() / mergeWindowMs)]
-            : undefined;
-      const normalized = normalizeDesktopSessionUuid(billingSessionId);
       const mergeRequestId =
-        group && normalized
-          ? deterministicRequestId(
-              JSON.stringify(['dsh-qwenwork', runtime.siteId, normalized, ...group]),
-            )
-          : undefined;
+        turn !== undefined
+          ? deterministicTurnRequestId(runtime.siteId, billingSessionId, sessionId, turn)
+          : mergeable && mergeMode === 'window' && mergeWindowMs > 0
+            ? deterministicWindowRequestId(
+                runtime.siteId,
+                billingSessionId,
+                mergeWindowMs,
+                Math.floor(Date.now() / mergeWindowMs),
+              )
+            : undefined;
       startedAt = Date.now();
       const { response, requestId, events } = await runtime.openModelStream({
         protocol: effectiveProtocol,

@@ -211,11 +211,12 @@ export interface LoginStartResponse {
 }
 
 /**
+ * - `exact`: matched directly by deterministic `x-mm-client-request-id` (`turn_id`)
  * - `span`: matched by turn `[startedAt, endedAt]` window
  * - `index`: no span; complete 1:1 ledger aligned by order (approximate)
  * - `none`: cannot safely attribute this turn; only session totals may be shown
  */
-export type TurnBillingMatch = 'span' | 'index' | 'none';
+export type TurnBillingMatch = 'exact' | 'span' | 'index' | 'none';
 
 export interface TurnBillingResponse {
   readonly ok: true;

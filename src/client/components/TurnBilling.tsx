@@ -127,7 +127,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
 
   const unavailable = data.match === 'none' && data.session.rows === 0;
   const unattributed = data.match === 'none' && data.session.rows > 0;
-  const estimated = data.match !== 'span';
+  const estimated = data.match !== 'exact' && data.match !== 'span';
   const hint = tooltipOf(data, t);
   const items: TurnUsageMetric[] = [
     {

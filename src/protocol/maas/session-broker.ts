@@ -71,6 +71,47 @@ export function normalizeDesktopSessionUuid(sessionId: string | undefined): stri
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+/**
+ * Deterministic UUID-v4-shaped request ID (`x-mm-client-request-id`) used to
+ * group MaaS requests into a single QwenWork billing row (`turn_id`).
+ */
+export function deterministicRequestId(key: string): string {
+  const hex = crypto.createHash('sha256').update(key).digest('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
+}
+
+export function deterministicTurnRequestId(
+  siteId: SiteId,
+  billingSessionId: string,
+  sessionId: string,
+  turn: number,
+): string | undefined {
+  const normalized = normalizeDesktopSessionUuid(billingSessionId);
+  if (normalized === undefined) return undefined;
+  return deterministicRequestId(
+    JSON.stringify(['dsh-qwenwork', siteId, normalized, 'turn', sessionId, turn]),
+  );
+}
+
+export function deterministicWindowRequestId(
+  siteId: SiteId,
+  billingSessionId: string,
+  mergeWindowMs: number,
+  bucket: number,
+): string | undefined {
+  const normalized = normalizeDesktopSessionUuid(billingSessionId);
+  if (normalized === undefined) return undefined;
+  return deterministicRequestId(
+    JSON.stringify(['dsh-qwenwork', siteId, normalized, 'window', mergeWindowMs, bucket]),
+  );
+}
+
 function normalizeSessionKey(sessionId: string | undefined): string {
   return normalizeDesktopSessionUuid(sessionId) ?? DEFAULT_SESSION_SCOPE;
 }

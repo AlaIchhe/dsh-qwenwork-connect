@@ -3,6 +3,7 @@ import test from 'node:test';
 import { attributeTurn, readTurnBilling, SiteRuntime } from 'dsh-qwenwork-connect';
 import {
   type BillingLedger,
+  deterministicTurnRequestId,
   fetchBillingLedger,
   normalizeCredential,
   normalizeDesktopSessionUuid,
@@ -514,6 +515,165 @@ test('routes /billing/turn stays silent when billing.perTurn is disabled', async
     assert.equal(payload.error?.code, 'NOT_BILLED');
     assert.equal(payload.error?.retryable, false);
     assert.equal(calls, 0);
+  } finally {
+    cnRuntime.dispose();
+  }
+});
+
+test('attributeTurn and readTurnBilling match deterministic turn_id exactly and block late neighbor leaks', async () => {
+  const sessionId = 'session-c27a1a12-694e-4b95-9dd7-965bb664410e';
+  const turn1Id = deterministicTurnRequestId('cn', sessionId, sessionId, 1);
+  const turn2Id = deterministicTurnRequestId('cn', sessionId, sessionId, 2);
+  // Verified against live qwenwork.cn ledger rows for session-c27a1a12.
+  assert.equal(turn1Id, '67045ca6-abb2-443d-88e0-4ab113fcb44a');
+  assert.equal(turn2Id, 'c4e4daf4-4655-491d-8cb9-2afe87505aaf');
+
+  const reviewBillingId = `dsh-qwenwork-subagent:${JSON.stringify([sessionId, 'auto-review'])}`;
+  const reviewTurn1Id = deterministicTurnRequestId('cn', reviewBillingId, sessionId, 1)!;
+
+  const row = (turnId: string, at: number, amount: number, transactions = 1) => ({
+    turnId,
+    turnTime: new Date(at).toISOString(),
+    epochMs: at,
+    amount,
+    transactions,
+  });
+
+  // 1. Exact turn_id succeeds even when settlement timestamp drifts past SLACK_AFTER_MS and spans are absent.
+  const exactNoSpan = attributeTurn({
+    turn: 1,
+    spans: [],
+    self: {
+      billingSessionId: sessionId,
+      sessionAmount: -10.0872,
+      pages: 1,
+      truncated: false,
+      rows: [row(turn2Id!, T0 + min(50), -4.1467, 16), row(turn1Id!, T0 + min(20), -5.9405, 31)],
+    },
+    subtasks: [
+      {
+        billingSessionId: reviewBillingId,
+        sessionAmount: -0.25,
+        pages: 1,
+        truncated: false,
+        rows: [row(reviewTurn1Id, T0 + min(22), -0.25, 1)],
+      },
+    ],
+    mergeMode: 'turn',
+    expectedTurnId: turn1Id,
+    expectedSubtaskTurnIds: new Set([reviewTurn1Id]),
+    now: T0 + min(60),
+  });
+  assert.equal(exactNoSpan.match, 'exact');
+  assert.equal(Number(exactNoSpan.credits.toFixed(4)), 6.1905);
+  assert.equal(exactNoSpan.transactions, 32);
+  assert.equal(exactNoSpan.settling, false);
+
+  // 2. When span is present, exact self row also folds delegated subagent rows inside the span without double-counting exact subtask rows.
+  const delegatedRow = row('subagent-own-turn-id', T0 + 12_000, -1.2, 2);
+  const exactWithSpan = attributeTurn({
+    turn: 1,
+    spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 30_000 }],
+    self: {
+      billingSessionId: sessionId,
+      sessionAmount: -5.9405,
+      pages: 1,
+      truncated: false,
+      rows: [row(turn1Id!, T0 + min(10), -5.9405, 31)],
+    },
+    subtasks: [
+      {
+        billingSessionId: reviewBillingId,
+        sessionAmount: -0.25,
+        pages: 1,
+        truncated: false,
+        rows: [row(reviewTurn1Id, T0 + 20_000, -0.25, 1)],
+      },
+      {
+        billingSessionId: 'subagent-group',
+        sessionAmount: -1.2,
+        pages: 1,
+        truncated: false,
+        rows: [delegatedRow],
+      },
+    ],
+    mergeMode: 'turn',
+    expectedTurnId: turn1Id,
+    expectedSubtaskTurnIds: new Set([reviewTurn1Id]),
+    now: T0 + min(15),
+  });
+  assert.equal(exactWithSpan.match, 'exact');
+  assert.equal(Number(exactWithSpan.credits.toFixed(4)), 7.3905);
+  assert.equal(exactWithSpan.transactions, 34);
+
+  // 3. Free/unsettled turn 2 falls back to span and excludes late-settling turn 1 row via otherTurnIds.
+  const turn2Free = attributeTurn({
+    turn: 2,
+    spans: [
+      { turn: 1, startedAt: T0, endedAt: T0 + 20_000 },
+      { turn: 2, startedAt: T0 + 25_000, endedAt: T0 + 40_000 },
+    ],
+    self: {
+      billingSessionId: sessionId,
+      sessionAmount: -5.9405,
+      pages: 1,
+      truncated: false,
+      // Turn 1 settled late inside turn 2's window
+      rows: [row(turn1Id!, T0 + 30_000, -5.9405, 31)],
+    },
+    mergeMode: 'turn',
+    expectedTurnId: turn2Id,
+    otherTurnIds: new Set([turn1Id!]),
+    now: T0 + min(10),
+  });
+  assert.equal(turn2Free.match, 'span');
+  assert.equal(turn2Free.credits, 0);
+  assert.equal(turn2Free.transactions, 0);
+
+  // 4. End-to-end readTurnBilling resolves exact match without needing spans.
+  const cnRuntime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async () =>
+      ledgerResponse(
+        [
+          {
+            turn_id: turn2Id,
+            turn_time: new Date(T0 + min(50)).toISOString(),
+            amount: -4.1467,
+            details: [{ transaction_count: 16 }],
+          },
+          {
+            turn_id: turn1Id,
+            turn_time: new Date(T0 + 54_000).toISOString(),
+            amount: -5.9405,
+            details: [{ transaction_count: 31 }],
+          },
+        ],
+        { sessionAmount: -10.0872 },
+      ),
+  });
+  try {
+    const res = await readTurnBilling(
+      {
+        runtimes: new Map([['cn', cnRuntime]]),
+        billingIds: () => ({ siteId: 'cn', root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          spans: [],
+          turnCount: 2,
+          turnSites: new Map([
+            [1, ['cn']],
+            [2, ['cn']],
+          ]),
+        }),
+      },
+      { sessionId, turn: 1 },
+    );
+    assert.equal(res.match, 'exact');
+    assert.equal(Number(res.credits.toFixed(4)), 5.9405);
+    assert.equal(res.transactions, 31);
+    assert.equal(Number(res.session.credits.toFixed(4)), 10.0872);
   } finally {
     cnRuntime.dispose();
   }

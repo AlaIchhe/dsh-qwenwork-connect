@@ -2,7 +2,8 @@
  * QwenWork per-session credit ledger (web-parity account API on the site origin):
  * - GET {siteOrigin}/user/billings/sessions/{sessionUuid}?page_size&cursor
  *
- * Rows arrive newest-first with vendor-issued `turn_id` and `turn_time` timestamps.
+ * Rows arrive newest-first with `turn_id` (matching the request's `x-mm-client-request-id`)
+ * and `turn_time` timestamps.
  * Amounts use the ledger sign convention (negative = spent).
  *
  * Verified live against qwenwork.cn only; qwenwork.ai shares the preset path but

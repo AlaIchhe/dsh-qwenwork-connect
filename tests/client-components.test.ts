@@ -1068,6 +1068,18 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
           expectText: /Requests:\s*0.*Credits:\s*0\.00.*Session total:\s*0\.00/,
         },
         {
+          sessionId: 's-exact',
+          reply: {
+            ...billingReply,
+            sessionId: 's-exact',
+            match: 'exact',
+            credits: 5.94,
+            transactions: 31,
+            session: { credits: 10.09, rows: 2 },
+          },
+          expectText: /Requests:\s*31.*Credits:\s*5\.94(?!~).*Session total:\s*10\.09/,
+        },
+        {
           sessionId: 's-paid',
           reply: {
             ...billingReply,

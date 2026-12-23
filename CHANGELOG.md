@@ -2,6 +2,20 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.4.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.1...v3.4.2)
+
+### 协议适配与优化
+
+- **同步 QwenWork `2.9.1-26122201` 客户端指纹**：更新网关请求头中的版本与构建号（`X-QwenWork-Version` / `X-QwenWork-Release-Version` / `X-QwenWork-Build`），并同步包描述与多语言文案。
+- **基于确定性 `x-mm-client-request-id` 的精确轮次计费归因**：
+  - 统一导出 `deterministicRequestId` / `deterministicTurnRequestId` / `deterministicWindowRequestId`，由请求发送端与账单归因端共用同一计算口径；
+  - `TurnBillingMatch` 置信度阶梯升级为 `exact > span > index > none`：`turn` 模式下优先按主会话及共享轮次子任务（如 `auto-review`）的确定性 `turn_id` 直接命中，同时无重复折叠时间窗内的委派子智能体行，即使缺少 `spans` 或结算时间漂移超窗仍可精确归因；
+  - 回退 `span` 时按邻轮确定性 `turn_id` 剔除延迟落账的相邻轮次行，防止免费或未结算轮次被邻轮污染；客户端将 `match: 'exact'` 按精确值展示。
+
+### 工程与测试
+
+- 补充 `2.9.1-26122201` 指纹头断言、确定性 `turn_id` 精确归因与延迟邻轮防串行、以及 `TurnBillingBadge` 的 `exact` 展示单测（147/147 通过）。
+
 ## [v3.4.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.0...v3.4.1)
 
 ### 修复
