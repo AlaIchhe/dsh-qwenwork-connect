@@ -12,6 +12,10 @@ import { QwenError, QwenErrorCode } from '../errors.js';
 import { asNonEmptyString, normalizeTimestampIso, numericTimestampMs } from '../http.js';
 
 export const CREDENTIAL_SCHEMA_VERSION = 3;
+export const CREDENTIAL_VAULT_SCHEMA_VERSION = 4;
+
+const ACCOUNT_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const MAX_ACCOUNT_ALIAS_CODE_POINTS = 60;
 
 export type AccountTarget = 'c' | 'biz';
 
@@ -39,6 +43,20 @@ export interface StoredCredential {
   readonly user: CredentialUser;
 }
 
+export interface StoredAccountEntry {
+  readonly id: string;
+  readonly alias?: string;
+  readonly createdAt: number;
+  readonly credential: StoredCredential;
+}
+
+export interface SiteCredentialVault {
+  readonly schemaVersion: typeof CREDENTIAL_VAULT_SCHEMA_VERSION;
+  readonly siteId: SiteId;
+  readonly activeAccountId: string | null;
+  readonly accounts: readonly StoredAccountEntry[];
+}
+
 export interface CredentialStore {
   read(siteId: SiteId): Promise<StoredCredential | undefined>;
   write(siteId: SiteId, credential: StoredCredential): Promise<void>;
@@ -47,6 +65,381 @@ export interface CredentialStore {
     mutate: (current: StoredCredential | undefined) => Promise<StoredCredential | undefined>,
   ): Promise<StoredCredential | undefined>;
   clear(siteId: SiteId): Promise<boolean>;
+}
+
+export interface CredentialVaultStore extends CredentialStore {
+  readVault(siteId: SiteId): Promise<SiteCredentialVault | undefined>;
+  writeVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void>;
+  updateVault(
+    siteId: SiteId,
+    mutate: (current: SiteCredentialVault | undefined) => Promise<SiteCredentialVault | undefined>,
+  ): Promise<SiteCredentialVault | undefined>;
+}
+
+export function isValidAccountId(value: unknown): value is string {
+  return typeof value === 'string' && ACCOUNT_ID_PATTERN.test(value);
+}
+
+export function generateAccountId(): string {
+  return `acc-${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function legacyAccountIdFor(siteId: SiteId, credential: StoredCredential): string {
+  const anchor = credential.user.id ?? credential.token.slice(0, 16);
+  const hash = crypto
+    .createHash('sha256')
+    .update(`legacy-v3:${siteId}:${anchor}`)
+    .digest('hex')
+    .slice(0, 8);
+  return `acc-${hash}`;
+}
+
+export function normalizeAccountAlias(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const withoutControl = Array.from(value, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code <= 0x1f || code === 0x7f ? ' ' : ch;
+  }).join('');
+  const cleaned = withoutControl.replace(/\s+/g, ' ').trim();
+  if (cleaned === '') return undefined;
+  return Array.from(cleaned).slice(0, MAX_ACCOUNT_ALIAS_CODE_POINTS).join('');
+}
+
+export function isCredentialVaultStore(store: CredentialStore): store is CredentialVaultStore {
+  const candidate = store as Partial<CredentialVaultStore>;
+  return (
+    typeof candidate.readVault === 'function' &&
+    typeof candidate.writeVault === 'function' &&
+    typeof candidate.updateVault === 'function'
+  );
+}
+
+export function activeAccountOf(
+  vault: SiteCredentialVault | undefined,
+): StoredAccountEntry | undefined {
+  if (!vault || vault.accounts.length === 0) return undefined;
+  if (vault.activeAccountId !== null) {
+    const matched = vault.accounts.find((entry) => entry.id === vault.activeAccountId);
+    if (matched) return matched;
+  }
+  return vault.accounts[0];
+}
+
+export function findAccountInVault(
+  vault: SiteCredentialVault | undefined,
+  selector?: string,
+): StoredAccountEntry | undefined {
+  if (!vault || vault.accounts.length === 0) return undefined;
+  const trimmed = selector?.trim();
+  if (!trimmed) return activeAccountOf(vault);
+  const byId = vault.accounts.find((entry) => entry.id === trimmed);
+  if (byId) return byId;
+  const lowered = trimmed.toLowerCase();
+  return vault.accounts.find((entry) => entry.alias?.toLowerCase() === lowered);
+}
+
+export function matchAccountByIdentity(
+  accounts: readonly StoredAccountEntry[],
+  credential: StoredCredential,
+  siteId: SiteId,
+): StoredAccountEntry | undefined {
+  const userId = credential.user.id;
+  if (userId === null) return undefined;
+  const origin = resolveGatewayOrigin(credential, siteId);
+  return accounts.find(
+    (entry) =>
+      entry.credential.user.id === userId &&
+      resolveGatewayOrigin(entry.credential, siteId) === origin,
+  );
+}
+
+export function singleCredentialVault(
+  siteId: SiteId,
+  credential: StoredCredential,
+  opts: { readonly id?: string; readonly alias?: string; readonly createdAt?: number } = {},
+): SiteCredentialVault {
+  const id =
+    opts.id && isValidAccountId(opts.id) ? opts.id : legacyAccountIdFor(siteId, credential);
+  const alias = normalizeAccountAlias(opts.alias);
+  return {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId,
+    activeAccountId: id,
+    accounts: [
+      {
+        id,
+        ...(alias !== undefined ? { alias } : {}),
+        createdAt: opts.createdAt ?? Date.now(),
+        credential,
+      },
+    ],
+  };
+}
+
+export function normalizeSiteVault(raw: unknown, siteId: SiteId): SiteCredentialVault {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '凭据内容不是合法对象。');
+  }
+  const rec = raw as Record<string, unknown>;
+  const isVaultShape =
+    rec.schemaVersion === CREDENTIAL_VAULT_SCHEMA_VERSION || Array.isArray(rec.accounts);
+  if (!isVaultShape) {
+    const legacy = normalizeCredential(raw, siteId);
+    return singleCredentialVault(siteId, legacy, { createdAt: 0 });
+  }
+  if (!Array.isArray(rec.accounts)) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '多账号凭据缺少 accounts 数组。');
+  }
+
+  const seen = new Set<string>();
+  const accounts: StoredAccountEntry[] = [];
+  for (const row of rec.accounts) {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) {
+      throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '多账号凭据包含非法条目。');
+    }
+    const item = row as Record<string, unknown>;
+    const credential = normalizeCredential(item.credential, siteId);
+    const id = isValidAccountId(item.id) ? item.id : legacyAccountIdFor(siteId, credential);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const alias = normalizeAccountAlias(item.alias);
+    const createdAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : 0;
+    accounts.push({
+      id,
+      ...(alias !== undefined ? { alias } : {}),
+      createdAt,
+      credential,
+    });
+  }
+
+  const rawActive = typeof rec.activeAccountId === 'string' ? rec.activeAccountId : null;
+  const activeAccountId =
+    rawActive !== null && accounts.some((entry) => entry.id === rawActive)
+      ? rawActive
+      : (accounts[0]?.id ?? null);
+
+  return {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId,
+    activeAccountId,
+    accounts,
+  };
+}
+
+export function upsertAccountInVault(
+  current: SiteCredentialVault | undefined,
+  siteId: SiteId,
+  credential: StoredCredential,
+  opts: {
+    readonly mode?: 'add' | 'relogin';
+    readonly targetAccountId?: string;
+    readonly alias?: string;
+    readonly activate?: boolean;
+    readonly now?: number;
+  } = {},
+): { readonly vault: SiteCredentialVault; readonly entry: StoredAccountEntry } {
+  const mode = opts.mode ?? 'add';
+  const now = opts.now ?? Date.now();
+  const existing = current?.accounts ?? [];
+  const nextAlias = normalizeAccountAlias(opts.alias);
+
+  let target: StoredAccountEntry | undefined;
+  if (mode === 'relogin') {
+    if (!opts.targetAccountId || !isValidAccountId(opts.targetAccountId)) {
+      throw new QwenError(QwenErrorCode.API_ERROR, '重新登录必须指定有效的目标账号 ID。');
+    }
+    target = existing.find((entry) => entry.id === opts.targetAccountId);
+    if (!target) {
+      throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
+    }
+  } else {
+    target = matchAccountByIdentity(existing, credential, siteId);
+  }
+
+  const duplicate = matchAccountByIdentity(existing, credential, siteId);
+  const accounts: StoredAccountEntry[] = [];
+  let savedEntry: StoredAccountEntry;
+
+  if (target) {
+    const resolvedAlias = nextAlias ?? target.alias ?? duplicate?.alias;
+    savedEntry = {
+      id: target.id,
+      ...(resolvedAlias !== undefined ? { alias: resolvedAlias } : {}),
+      createdAt: target.createdAt || now,
+      credential,
+    };
+    for (const row of existing) {
+      if (row.id === target.id) {
+        accounts.push(savedEntry);
+      } else if (duplicate && duplicate.id !== target.id && row.id === duplicate.id) {
+      } else {
+        accounts.push(row);
+      }
+    }
+  } else {
+    let id = generateAccountId();
+    while (existing.some((row) => row.id === id)) {
+      id = generateAccountId();
+    }
+    savedEntry = {
+      id,
+      ...(nextAlias !== undefined ? { alias: nextAlias } : {}),
+      createdAt: now,
+      credential,
+    };
+    accounts.push(...existing, savedEntry);
+  }
+
+  const currentActive =
+    current?.activeAccountId && accounts.some((row) => row.id === current.activeAccountId)
+      ? current.activeAccountId
+      : null;
+  const shouldActivate = opts.activate ?? (mode === 'add' || currentActive === null);
+  const activeAccountId = shouldActivate ? savedEntry.id : (currentActive ?? savedEntry.id);
+
+  return {
+    vault: {
+      schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+      siteId,
+      activeAccountId,
+      accounts,
+    },
+    entry: savedEntry,
+  };
+}
+
+export function activateAccountInVault(
+  current: SiteCredentialVault | undefined,
+  accountId: string,
+): SiteCredentialVault {
+  if (!current?.accounts.some((entry) => entry.id === accountId)) {
+    throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
+  }
+  return {
+    ...current,
+    activeAccountId: accountId,
+  };
+}
+
+export function renameAccountInVault(
+  current: SiteCredentialVault | undefined,
+  accountId: string,
+  alias: string | undefined,
+): { readonly vault: SiteCredentialVault; readonly entry: StoredAccountEntry } {
+  if (!current?.accounts.some((entry) => entry.id === accountId)) {
+    throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
+  }
+  const normalized = normalizeAccountAlias(alias);
+  let updated: StoredAccountEntry | undefined;
+  const accounts = current.accounts.map((entry) => {
+    if (entry.id !== accountId) return entry;
+    updated = {
+      id: entry.id,
+      ...(normalized !== undefined ? { alias: normalized } : {}),
+      createdAt: entry.createdAt,
+      credential: entry.credential,
+    };
+    return updated;
+  });
+  return {
+    vault: { ...current, accounts },
+    entry: updated!,
+  };
+}
+
+export function removeAccountInVault(
+  current: SiteCredentialVault | undefined,
+  accountId?: string,
+): {
+  readonly vault: SiteCredentialVault | undefined;
+  readonly removedId: string | null;
+  readonly removed: boolean;
+} {
+  if (!current || current.accounts.length === 0) {
+    return { vault: current, removedId: null, removed: false };
+  }
+  const targetId = accountId ?? activeAccountOf(current)?.id ?? null;
+  if (!targetId || !current.accounts.some((entry) => entry.id === targetId)) {
+    return { vault: current, removedId: null, removed: false };
+  }
+  const remaining = current.accounts.filter((entry) => entry.id !== targetId);
+  if (remaining.length === 0) {
+    return {
+      vault: {
+        schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+        siteId: current.siteId,
+        activeAccountId: null,
+        accounts: [],
+      },
+      removedId: targetId,
+      removed: true,
+    };
+  }
+  const nextActive =
+    current.activeAccountId !== null &&
+    current.activeAccountId !== targetId &&
+    remaining.some((entry) => entry.id === current.activeAccountId)
+      ? current.activeAccountId
+      : remaining[0]!.id;
+  return {
+    vault: {
+      ...current,
+      activeAccountId: nextActive,
+      accounts: remaining,
+    },
+    removedId: targetId,
+    removed: true,
+  };
+}
+
+export function asCredentialVaultStore(store: CredentialStore): CredentialVaultStore {
+  if (isCredentialVaultStore(store)) return store;
+  return {
+    read: (siteId) => store.read(siteId),
+    write: (siteId, credential) => store.write(siteId, credential),
+    update: (siteId, mutate) => store.update(siteId, mutate),
+    clear: (siteId) => store.clear(siteId),
+    async readVault(siteId) {
+      const cred = await store.read(siteId);
+      return cred ? singleCredentialVault(siteId, cred, { createdAt: 0 }) : undefined;
+    },
+    async writeVault(siteId, vault) {
+      const active = activeAccountOf(vault);
+      if (!active) {
+        await store.clear(siteId);
+        return;
+      }
+      await store.write(siteId, active.credential);
+    },
+    async updateVault(siteId, mutate) {
+      let nextVault: SiteCredentialVault | undefined;
+      let cleared = false;
+      const updated = await store.update(siteId, async (current) => {
+        const currentVault = current
+          ? singleCredentialVault(siteId, current, { createdAt: 0 })
+          : undefined;
+        const mutated = await mutate(currentVault);
+        if (mutated === undefined) {
+          nextVault = currentVault;
+          return undefined;
+        }
+        nextVault = mutated;
+        const active = activeAccountOf(mutated);
+        if (!active) {
+          cleared = true;
+          return undefined;
+        }
+        return active.credential;
+      });
+      if (cleared) {
+        await store.clear(siteId);
+        return nextVault;
+      }
+      if (nextVault !== undefined) return nextVault;
+      return updated ? singleCredentialVault(siteId, updated, { createdAt: 0 }) : undefined;
+    },
+  };
 }
 
 const DEFAULT_MIN_REFRESH_SKEW_MS = 60_000;
@@ -242,7 +635,7 @@ export interface FileCredentialStoreOptions {
   readonly pathForSite?: (siteId: SiteId) => string;
 }
 
-export class FileCredentialStore implements CredentialStore {
+export class FileCredentialStore implements CredentialVaultStore {
   private readonly pathForSite: (siteId: SiteId) => string;
   private readonly queues = new Map<string, Promise<unknown>>();
 
@@ -250,7 +643,7 @@ export class FileCredentialStore implements CredentialStore {
     this.pathForSite = options.pathForSite ?? ((siteId) => resolveSiteCredentialPath(siteId));
   }
 
-  async read(siteId: SiteId): Promise<StoredCredential | undefined> {
+  async readVault(siteId: SiteId): Promise<SiteCredentialVault | undefined> {
     const filePath = this.pathForSite(siteId);
     let raw: string;
     try {
@@ -267,26 +660,83 @@ export class FileCredentialStore implements CredentialStore {
         cause: error,
       });
     }
-    return normalizeCredential(parsed, siteId);
+    const vault = normalizeSiteVault(parsed, siteId);
+    return vault.accounts.length > 0 ? vault : undefined;
+  }
+
+  async writeVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void> {
+    await this.runSerialized(siteId, async () => {
+      const filePath = this.pathForSite(siteId);
+      if (vault.accounts.length === 0) {
+        try {
+          await fs.unlink(filePath);
+        } catch (error) {
+          if (!isEnoent(error)) throw error;
+        }
+        return;
+      }
+      await writeFileAtomic(filePath, `${JSON.stringify(vault, null, 2)}\n`);
+    });
+  }
+
+  async updateVault(
+    siteId: SiteId,
+    mutate: (current: SiteCredentialVault | undefined) => Promise<SiteCredentialVault | undefined>,
+  ): Promise<SiteCredentialVault | undefined> {
+    return this.runSerialized(siteId, async () => {
+      const current = await this.readVault(siteId);
+      const next = await mutate(current);
+      if (next === undefined) return current;
+      const filePath = this.pathForSite(siteId);
+      if (next.accounts.length === 0) {
+        try {
+          await fs.unlink(filePath);
+        } catch (error) {
+          if (!isEnoent(error)) throw error;
+        }
+        return undefined;
+      }
+      await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+      return next;
+    });
+  }
+
+  async read(siteId: SiteId): Promise<StoredCredential | undefined> {
+    const vault = await this.readVault(siteId);
+    return activeAccountOf(vault)?.credential;
   }
 
   async write(siteId: SiteId, credential: StoredCredential): Promise<void> {
-    await this.runSerialized(siteId, () =>
-      writeFileAtomic(this.pathForSite(siteId), `${JSON.stringify(credential, null, 2)}\n`),
-    );
+    await this.updateVault(siteId, async (current) => {
+      if (!current || current.accounts.length === 0) {
+        return singleCredentialVault(siteId, credential);
+      }
+      return upsertAccountInVault(current, siteId, credential, {
+        mode: 'add',
+        activate: true,
+      }).vault;
+    });
   }
 
   async update(
     siteId: SiteId,
     mutate: (current: StoredCredential | undefined) => Promise<StoredCredential | undefined>,
   ): Promise<StoredCredential | undefined> {
-    return this.runSerialized(siteId, async () => {
-      const current = await this.read(siteId);
-      const next = await mutate(current);
-      if (next === undefined) return current;
-      await writeFileAtomic(this.pathForSite(siteId), `${JSON.stringify(next, null, 2)}\n`);
-      return next;
+    const updated = await this.updateVault(siteId, async (current) => {
+      const active = activeAccountOf(current);
+      const next = await mutate(active?.credential);
+      if (next === undefined) return undefined;
+      if (!current || !active) {
+        return singleCredentialVault(siteId, next);
+      }
+      return {
+        ...current,
+        accounts: current.accounts.map((entry) =>
+          entry.id === active.id ? { ...entry, credential: next } : entry,
+        ),
+      };
     });
+    return activeAccountOf(updated)?.credential;
   }
 
   async clear(siteId: SiteId): Promise<boolean> {

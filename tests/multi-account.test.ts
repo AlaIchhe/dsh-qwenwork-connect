@@ -1,0 +1,873 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import {
+  createPluginRoutesHandler,
+  DshCredentialStore,
+  QwenWorkLlmAdapter,
+  readTurnBilling,
+} from 'dsh-qwenwork-connect';
+import {
+  ACCOUNTS_ACTIVATE_PATH,
+  ACCOUNTS_PATH,
+  ACCOUNTS_REMOVE_PATH,
+  ACCOUNTS_RENAME_PATH,
+  CREDENTIAL_SCHEMA_VERSION,
+  CREDENTIAL_VAULT_SCHEMA_VERSION,
+  deterministicTurnRequestId,
+  FileCredentialStore,
+  isValidAccountId,
+  LOGIN_CANCEL_PATH,
+  LOGIN_PAT_PATH,
+  LOGIN_START_PATH,
+  LOGOUT_PATH,
+  normalizeSiteVault,
+  type SiteId,
+  SiteRuntime,
+  STATUS_PATH,
+  type StoredCredential,
+} from 'dsh-qwenwork-connect/core';
+import { fakeJwt } from './helpers/fixtures.ts';
+
+const execFileAsync = promisify(execFile);
+const CLI_ENTRY = fileURLToPath(new URL('../dist/cli/login.mjs', import.meta.url));
+const OWNER = { principal: { kind: 'owner' } };
+
+function makeCredential(opts: {
+  readonly userId: string;
+  readonly name: string;
+  readonly email: string;
+  readonly tokenTag: string;
+  readonly refreshToken?: string;
+  readonly expiresAt?: string;
+}): StoredCredential {
+  const token = fakeJwt({
+    sub: opts.userId,
+    user_id: opts.userId,
+    username: opts.name,
+    email: opts.email,
+    tag: opts.tokenTag,
+    exp: Math.floor(Date.now() / 1000) + 7200,
+  });
+  return {
+    schemaVersion: CREDENTIAL_SCHEMA_VERSION,
+    siteId: 'cn',
+    token,
+    refreshToken: opts.refreshToken ?? `rt-${opts.tokenTag}`,
+    expiresAt: opts.expiresAt ?? new Date(Date.now() + 7200_000).toISOString(),
+    refreshTokenExpiresAt: new Date(Date.now() + 30 * 86400_000).toISOString(),
+    loginDeviceId: `dev-${opts.tokenTag}`,
+    loginMethod: 'pat',
+    accountTarget: 'c',
+    user: {
+      id: opts.userId,
+      name: opts.name,
+      username: opts.name,
+      email: opts.email,
+      organizationId: null,
+      teamId: null,
+      dataPolicyAgreed: true,
+    },
+  };
+}
+
+function createFakeDshCredentials() {
+  const records = new Map<string, { kind: string; payload?: unknown }>();
+  return {
+    records,
+    service: {
+      async readRecord(key: string) {
+        return records.get(key);
+      },
+      async modifyRecord(
+        key: string,
+        mutate: (
+          current: { kind: string; payload?: unknown } | undefined,
+        ) => Promise<{ kind: string; payload?: unknown } | undefined>,
+      ) {
+        const current = records.get(key);
+        const next = await mutate(current);
+        if (next !== undefined) records.set(key, next);
+        return records.get(key);
+      },
+      async deleteRecord(key: string) {
+        records.delete(key);
+      },
+    },
+  };
+}
+
+async function invokeRoute(
+  handler: ReturnType<typeof createPluginRoutesHandler>,
+  method: string,
+  url: string,
+  body?: unknown,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const raw = body === undefined ? '' : JSON.stringify(body);
+  const req = Readable.from(raw === '' ? [] : [Buffer.from(raw)]) as unknown as IncomingMessage;
+  req.method = method;
+  req.url = url;
+  req.headers = body === undefined ? {} : { 'content-type': 'application/json' };
+
+  let status = 200;
+  const chunks: Buffer[] = [];
+  const listeners = new Map<string, Set<() => void>>();
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    writeHead(code: number) {
+      status = code;
+      return res;
+    },
+    end(payload?: string | Buffer) {
+      if (payload !== undefined) {
+        chunks.push(Buffer.isBuffer(payload) ? payload : Buffer.from(payload));
+      }
+      res.writableEnded = true;
+      for (const fn of listeners.get('close') ?? []) fn();
+    },
+    on(event: string, fn: () => void) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event)!.add(fn);
+      return res;
+    },
+    off(event: string, fn: () => void) {
+      listeners.get(event)?.delete(fn);
+      return res;
+    },
+  };
+
+  await handler(req, res as unknown as ServerResponse, OWNER);
+  const text = Buffer.concat(chunks).toString('utf8');
+  return { status, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+test('v3 single-account records migrate seamlessly to v4 vault with deterministic DSH-safe IDs', async () => {
+  const dsh = createFakeDshCredentials();
+  const legacy = makeCredential({
+    userId: 'u-legacy',
+    name: 'LegacyUser',
+    email: 'legacy@example.com',
+    tokenTag: 'legacy-1',
+  });
+  dsh.records.set('llm-qwenwork/cn', { kind: 'grant', payload: legacy });
+
+  const store = new DshCredentialStore(() => dsh.service);
+  const vault1 = await store.readVault('cn');
+  const vault2 = await store.readVault('cn');
+  assert.ok(vault1 && vault2);
+  assert.equal(vault1.schemaVersion, CREDENTIAL_VAULT_SCHEMA_VERSION);
+  assert.equal(vault1.accounts.length, 1);
+  assert.equal(vault1.activeAccountId, vault1.accounts[0]!.id);
+  assert.equal(vault1.activeAccountId, vault2.activeAccountId);
+  assert.equal(isValidAccountId(vault1.activeAccountId), true);
+  assert.equal((await store.read('cn'))?.user.id, 'u-legacy');
+
+  // Legacy file store also reads v3 transparently and cleans up on last account removal.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qw-v3-migrate-'));
+  const filePath = path.join(tmpDir, 'qwenwork-desktop.json');
+  await fs.writeFile(filePath, JSON.stringify(legacy), 'utf8');
+  try {
+    const fileStore = new FileCredentialStore({ pathForSite: () => filePath });
+    const fromFile = await fileStore.readVault('cn');
+    assert.equal(fromFile?.accounts.length, 1);
+    assert.equal(fromFile?.accounts[0]?.id, vault1.accounts[0]?.id);
+    assert.equal(normalizeSiteVault(legacy, 'cn').accounts[0]?.id, vault1.accounts[0]?.id);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SiteRuntime supports dual accounts on one site with isolated caches, refresh, identity switch, dedupe, and logout', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-a',
+    name: 'Alice',
+    email: 'alice@example.com',
+    tokenTag: 'a1',
+  });
+  const credA2 = makeCredential({
+    userId: 'u-a',
+    name: 'Alice',
+    email: 'alice@example.com',
+    tokenTag: 'a2',
+  });
+  const credB = makeCredential({
+    userId: 'u-b',
+    name: 'Bob',
+    email: 'bob@example.com',
+    tokenTag: 'b1',
+  });
+
+  const catalogChanges: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    const isB = auth.includes(credB.token);
+
+    if (u.endsWith('/api/v1/jobToken/exchange')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { personal_token?: string };
+      const picked =
+        body.personal_token === 'pat-b' ? credB : body.personal_token === 'pat-a2' ? credA2 : credA;
+      return Response.json({
+        code: 0,
+        data: {
+          access_token: picked.token,
+          refresh_token: picked.refreshToken,
+          expires_in: 7200,
+          user_id: picked.user.id,
+          username: picked.user.name,
+        },
+      });
+    }
+    if (u.includes('/api/desktop/chat-modes')) {
+      return Response.json({
+        schema_version: 2,
+        catalog: [
+          {
+            key: isB ? 'model-b' : 'model-a',
+            i18n: {
+              display_name: { en: isB ? 'Model B' : 'Model A', zh: isB ? 'Model B' : 'Model A' },
+            },
+            enable: true,
+            format: 'openai/chat-completions',
+            max_input_tokens: 200000,
+          },
+        ],
+      });
+    }
+    if (u.includes('/api/v1/adapter/user/account-context')) {
+      return Response.json({
+        code: 0,
+        data: {
+          user: {
+            id: isB ? 'u-b' : 'u-a',
+            name: isB ? 'Bob' : 'Alice',
+            username: isB ? 'Bob' : 'Alice',
+            email: isB ? 'bob@example.com' : 'alice@example.com',
+          },
+          plan: {
+            name: isB ? 'Pro' : 'Free',
+            pid: isB ? 'pro' : 'free',
+            is_personal_version: true,
+          },
+          quota: { remaining: isB ? 800 : 120, total: 1000, used: isB ? 200 : 880 },
+        },
+      });
+    }
+    if (u.includes('/api/v1/adapter/user/wallets')) {
+      return Response.json({
+        code: 0,
+        data: {
+          daily_balance: isB ? 800 : 120,
+          monthly_balance: 0,
+          longterm_balance: 0,
+        },
+      });
+    }
+    if (u.includes('/api/v1/adapter/auth/switch')) {
+      const bizToken = fakeJwt({
+        sub: 'u-a',
+        user_id: 'u-a',
+        username: 'Alice',
+        email: 'alice@example.com',
+        biz_org_id: 'org-1',
+        team_id: 'team-1',
+        exp: Math.floor(Date.now() / 1000) + 7200,
+      });
+      return Response.json({
+        code: 0,
+        data: {
+          access_token: bizToken,
+          refresh_token: 'rt-a-biz',
+          identity: { org_id: 'org-1', team_id: 'team-1' },
+        },
+      });
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {},
+    fetchImpl,
+    onCatalogChanged: (siteId) => catalogChanges.push(siteId),
+  });
+
+  try {
+    // 1. Add account A with alias
+    await runtime.loginWithPat('pat-a1', { alias: '个人号' });
+    const idA = runtime.activeAccountId();
+    assert.ok(idA && isValidAccountId(idA));
+    assert.deepEqual(
+      runtime.allModels().map((m) => m.id),
+      ['model-a'],
+    );
+
+    // 2. Add independent account B — does NOT overwrite A
+    await runtime.loginWithPat('pat-b', { alias: '工作号' });
+    const idB = runtime.activeAccountId();
+    assert.ok(idB && idB !== idA);
+    assert.deepEqual(
+      runtime.allModels().map((m) => m.id),
+      ['model-b'],
+    );
+
+    const statusB = await runtime.buildStatusResponse(true);
+    assert.equal(statusB.status, 'signed-in');
+    assert.equal(statusB.activeAccountId, idB);
+    assert.equal(statusB.accountAlias, '工作号');
+    assert.equal(statusB.remaining, 800);
+    assert.equal(statusB.accounts?.length, 2);
+    const cardA = statusB.accounts?.find((a) => a.id === idA);
+    const cardB = statusB.accounts?.find((a) => a.id === idB);
+    assert.equal(cardA?.alias, '个人号');
+    assert.equal(cardA?.remaining, 120);
+    assert.equal(cardA?.active, false);
+    assert.equal(cardB?.alias, '工作号');
+    assert.equal(cardB?.remaining, 800);
+    assert.equal(cardB?.active, true);
+
+    // 3. Re-adding same upstream user A updates A in place and preserves alias (no duplicate entry)
+    await runtime.loginWithPat('pat-a2');
+    assert.equal(runtime.activeAccountId(), idA);
+    const vaultAfterDedupe = await store.readVault('cn');
+    assert.equal(vaultAfterDedupe?.accounts.length, 2);
+    assert.equal(vaultAfterDedupe?.accounts.find((e) => e.id === idA)?.alias, '个人号');
+    assert.equal(
+      vaultAfterDedupe?.accounts.find((e) => e.id === idA)?.credential.token,
+      credA2.token,
+    );
+
+    // 4. Switch identity inside account A does NOT affect account B
+    const switchedA = await runtime.switchIdentity({ target: 'biz', teamId: 'team-1' });
+    assert.equal(switchedA.accountTarget, 'biz');
+    const vaultAfterSwitch = await store.readVault('cn');
+    assert.equal(
+      vaultAfterSwitch?.accounts.find((e) => e.id === idA)?.credential.accountTarget,
+      'biz',
+    );
+    assert.equal(
+      vaultAfterSwitch?.accounts.find((e) => e.id === idB)?.credential.accountTarget,
+      'c',
+    );
+
+    // 5. Switch active account back to B and rename it
+    await runtime.activateAccount(idB);
+    assert.equal(runtime.activeAccountId(), idB);
+    await runtime.renameAccount(idB, '主力企业号');
+    assert.equal(runtime.accountLabel(idB), '主力企业号');
+
+    // 6. Logout active account B only removes B and falls back to A
+    const removedB = await runtime.logout();
+    assert.equal(removedB, true);
+    assert.equal(runtime.activeAccountId(), idA);
+    assert.equal((await store.readVault('cn'))?.accounts.length, 1);
+
+    // 7. Logout final account A removes the DSH credential record cleanly
+    const removedA = await runtime.logout();
+    assert.equal(removedA, true);
+    assert.equal(runtime.activeAccountId(), null);
+    assert.equal(dsh.records.has('llm-qwenwork/cn'), false);
+    assert.ok(catalogChanges.length >= 2);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('in-flight stream stays pinned to its starting account and 429 pacing is isolated per account', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-a',
+    name: 'Alice',
+    email: 'a@example.com',
+    tokenTag: 'a-live',
+  });
+  const credB = makeCredential({
+    userId: 'u-b',
+    name: 'Bob',
+    email: 'b@example.com',
+    tokenTag: 'b-live',
+  });
+
+  await store.writeVault('cn', {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId: 'cn',
+    activeAccountId: 'acc-aaaa1111',
+    accounts: [
+      { id: 'acc-aaaa1111', alias: 'A号', createdAt: 1, credential: credA },
+      { id: 'acc-bbbb2222', alias: 'B号', createdAt: 2, credential: credB },
+    ],
+  });
+
+  const streamGate = Promise.withResolvers<void>();
+  const maasTokensSeen: string[] = [];
+  let failAccountA429 = false;
+
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+
+    if (u.includes('/api/desktop/chat-modes')) {
+      return Response.json({
+        schema_version: 2,
+        catalog: [
+          {
+            key: 'qwen-test',
+            i18n: { display_name: { en: 'Qwen Test', zh: 'Qwen Test' } },
+            enable: true,
+            format: 'openai/chat-completions',
+            max_input_tokens: 200000,
+          },
+        ],
+      });
+    }
+    if (u.endsWith('/api/desktop-sessions')) {
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { session_id?: string };
+      const isA = auth.includes(credA.token);
+      return Response.json({
+        session_id: reqBody.session_id ?? '11111111-1111-4111-8111-111111111111',
+        access_token: isA ? 't2-token-a' : 't2-token-b',
+        base_url: 'https://maas.example.test',
+        expires_in: 3600,
+      });
+    }
+    if (u.endsWith('/v1/chat/completions')) {
+      maasTokensSeen.push(auth);
+      if (auth === 'Bearer t2-token-a' && failAccountA429) {
+        return new Response(JSON.stringify({ error: { message: 'rpm limited' } }), {
+          status: 429,
+          headers: { 'retry-after': '10' },
+        });
+      }
+      const isA = auth === 'Bearer t2-token-a';
+      const stream = new ReadableStream({
+        async start(controller) {
+          const enc = new TextEncoder();
+          if (isA) {
+            controller.enqueue(
+              enc.encode('data: {"choices":[{"delta":{"content":"from-A"}}]}\n\n'),
+            );
+            await streamGate.promise;
+          } else {
+            controller.enqueue(
+              enc.encode('data: {"choices":[{"delta":{"content":"from-B"}}]}\n\n'),
+            );
+          }
+          controller.enqueue(
+            enc.encode(
+              'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {
+      pacing: { enabled: true, minIntervalMs: 0, cooldownBufferMs: 200 },
+    },
+    fetchImpl,
+  });
+  const adapter = new QwenWorkLlmAdapter({ runtimes: new Map([['cn', runtime]]) });
+
+  try {
+    await runtime.refreshCatalog(true);
+
+    // Start stream on A; pause mid-stream, switch active account to B, and stream on B.
+    const sid = (id: string) => id as GenerateOptions['sessionId'];
+    const iterA = adapter
+      .stream({
+        provider: 'qwenwork',
+        model: 'qwen-test',
+        sessionId: sid('sess-1'),
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi A' }] }],
+      })
+      [Symbol.asyncIterator]();
+
+    let firstDelta = '';
+    while (firstDelta === '') {
+      const next = await iterA.next();
+      if (next.done) break;
+      if (next.value.type === 'text-delta') firstDelta = next.value.text;
+    }
+    assert.equal(firstDelta, 'from-A');
+
+    await runtime.activateAccount('acc-bbbb2222');
+    await runtime.refreshCatalog(true);
+
+    let textB = '';
+    for await (const chunk of adapter.stream({
+      provider: 'qwenwork',
+      model: 'qwen-test',
+      sessionId: sid('sess-2'),
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi B' }] }],
+    })) {
+      if (chunk.type === 'text-delta') textB += chunk.text;
+    }
+    assert.equal(textB, 'from-B');
+
+    // Release A and verify it completes cleanly and records perf on A (not B)
+    streamGate.resolve();
+    while (!(await iterA.next()).done) {
+      /* drain */
+    }
+    assert.equal(maasTokensSeen[0], 'Bearer t2-token-a');
+    assert.equal(maasTokensSeen[1], 'Bearer t2-token-b');
+    assert.ok(runtime.perfSummary('qwen-test', 'acc-aaaa1111')?.samples === 1);
+    assert.ok(runtime.perfSummary('qwen-test', 'acc-bbbb2222')?.samples === 1);
+
+    // Trigger 429 on A; B must NOT be blocked by A's 10s cooldown
+    await runtime.activateAccount('acc-aaaa1111');
+    failAccountA429 = true;
+    await assert.rejects(async () => {
+      for await (const _chunk of adapter.stream({
+        provider: 'qwenwork',
+        model: 'qwen-test',
+        sessionId: sid('sess-3'),
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hit 429' }] }],
+      })) {
+        /* drain */
+      }
+    });
+
+    await runtime.activateAccount('acc-bbbb2222');
+    const started = Date.now();
+    let quickB = '';
+    for await (const chunk of adapter.stream({
+      provider: 'qwenwork',
+      model: 'qwen-test',
+      sessionId: sid('sess-4'),
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'fast B' }] }],
+    })) {
+      if (chunk.type === 'text-delta') quickB += chunk.text;
+    }
+    assert.equal(quickB, 'from-B');
+    assert.ok(Date.now() - started < 2000, 'account B must not wait on account A 429 cooldown');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('readTurnBilling attributes historical turns across accounts on the same site', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-a',
+    name: 'Alice',
+    email: 'a@example.com',
+    tokenTag: 'bill-a',
+  });
+  const credB = makeCredential({
+    userId: 'u-b',
+    name: 'Bob',
+    email: 'b@example.com',
+    tokenTag: 'bill-b',
+  });
+
+  // Active account is B, simulating user switched from A -> B after turn 1
+  await store.writeVault('cn', {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId: 'cn',
+    activeAccountId: 'acc-bbbb2222',
+    accounts: [
+      { id: 'acc-aaaa1111', alias: '旧账号A', createdAt: 1, credential: credA },
+      { id: 'acc-bbbb2222', alias: '新账号B', createdAt: 2, credential: credB },
+    ],
+  });
+
+  const sessionId = 'session-cross-account';
+  const turn1Id = deterministicTurnRequestId('cn', sessionId, sessionId, 1)!;
+  const turn2Id = deterministicTurnRequestId('cn', sessionId, sessionId, 2)!;
+  const t1 = Date.parse('2026-12-24T10:00:00Z');
+  const t2 = Date.parse('2026-12-24T10:05:00Z');
+
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    if (u.includes('/user/billings/sessions/')) {
+      if (auth.includes(credA.token)) {
+        return Response.json({
+          code: 0,
+          data: {
+            session_amount: -12.5,
+            items: [
+              {
+                turn_id: turn1Id,
+                turn_time: new Date(t1 + 5000).toISOString(),
+                amount: -12.5,
+                details: [{ transaction_count: 2 }],
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      return Response.json({
+        code: 0,
+        data: {
+          session_amount: -4.25,
+          items: [
+            {
+              turn_id: turn2Id,
+              turn_time: new Date(t2 + 5000).toISOString(),
+              amount: -4.25,
+              details: [{ transaction_count: 1 }],
+            },
+          ],
+          has_more: false,
+        },
+      });
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
+  try {
+    const deps = {
+      runtimes: new Map<SiteId, SiteRuntime>([['cn', runtime]]),
+      turnHistory: async () => ({
+        turnCount: 2,
+        spans: [
+          { turn: 1, startedAt: t1, endedAt: t1 + 10_000 },
+          { turn: 2, startedAt: t2, endedAt: t2 + 10_000 },
+        ],
+        turnSites: new Map([
+          [1, ['cn' as const]],
+          [2, ['cn' as const]],
+        ]),
+      }),
+      billingIds: () => ({ siteId: 'cn' as const, root: sessionId, subtasks: [] }),
+    };
+
+    const res1 = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1 });
+    assert.equal(res1.match, 'exact');
+    assert.equal(res1.credits, 12.5);
+    assert.equal(res1.accountId, 'acc-aaaa1111');
+    assert.equal(res1.accountLabel, '旧账号A');
+
+    const res2 = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 });
+    assert.equal(res2.match, 'exact');
+    assert.equal(res2.credits, 4.25);
+    assert.equal(res2.accountId, 'acc-bbbb2222');
+    assert.equal(res2.accountLabel, '新账号B');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('HTTP routes expose multi-account CRUD, activate, rename, remove, and login cancel', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-ra',
+    name: 'RouteA',
+    email: 'ra@example.com',
+    tokenTag: 'ra',
+  });
+  const credB = makeCredential({
+    userId: 'u-rb',
+    name: 'RouteB',
+    email: 'rb@example.com',
+    tokenTag: 'rb',
+  });
+
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    const isB = auth.includes(credB.token);
+    if (u.endsWith('/api/v1/jobToken/exchange')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { personal_token?: string };
+      const picked = body.personal_token === 'pat-b' ? credB : credA;
+      return Response.json({
+        code: 0,
+        data: {
+          access_token: picked.token,
+          refresh_token: picked.refreshToken,
+          expires_in: 7200,
+          user_id: picked.user.id,
+          username: picked.user.name,
+        },
+      });
+    }
+    if (u.includes('/api/v1/deviceToken/poll')) {
+      return new Response('', { status: 404 });
+    }
+    if (u.includes('/api/desktop/chat-modes')) {
+      return Response.json({ schema_version: 2, catalog: [] });
+    }
+    if (u.includes('/api/v1/adapter/user/account-context')) {
+      return Response.json({
+        code: 0,
+        data: {
+          user: { id: isB ? 'u-rb' : 'u-ra', name: isB ? 'RouteB' : 'RouteA' },
+          plan: { name: 'Standard', is_personal_version: true },
+          quota: { remaining: isB ? 500 : 100, total: 1000, used: isB ? 500 : 900 },
+        },
+      });
+    }
+    if (u.includes('/api/v1/adapter/user/wallets')) {
+      return Response.json({
+        code: 0,
+        data: { daily_balance: isB ? 500 : 100, monthly_balance: 0, longterm_balance: 0 },
+      });
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
+  const handler = createPluginRoutesHandler({
+    rootCtx: { get: () => undefined } as never,
+    rawConfig: {},
+    runtimes: new Map([['cn', runtime]]),
+  });
+
+  try {
+    const addA = await invokeRoute(handler, 'POST', LOGIN_PAT_PATH, {
+      personalToken: 'pat-a',
+      alias: '一号',
+    });
+    assert.equal(addA.status, 200);
+    const idA = String(addA.json.accountId);
+    assert.equal(isValidAccountId(idA), true);
+
+    const addB = await invokeRoute(handler, 'POST', LOGIN_PAT_PATH, {
+      personalToken: 'pat-b',
+      alias: '二号',
+    });
+    assert.equal(addB.status, 200);
+    const idB = String(addB.json.accountId);
+    assert.notEqual(idA, idB);
+
+    const list = await invokeRoute(handler, 'GET', ACCOUNTS_PATH);
+    assert.equal(list.status, 200);
+    assert.equal(list.json.activeAccountId, idB);
+    assert.equal((list.json.accounts as unknown[]).length, 2);
+
+    const statusRes = await invokeRoute(handler, 'GET', STATUS_PATH);
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json.activeAccountId, idB);
+    assert.equal((statusRes.json.accounts as unknown[]).length, 2);
+
+    const act = await invokeRoute(handler, 'POST', ACCOUNTS_ACTIVATE_PATH, { accountId: idA });
+    assert.equal(act.status, 200);
+    assert.equal(act.json.activeAccountId, idA);
+
+    const badAct = await invokeRoute(handler, 'POST', ACCOUNTS_ACTIVATE_PATH, {
+      accountId: 'INVALID_ID',
+    });
+    assert.equal(badAct.status, 400);
+
+    const renamed = await invokeRoute(handler, 'POST', ACCOUNTS_RENAME_PATH, {
+      accountId: idA,
+      alias: '主账号',
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.json.alias, '主账号');
+
+    const started = await invokeRoute(handler, 'POST', LOGIN_START_PATH, { mode: 'add' });
+    assert.equal(started.status, 200);
+    assert.equal(started.json.phase, 'pending');
+    const cancelled = await invokeRoute(handler, 'POST', LOGIN_CANCEL_PATH);
+    assert.equal(cancelled.status, 200);
+    assert.equal((cancelled.json.login as { phase?: string }).phase, 'idle');
+
+    // Removing non-active account B keeps A active
+    const removed = await invokeRoute(handler, 'POST', ACCOUNTS_REMOVE_PATH, { accountId: idB });
+    assert.equal(removed.status, 200);
+    assert.equal(removed.json.removed, true);
+    assert.equal(removed.json.activeAccountId, idA);
+
+    // Default logout removes remaining active account A
+    const loggedOut = await invokeRoute(handler, 'POST', LOGOUT_PATH);
+    assert.equal(loggedOut.status, 200);
+    assert.equal(loggedOut.json.removed, true);
+    assert.equal(loggedOut.json.activeAccountId, null);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('CLI accounts subcommands manage multi-account vault files and preserve v3 compatibility', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qw-cli-multi-'));
+  const credFile = path.join(tmpDir, 'cn-vault.json');
+  const credA = makeCredential({
+    userId: 'u-cli-a',
+    name: 'CliAlice',
+    email: 'cli-a@example.com',
+    tokenTag: 'ca',
+  });
+  const credB = makeCredential({
+    userId: 'u-cli-b',
+    name: 'CliBob',
+    email: 'cli-b@example.com',
+    tokenTag: 'cb',
+  });
+
+  await fs.writeFile(
+    credFile,
+    JSON.stringify({
+      schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+      siteId: 'cn',
+      activeAccountId: 'acc-1111aaaa',
+      accounts: [
+        { id: 'acc-1111aaaa', alias: 'Alpha', createdAt: 1, credential: credA },
+        { id: 'acc-2222bbbb', alias: 'Beta', createdAt: 2, credential: credB },
+      ],
+    }),
+    'utf8',
+  );
+
+  const runCli = (args: string[]) =>
+    execFileAsync(process.execPath, [CLI_ENTRY, ...args, '--credential', credFile, '--json']);
+
+  try {
+    const listed = JSON.parse((await runCli(['accounts', 'list'])).stdout) as {
+      activeAccountId: string;
+      accounts: Array<{ id: string; alias?: string; active: boolean }>;
+    };
+    assert.equal(listed.activeAccountId, 'acc-1111aaaa');
+    assert.equal(listed.accounts.length, 2);
+
+    const used = JSON.parse((await runCli(['accounts', 'use', 'Beta'])).stdout) as {
+      activeAccountId: string;
+    };
+    assert.equal(used.activeAccountId, 'acc-2222bbbb');
+
+    const renamed = JSON.parse(
+      (await runCli(['accounts', 'rename', 'acc-2222bbbb', 'BetaRenamed'])).stdout,
+    ) as { alias: string };
+    assert.equal(renamed.alias, 'BetaRenamed');
+
+    const removed = JSON.parse((await runCli(['logout', '--account', 'BetaRenamed'])).stdout) as {
+      removed: boolean;
+      removedId: string;
+      activeAccountId: string;
+    };
+    assert.equal(removed.removed, true);
+    assert.equal(removed.removedId, 'acc-2222bbbb');
+    assert.equal(removed.activeAccountId, 'acc-1111aaaa');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

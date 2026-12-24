@@ -66,6 +66,13 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           ? resolveQuotaTone(percent)
           : 'ok';
   const siteText = siteLabel(t, activeSite);
+  const showAccountTag =
+    (state?.accounts?.length ?? 0) > 1 ||
+    (typeof state?.accountAlias === 'string' && state.accountAlias.trim() !== '');
+  const accountTag = showAccountTag
+    ? (state?.accountAlias ?? state?.nickname ?? state?.account)
+    : undefined;
+  const displayPrefix = accountTag ? `${siteText} · ${accountTag}` : siteText;
 
   const handleRefresh = async () => {
     if (refreshing) return;
@@ -81,12 +88,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
 
   return (
     <ComposerQuotaPill
-      label={`${siteText} · ${value}`}
-      title={state?.tierName ? `${siteText} · ${state.tierName}` : siteText}
+      label={`${displayPrefix} · ${value}`}
+      title={state?.tierName ? `${displayPrefix} · ${state.tierName}` : displayPrefix}
       percent={percent ?? null}
       tone={tone}
       unavailable={!hasQuota}
-      ariaLabel={`${siteText} · ${value}`}
+      ariaLabel={`${displayPrefix} · ${value}`}
       onRefresh={() => {
         void handleRefresh();
       }}

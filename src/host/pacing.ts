@@ -8,7 +8,6 @@
 
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { ResolvedPluginConfig } from '../runtime/config.js';
-import type { SiteId } from '../shared/sites.js';
 
 export type PacingConfig = ResolvedPluginConfig['pacing'];
 
@@ -57,8 +56,8 @@ export class RequestPacer {
     return pacing.minIntervalMs;
   }
 
-  private stateFor(siteId: SiteId, bucket: string): BucketState {
-    const key = `${siteId}::${bucket}`;
+  private stateFor(scopeKey: string, bucket: string): BucketState {
+    const key = `${scopeKey}::${bucket}`;
     const existing = this.buckets.get(key);
     if (existing !== undefined) return existing;
     const created: BucketState = { lastStartAt: 0, blockedUntil: 0 };
@@ -71,7 +70,7 @@ export class RequestPacer {
    * have elapsed. Re-reads config each slice so `.volatile()` edits apply live.
    */
   async wait(
-    siteId: SiteId,
+    scopeKey: string,
     model: string,
     getConfig: () => PacingConfig,
     signal?: AbortSignal,
@@ -83,7 +82,7 @@ export class RequestPacer {
 
       const bucket = this.resolveBucket(model, pacing);
       const intervalMs = this.resolveIntervalMs(model, bucket, pacing);
-      const state = this.stateFor(siteId, bucket);
+      const state = this.stateFor(scopeKey, bucket);
       const current = this.now();
       const nextAllowedAt = Math.max(state.lastStartAt + intervalMs, state.blockedUntil);
 
@@ -101,7 +100,7 @@ export class RequestPacer {
    * No-op when pacing is disabled.
    */
   recordRateLimit(
-    siteId: SiteId,
+    scopeKey: string,
     model: string,
     retryAfterMs: number | undefined,
     getConfig: () => PacingConfig,
@@ -111,7 +110,7 @@ export class RequestPacer {
 
     const bucket = this.resolveBucket(model, pacing);
     const intervalMs = this.resolveIntervalMs(model, bucket, pacing);
-    const state = this.stateFor(siteId, bucket);
+    const state = this.stateFor(scopeKey, bucket);
     const delayMs =
       typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
         ? retryAfterMs + pacing.cooldownBufferMs

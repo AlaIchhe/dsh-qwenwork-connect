@@ -66,6 +66,9 @@ const leadingOf = (siteId?: SiteId): string => (siteId === 'intl' ? 'QwenWork (.
 
 function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   const parts: string[] = [];
+  if (data.accountLabel) {
+    parts.push(t('billingTurnAccount', { account: data.accountLabel }));
+  }
   if (data.match === 'index') parts.push(t('billingTurnOrdered'));
   else if (data.match === 'none') {
     parts.push(

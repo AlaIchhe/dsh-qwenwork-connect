@@ -4,10 +4,14 @@
  */
 
 import {
-  type CredentialStore,
+  activeAccountOf,
+  type CredentialVaultStore,
   FileCredentialStore,
-  normalizeCredential,
+  normalizeSiteVault,
+  type SiteCredentialVault,
   type StoredCredential,
+  singleCredentialVault,
+  upsertAccountInVault,
 } from '../protocol/auth/credentials.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
@@ -21,7 +25,7 @@ function recordKeyForSite(siteId: SiteId): string {
   return `${PLUGIN_CORDIS_NAME}/${siteId}`;
 }
 
-export class DshCredentialStore implements CredentialStore {
+export class DshCredentialStore implements CredentialVaultStore {
   private readonly getDshCredentials: () => OptionalCredentialsService | undefined;
   private readonly standaloneStore: FileCredentialStore;
 
@@ -33,43 +37,50 @@ export class DshCredentialStore implements CredentialStore {
     this.standaloneStore = standaloneStore;
   }
 
-  async read(siteId: SiteId): Promise<StoredCredential | undefined> {
+  async readVault(siteId: SiteId): Promise<SiteCredentialVault | undefined> {
     const svc = this.getDshCredentials();
     if (svc === undefined) {
-      return this.standaloneStore.read(siteId);
+      return this.standaloneStore.readVault(siteId);
     }
     const record = await svc.readRecord(recordKeyForSite(siteId));
     if (record !== undefined && record.kind === 'grant' && record.payload !== undefined) {
-      return normalizeCredential(record.payload, siteId);
+      const vault = normalizeSiteVault(record.payload, siteId);
+      return vault.accounts.length > 0 ? vault : undefined;
     }
     return undefined;
   }
 
-  async write(siteId: SiteId, credential: StoredCredential): Promise<void> {
+  async writeVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void> {
     const svc = this.getDshCredentials();
     if (svc === undefined) {
-      await this.standaloneStore.write(siteId, credential);
+      await this.standaloneStore.writeVault(siteId, vault);
+      return;
+    }
+    const key = recordKeyForSite(siteId);
+    if (vault.accounts.length === 0) {
+      await svc.deleteRecord(key);
       return;
     }
     await svc.modifyRecord(
-      recordKeyForSite(siteId),
+      key,
       async (): Promise<OptionalGrantRecord> => ({
         kind: 'grant',
-        payload: credential,
+        payload: vault,
       }),
     );
   }
 
-  async update(
+  async updateVault(
     siteId: SiteId,
-    mutate: (current: StoredCredential | undefined) => Promise<StoredCredential | undefined>,
-  ): Promise<StoredCredential | undefined> {
+    mutate: (current: SiteCredentialVault | undefined) => Promise<SiteCredentialVault | undefined>,
+  ): Promise<SiteCredentialVault | undefined> {
     const svc = this.getDshCredentials();
     if (svc === undefined) {
-      return this.standaloneStore.update(siteId, mutate);
+      return this.standaloneStore.updateVault(siteId, mutate);
     }
     const key = recordKeyForSite(siteId);
-    let result: StoredCredential | undefined;
+    let result: SiteCredentialVault | undefined;
+    let shouldDelete = false;
     await svc.modifyRecord(
       key,
       async (
@@ -77,18 +88,66 @@ export class DshCredentialStore implements CredentialStore {
       ): Promise<OptionalGrantRecord | undefined> => {
         const current =
           existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
-            ? normalizeCredential(existing.payload, siteId)
+            ? normalizeSiteVault(existing.payload, siteId)
             : undefined;
-        const next = await mutate(current);
+        const normalizedCurrent =
+          current !== undefined && current.accounts.length > 0 ? current : undefined;
+        const next = await mutate(normalizedCurrent);
         if (next === undefined) {
-          result = current;
+          result = normalizedCurrent;
+          return undefined;
+        }
+        if (next.accounts.length === 0) {
+          shouldDelete = true;
+          result = undefined;
           return undefined;
         }
         result = next;
         return { kind: 'grant', payload: next };
       },
     );
+    if (shouldDelete) {
+      await svc.deleteRecord(key);
+    }
     return result;
+  }
+
+  async read(siteId: SiteId): Promise<StoredCredential | undefined> {
+    const vault = await this.readVault(siteId);
+    return activeAccountOf(vault)?.credential;
+  }
+
+  async write(siteId: SiteId, credential: StoredCredential): Promise<void> {
+    await this.updateVault(siteId, async (current) => {
+      if (!current || current.accounts.length === 0) {
+        return singleCredentialVault(siteId, credential);
+      }
+      return upsertAccountInVault(current, siteId, credential, {
+        mode: 'add',
+        activate: true,
+      }).vault;
+    });
+  }
+
+  async update(
+    siteId: SiteId,
+    mutate: (current: StoredCredential | undefined) => Promise<StoredCredential | undefined>,
+  ): Promise<StoredCredential | undefined> {
+    const updated = await this.updateVault(siteId, async (current) => {
+      const active = activeAccountOf(current);
+      const next = await mutate(active?.credential);
+      if (next === undefined) return undefined;
+      if (!current || !active) {
+        return singleCredentialVault(siteId, next);
+      }
+      return {
+        ...current,
+        accounts: current.accounts.map((entry) =>
+          entry.id === active.id ? { ...entry, credential: next } : entry,
+        ),
+      };
+    });
+    return activeAccountOf(updated)?.credential;
   }
 
   async clear(siteId: SiteId): Promise<boolean> {

@@ -1,6 +1,18 @@
 import { describeModel, formatBillingRate, formatContextWindow } from '../shared/catalog.js';
-import type { CardModelItem, SiteStatusResponse } from '../shared/contracts.js';
+import type {
+  CardModelItem,
+  SiteAccountItem,
+  SiteStatusResponse,
+  WalletBreakdown,
+} from '../shared/contracts.js';
 import type { TranslateFn } from './i18n.js';
+
+export type QuotaDisplayLike = Pick<
+  SiteStatusResponse | SiteAccountItem,
+  'remaining' | 'total' | 'usedPercentage' | 'creditBaseline' | 'wallets' | 'nextResetAt'
+> & {
+  readonly wallets?: WalletBreakdown;
+};
 
 function roundedPercent(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
@@ -11,7 +23,7 @@ function finite(value?: number): number | undefined {
 }
 
 /** An observed peak is a display baseline, not a purchased quota. */
-export function quotaView(status?: SiteStatusResponse | null) {
+export function quotaView(status?: QuotaDisplayLike | null) {
   const remaining = finite(status?.remaining);
   const total = finite(status?.total);
   const used = finite(status?.usedPercentage);

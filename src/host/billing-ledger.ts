@@ -35,6 +35,7 @@ export interface TurnHistory {
 
 export interface BillingIds {
   readonly siteId?: SiteId;
+  readonly accountId?: string;
   readonly root?: string;
   readonly subtasks: readonly string[];
 }
@@ -220,12 +221,14 @@ const ERROR_TEXT = {
 
 interface CandidateResult {
   readonly siteId: SiteId;
+  readonly accountId?: string;
+  readonly accountLabel?: string;
   readonly runtime: SiteRuntime;
   readonly self?: BillingLedger;
   readonly subtasks: readonly (BillingLedger | undefined)[];
   readonly fetched: boolean;
-  /** 2 = has ledger rows, 1 = valid empty ledger (free model), 0 = read failed. */
-  readonly rank: 0 | 1 | 2;
+  /** 3 = matched this exact turn/span, 2 = has ledger rows, 1 = valid empty ledger (free model), 0 = read failed. */
+  readonly rank: 0 | 1 | 2 | 3;
 }
 
 export async function readTurnBilling(
@@ -295,35 +298,101 @@ export async function readTurnBilling(
   for (const siteId of candidates) {
     const runtime = deps.runtimes.get(siteId);
     if (runtime === undefined) continue;
-    let ledgers: Map<string, BillingLedger | undefined>;
-    try {
-      ledgers = await runtime.readBillingLedgers([ids.root, ...ids.subtasks], {
-        force: params.force === true,
-        ...(span !== undefined && Number.isFinite(span.startedAt)
-          ? { olderThanMs: span.startedAt - SLACK_BEFORE_MS }
-          : {}),
-      });
-    } catch (error) {
-      deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
-      ledgers = new Map();
+    const siteMergeMode = runtime.config().billing.mergeMode;
+    const siteExpectedTurnId =
+      siteMergeMode === 'turn'
+        ? deterministicTurnRequestId(siteId, ids.root, params.sessionId, params.turn)
+        : undefined;
+    const siteExpectedSubtaskTurnIds =
+      siteMergeMode === 'turn' && ids.subtasks.length > 0
+        ? new Set(
+            ids.subtasks
+              .map((subId) =>
+                deterministicTurnRequestId(siteId, subId, params.sessionId, params.turn),
+              )
+              .filter((value): value is string => value !== undefined),
+          )
+        : undefined;
+
+    // Ensure the runtime has synced saved accounts before enumerating candidates.
+    if (typeof runtime.hasCredential === 'function') {
+      await runtime.hasCredential().catch(() => false);
     }
-    const self = ledgers.get(ids.root) ?? runtime.cachedBillingLedger(ids.root);
-    const subtasks = ids.subtasks.map((id) => ledgers.get(id) ?? runtime.cachedBillingLedger(id));
-    const rowCount =
-      (self?.rows.length ?? 0) +
-      subtasks.reduce((sum, ledger) => sum + (ledger?.rows.length ?? 0), 0);
-    const rank: 0 | 1 | 2 = rowCount > 0 ? 2 : self !== undefined ? 1 : 0;
-    const current: CandidateResult = {
-      siteId,
-      runtime,
-      self,
-      subtasks,
-      fetched: ledgers.get(ids.root) !== undefined,
-      rank,
+    const knownAccountIds =
+      typeof runtime.listAccountIds === 'function' ? runtime.listAccountIds() : [];
+    const activeId =
+      typeof runtime.activeAccountId === 'function'
+        ? (runtime.activeAccountId() ?? undefined)
+        : undefined;
+    const preferredAccountId = ids.siteId === siteId ? ids.accountId : undefined;
+    const accountCandidates: (string | undefined)[] = [];
+    const pushAccount = (id: string | undefined) => {
+      if (id !== undefined && !accountCandidates.includes(id)) accountCandidates.push(id);
     };
-    // Keep the highest-quality result; a valid empty cn ledger must never be replaced by an unauth intl error.
-    if (best === undefined || current.rank > best.rank) best = current;
-    if (rank === 2) break;
+    pushAccount(preferredAccountId);
+    pushAccount(activeId);
+    for (const id of knownAccountIds) pushAccount(id);
+    if (accountCandidates.length === 0) accountCandidates.push(undefined);
+
+    for (const accountId of accountCandidates) {
+      let ledgers: Map<string, BillingLedger | undefined>;
+      try {
+        ledgers = await runtime.readBillingLedgers(
+          [ids.root, ...ids.subtasks],
+          {
+            force: params.force === true,
+            ...(span !== undefined && Number.isFinite(span.startedAt)
+              ? { olderThanMs: span.startedAt - SLACK_BEFORE_MS }
+              : {}),
+          },
+          accountId,
+        );
+      } catch (error) {
+        deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
+        ledgers = new Map();
+      }
+      const self = ledgers.get(ids.root) ?? runtime.cachedBillingLedger(ids.root, accountId);
+      const subtasks = ids.subtasks.map(
+        (id) => ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId),
+      );
+      const allRows = [...(self?.rows ?? []), ...subtasks.flatMap((ledger) => ledger?.rows ?? [])];
+      const rowCount = allRows.length;
+      const matchesExactTurn =
+        (siteExpectedTurnId !== undefined &&
+          (self?.rows ?? []).some((row) => row.turnId === siteExpectedTurnId)) ||
+        (siteExpectedSubtaskTurnIds !== undefined &&
+          subtasks.some((ledger) =>
+            (ledger?.rows ?? []).some((row) => siteExpectedSubtaskTurnIds.has(row.turnId)),
+          ));
+      const matchesSpan =
+        span !== undefined &&
+        allRows.some((row) => inSpan(row, span, nextSpanStart(spans, span), Date.now()));
+      const rank: 0 | 1 | 2 | 3 =
+        matchesExactTurn || matchesSpan ? 3 : rowCount > 0 ? 2 : self !== undefined ? 1 : 0;
+      const resolvedAccountId =
+        accountId ??
+        (typeof runtime.activeAccountId === 'function'
+          ? (runtime.activeAccountId() ?? undefined)
+          : undefined);
+      const accountLabel =
+        resolvedAccountId !== undefined && typeof runtime.accountLabel === 'function'
+          ? runtime.accountLabel(resolvedAccountId)
+          : undefined;
+      const current: CandidateResult = {
+        siteId,
+        ...(resolvedAccountId !== undefined ? { accountId: resolvedAccountId } : {}),
+        ...(accountLabel !== undefined ? { accountLabel } : {}),
+        runtime,
+        self,
+        subtasks,
+        fetched: ledgers.get(ids.root) !== undefined,
+        rank,
+      };
+      // Keep the highest-quality result; a valid empty cn ledger must never be replaced by an unauth intl error.
+      if (best === undefined || current.rank > best.rank) best = current;
+      if (rank === 3) break;
+    }
+    if (best?.rank === 3) break;
   }
 
   if (best === undefined) return failure('SITE_UNAVAILABLE', { siteId: preferred });
@@ -401,6 +470,8 @@ export async function readTurnBilling(
   return {
     ok: true,
     siteId: best.siteId,
+    ...(best.accountId !== undefined ? { accountId: best.accountId } : {}),
+    ...(best.accountLabel !== undefined ? { accountLabel: best.accountLabel } : {}),
     sessionId: params.sessionId,
     turn: params.turn,
     mergeMode,

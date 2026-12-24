@@ -260,9 +260,13 @@ function SitePanel(props: {
   };
 
   const signedIn = state?.status === 'signed-in';
+  const activeAccountLabel =
+    (state?.accounts?.length ?? 0) > 1
+      ? (state?.accountAlias ?? state?.nickname ?? state?.account)
+      : undefined;
 
   const accountContent = (
-    <>
+    <Stack gap="12px">
       <AccountSection
         siteId={activeSite}
         state={state}
@@ -277,14 +281,16 @@ function SitePanel(props: {
       />
       {signedIn ? (
         <IdentitiesSection
+          key={`${activeSite}:${state?.activeAccountId ?? ''}`}
           siteId={activeSite}
+          accountLabel={activeAccountLabel}
           disabled={logoutBusy}
           onSwitched={refreshStatus}
           onBusyChange={setIdentitiesBusy}
           t={t}
         />
       ) : null}
-    </>
+    </Stack>
   );
 
   const modelsContent = (

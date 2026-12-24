@@ -1,23 +1,41 @@
-/** Public per-site facade. Owns login transitions and the lifetime of identity-bound state. */
-import { createHash } from 'node:crypto';
+/** Public per-site facade. Owns multi-account lifecycle, login transitions, and active-account coordination. */
 import type { AccountOverview } from '../protocol/account/account-api.js';
 import type { BillingLedger } from '../protocol/account/billing-api.js';
 import {
+  activateAccountInVault,
+  activeAccountOf,
+  asCredentialVaultStore,
   type CredentialStore,
-  deriveIdentityScopeKey,
+  type CredentialVaultStore,
+  findAccountInVault,
+  getOrCreateMachineId,
+  isCredentialVaultStore,
+  isValidAccountId,
+  normalizeAccountAlias,
+  removeAccountInVault,
+  renameAccountInVault,
   resolveGatewayOrigin,
+  type SiteCredentialVault,
+  type StoredAccountEntry,
   type StoredCredential,
+  upsertAccountInVault,
 } from '../protocol/auth/credentials.js';
 import { createDeviceLoginSession } from '../protocol/auth/device-flow.js';
 import type { SwitchIdentityTarget } from '../protocol/auth/identities.js';
-import { isAuthQwenError, isQwenError, QwenErrorCode, redactSecrets } from '../protocol/errors.js';
-import { buildGatewayClientHeaders } from '../protocol/headers.js';
-import { isRecord } from '../protocol/http.js';
-import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
-import { type FetchLike, requestText } from '../protocol/request.js';
+import { exchangePersonalAccessToken } from '../protocol/auth/pat-exchange.js';
+import {
+  isAuthQwenError,
+  isQwenError,
+  QwenError,
+  QwenErrorCode,
+  redactSecrets,
+} from '../protocol/errors.js';
+import type { FetchLike } from '../protocol/request.js';
 import type { WebSearchResponse } from '../protocol/tools/web-search.js';
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from '../shared/catalog.js';
 import type {
+  AccountLoginMode,
+  AccountsListResponse,
   DataPolicyMode,
   DataPolicyState,
   IdentityItem,
@@ -25,26 +43,25 @@ import type {
   LoginStatusResponse,
   PerfSummary,
   PingResponse,
+  SiteAccountItem,
   SiteStatusResponse,
 } from '../shared/contracts.js';
 import type { LoggerLike } from '../shared/logger.js';
 import { type SiteId, type SitePreset, siteOf } from '../shared/sites.js';
+import { AccountRuntime } from './account-runtime.js';
 import { type ResolvedPluginConfig, readPluginConfig, settingsSnapshotOf } from './config.js';
-import {
-  ModelGateway,
-  type OpenModelStreamOptions,
-  type OpenModelStreamResult,
-  type WebSearchOptions,
+import type {
+  OpenModelStreamOptions,
+  OpenModelStreamResult,
+  WebSearchOptions,
 } from './model-gateway.js';
 import { catalogForCard, disabledForSite, filterEnabledModels } from './model-preferences.js';
-import { type PerfSample, SitePerformance } from './performance.js';
-import { SiteAccount } from './site-account.js';
-import { type LedgerRead, SiteBilling } from './site-billing.js';
-import { SiteCatalog } from './site-catalog.js';
-import { SiteCredentials } from './site-credentials.js';
-import { createSiteTransport, type SiteTransport } from './transport.js';
+import type { PerfSample } from './performance.js';
+import type { LedgerRead } from './site-billing.js';
+import { createSiteTransport, pingGatewayEndpoint, type SiteTransport } from './transport.js';
 
 export type { OpenModelStreamOptions, OpenModelStreamResult, PerfSample };
+export { AccountRuntime };
 
 export interface SiteRuntimeOptions {
   readonly siteId: SiteId;
@@ -58,54 +75,126 @@ export interface SiteRuntimeOptions {
   readonly onCatalogChanged?: (siteId: SiteId) => void;
 }
 
-type LoginSlot = Omit<LoginStatusResponse, 'siteId' | 'siteLabel'>;
-const IDLE: LoginSlot = { phase: 'idle', url: null, error: null, account: null };
-const MAX_SESSION_TITLE_CODE_POINTS = 50;
-const MAX_SESSION_TITLE_ROWS = 512;
+export interface AccountLoginOptions {
+  readonly mode?: AccountLoginMode;
+  readonly accountId?: string;
+  readonly alias?: string;
+  readonly signal?: AbortSignal;
+}
 
-function normalizeQwenSessionTitle(raw: string): string {
-  const withoutControlCharacters = Array.from(raw, (character) => {
-    const code = character.codePointAt(0) ?? 0;
-    return code <= 0x1f || code === 0x7f ? ' ' : character;
-  }).join('');
-  const cleaned = withoutControlCharacters.replace(/\s+/g, ' ').trim();
-  return Array.from(cleaned).slice(0, MAX_SESSION_TITLE_CODE_POINTS).join('');
+export interface LoginCommitResult {
+  readonly accountId: string;
+  readonly alias?: string;
+  readonly credential: StoredCredential;
+}
+
+type LoginSlot = Omit<LoginStatusResponse, 'siteId' | 'siteLabel'>;
+const IDLE: LoginSlot = {
+  phase: 'idle',
+  url: null,
+  error: null,
+  account: null,
+  mode: undefined,
+  accountId: null,
+};
+const LEGACY_SINGLE_ACCOUNT_ID = 'acc-default';
+const CATALOG_POLL_MS = 5 * 60 * 1000;
+
+function createAccountScopedStore(
+  vaultStore: CredentialVaultStore,
+  accountId: string,
+): CredentialStore {
+  return {
+    async read(siteId) {
+      const vault = await vaultStore.readVault(siteId);
+      return vault?.accounts.find((entry) => entry.id === accountId)?.credential;
+    },
+    async write(siteId, credential) {
+      await vaultStore.updateVault(siteId, async (current) => {
+        if (!current?.accounts.some((entry) => entry.id === accountId)) {
+          return undefined;
+        }
+        return {
+          ...current,
+          accounts: current.accounts.map((entry) =>
+            entry.id === accountId ? { ...entry, credential } : entry,
+          ),
+        };
+      });
+    },
+    async update(siteId, mutate) {
+      let result: StoredCredential | undefined;
+      await vaultStore.updateVault(siteId, async (current) => {
+        const existing = current?.accounts.find((entry) => entry.id === accountId);
+        const next = await mutate(existing?.credential);
+        if (next === undefined) {
+          result = existing?.credential;
+          return undefined;
+        }
+        if (!current || !existing) {
+          result = undefined;
+          return undefined;
+        }
+        result = next;
+        return {
+          ...current,
+          accounts: current.accounts.map((entry) =>
+            entry.id === accountId ? { ...entry, credential: next } : entry,
+          ),
+        };
+      });
+      return result;
+    },
+    async clear(siteId) {
+      let removed = false;
+      await vaultStore.updateVault(siteId, async (current) => {
+        const outcome = removeAccountInVault(current, accountId);
+        removed = outcome.removed;
+        return outcome.removed ? outcome.vault : undefined;
+      });
+      return removed;
+    },
+  };
+}
+
+function labelForEntry(entry: StoredAccountEntry): string {
+  return (
+    entry.alias ??
+    entry.credential.user.name ??
+    entry.credential.user.username ??
+    entry.credential.user.email ??
+    entry.id
+  );
 }
 
 export class SiteRuntime {
   readonly siteId: SiteId;
   readonly site: SitePreset;
   private readonly transport: SiteTransport;
-  private readonly credentials: SiteCredentials;
-  private readonly gateway: ModelGateway;
-  private readonly catalog: SiteCatalog;
-  private readonly performance = new SitePerformance();
-  private account: SiteAccount;
-  private billing: SiteBilling;
+  private readonly isMultiAccountStore: boolean;
+  private readonly vaultStore: CredentialVaultStore;
+  private readonly accountRuntimes = new Map<string, AccountRuntime>();
+  private readonly accountMeta = new Map<string, StoredAccountEntry>();
+  private currentActiveAccountId: string | null = null;
   private login: LoginSlot = IDLE;
   private loginController?: AbortController;
+  private loginTargetAccountId: string | null = null;
   private identityWrites = Promise.resolve();
-  private titleEpoch = 0;
-  private titleController = new AbortController();
-  private titleOwner?: string;
-  private readonly sessionTitleSynced = new Map<string, string>();
-  private readonly sessionTitleSyncs = new Map<string, { name: string; task: Promise<boolean> }>();
+  private siteEpoch = 0;
+  private catalogTimer?: ReturnType<typeof setInterval>;
   private disposed = false;
 
   constructor(private readonly options: SiteRuntimeOptions) {
-    const { siteId, store, fetchImpl, requestTimeoutMs, logger, onCatalogChanged } = options;
+    const { siteId, store, fetchImpl } = options;
     this.siteId = siteId;
     this.site = siteOf(siteId);
     this.transport = createSiteTransport(() => this.config().vpc, fetchImpl);
-    this.credentials = new SiteCredentials(siteId, store, this.transport, requestTimeoutMs, logger);
-    this.gateway = new ModelGateway(this.credentials, this.transport, requestTimeoutMs, () => {
-      // Bind even an untitled session to the scope actually used for T2 acquisition.
-      const epoch = this.identityEpoch;
-      return (scope, credential) => this.observeTitleOwner(epoch, scope, credential);
-    });
-    this.catalog = new SiteCatalog(this.credentials, onCatalogChanged, logger);
-    this.account = new SiteAccount(this.credentials);
-    this.billing = new SiteBilling(this.site, this.credentials);
+    this.isMultiAccountStore = isCredentialVaultStore(store);
+    this.vaultStore = asCredentialVaultStore(store);
+    if (!this.isMultiAccountStore) {
+      this.currentActiveAccountId = LEGACY_SINGLE_ACCOUNT_ID;
+      this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID);
+    }
   }
 
   private resolveRawConfig(): unknown {
@@ -121,12 +210,147 @@ export class SiteRuntime {
     return disabledForSite(this.resolveRawConfig(), this.siteId);
   }
 
+  activeAccountId(): string | null {
+    return this.currentActiveAccountId;
+  }
+
+  activeAccountLabel(): string | undefined {
+    const id = this.currentActiveAccountId;
+    return id ? this.accountLabel(id) : undefined;
+  }
+
+  accountLabel(accountId: string): string | undefined {
+    const entry = this.accountMeta.get(accountId);
+    return entry ? labelForEntry(entry) : undefined;
+  }
+
+  listAccountIds(): readonly string[] {
+    if (!this.isMultiAccountStore) {
+      return [LEGACY_SINGLE_ACCOUNT_ID];
+    }
+    const ids = [...this.accountMeta.keys()];
+    if (this.currentActiveAccountId && !ids.includes(this.currentActiveAccountId)) {
+      ids.unshift(this.currentActiveAccountId);
+    }
+    return ids;
+  }
+
+  /** Pacing scope isolating user-level 429 cooldowns across accounts on the same site. */
+  pacingScopeKey(accountId?: string | null): string {
+    const resolved = accountId ?? this.currentActiveAccountId;
+    return resolved ? `${this.siteId}:${resolved}` : this.siteId;
+  }
+
+  private activeRuntimeSync(): AccountRuntime | undefined {
+    if (this.currentActiveAccountId !== null) {
+      return this.accountRuntimes.get(this.currentActiveAccountId);
+    }
+    return undefined;
+  }
+
+  private ensureAccountRuntime(accountId: string): AccountRuntime {
+    const existing = this.accountRuntimes.get(accountId);
+    if (existing && !existing.isDisposed) return existing;
+    const scopedStore = this.isMultiAccountStore
+      ? createAccountScopedStore(this.vaultStore, accountId)
+      : this.options.store;
+    const runtime = new AccountRuntime({
+      siteId: this.siteId,
+      accountId,
+      store: scopedStore,
+      transport: this.transport,
+      getConfig: () => this.config(),
+      awaitIdentityWrites: () => this.identityWrites,
+      getSiteEpoch: () => this.siteEpoch,
+      onExternalCredentialChange: () => {
+        this.siteEpoch++;
+      },
+      onCatalogChanged: (changedAccountId) => {
+        if (changedAccountId === this.currentActiveAccountId) {
+          this.options.onCatalogChanged?.(this.siteId);
+        }
+      },
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      logger: this.options.logger,
+    });
+    this.accountRuntimes.set(accountId, runtime);
+    return runtime;
+  }
+
+  private applyVaultSnapshot(vault: SiteCredentialVault | undefined): void {
+    if (this.disposed) return;
+    if (!this.isMultiAccountStore) {
+      this.accountMeta.clear();
+      const active = activeAccountOf(vault);
+      if (active) {
+        this.accountMeta.set(LEGACY_SINGLE_ACCOUNT_ID, {
+          ...active,
+          id: LEGACY_SINGLE_ACCOUNT_ID,
+        });
+      }
+      this.currentActiveAccountId = LEGACY_SINGLE_ACCOUNT_ID;
+      this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID);
+      return;
+    }
+
+    const nextIds = new Set<string>();
+    this.accountMeta.clear();
+    if (vault) {
+      for (const entry of vault.accounts) {
+        nextIds.add(entry.id);
+        this.accountMeta.set(entry.id, entry);
+        this.ensureAccountRuntime(entry.id);
+      }
+    }
+
+    for (const [id, runtime] of this.accountRuntimes) {
+      if (!nextIds.has(id)) {
+        runtime.dispose();
+        this.accountRuntimes.delete(id);
+      }
+    }
+
+    const nextActive = activeAccountOf(vault)?.id ?? null;
+    if (nextActive !== this.currentActiveAccountId) {
+      this.currentActiveAccountId = nextActive;
+      this.siteEpoch++;
+    }
+  }
+
+  private async syncVault(): Promise<SiteCredentialVault | undefined> {
+    const vault = await this.vaultStore.readVault(this.siteId);
+    this.applyVaultSnapshot(vault);
+    return vault;
+  }
+
+  private async resolveAccountRuntime(accountId?: string): Promise<AccountRuntime | undefined> {
+    await this.syncVault();
+    if (!this.isMultiAccountStore) {
+      return this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID);
+    }
+    const targetId = accountId ?? this.currentActiveAccountId;
+    if (!targetId) return undefined;
+    return this.accountRuntimes.get(targetId);
+  }
+
+  async captureActiveAccount(): Promise<AccountRuntime | undefined> {
+    return this.resolveAccountRuntime();
+  }
+
+  async resolveAccountId(selector?: string): Promise<string | undefined> {
+    const vault = await this.syncVault();
+    if (!this.isMultiAccountStore) {
+      return vault && vault.accounts.length > 0 ? LEGACY_SINGLE_ACCOUNT_ID : undefined;
+    }
+    return findAccountInVault(vault, selector)?.id;
+  }
+
   allModels(): readonly ModelCatalogEntry[] {
-    return this.catalog.models;
+    return this.activeRuntimeSync()?.allModels() ?? [];
   }
 
   catalogMetadata(): ModelCatalogSnapshot | null {
-    return this.catalog.snapshot;
+    return this.activeRuntimeSync()?.catalogMetadata() ?? null;
   }
 
   visibleModels(): ModelCatalogEntry[] {
@@ -138,213 +362,301 @@ export class SiteRuntime {
   }
 
   subtaskRoute(purpose: string) {
-    return this.catalog.snapshot?.subtaskRouting[purpose];
+    return this.activeRuntimeSync()?.catalogMetadata()?.subtaskRouting[purpose];
   }
 
   hasCatalogLoaded(): boolean {
-    return this.catalog.snapshot !== null;
+    return this.activeRuntimeSync()?.hasCatalogLoaded() ?? false;
   }
 
-  hasCredential(): Promise<boolean> {
-    return this.credentials.hasCredential();
+  async hasCredential(accountId?: string): Promise<boolean> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    return runtime ? runtime.hasCredential() : false;
   }
 
-  getValidCredential(
-    opts: { forceRefresh?: boolean; now?: number } = {},
+  async getValidCredential(
+    opts: { forceRefresh?: boolean; now?: number; accountId?: string } = {},
   ): Promise<StoredCredential> {
-    return this.credentials.getValidCredential(opts);
+    const runtime = await this.resolveAccountRuntime(opts.accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.getValidCredential(opts);
   }
 
   startBackgroundCatalogSync(): void {
-    this.catalog.start();
+    if (this.catalogTimer || this.disposed) return;
+    void this.refreshCatalog(false);
+    this.catalogTimer = setInterval(() => void this.refreshCatalog(false), CATALOG_POLL_MS);
+    this.catalogTimer.unref?.();
   }
 
   onCredentialsReady(): void {
     if (this.disposed) return;
-    this.resetIdentity();
+    this.resetAllAccounts();
     void this.refreshCatalog(true);
   }
 
-  refreshCatalog(force = false): Promise<readonly ModelCatalogEntry[]> {
-    return this.catalog.refresh(force);
+  async refreshCatalog(force = false): Promise<readonly ModelCatalogEntry[]> {
+    if (this.disposed) return this.allModels();
+    const runtime = await this.resolveAccountRuntime();
+    if (this.disposed) return this.allModels();
+    if (!runtime) return [];
+    return runtime.refreshCatalog(force);
   }
 
-  openModelStream(options: OpenModelStreamOptions): Promise<OpenModelStreamResult> {
-    return this.gateway.openModelStream(options);
+  async openModelStream(
+    options: OpenModelStreamOptions,
+    accountId?: string,
+  ): Promise<OpenModelStreamResult> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.openModelStream(options);
   }
 
   /** Capture when a model call binds a session; title events must reuse that epoch. */
   get identityEpoch(): number {
-    return this.titleEpoch;
+    return this.siteEpoch;
   }
 
-  private invalidateTitleBindings(): void {
-    const previous = this.titleController;
-    this.titleEpoch++;
-    this.titleController = new AbortController();
-    this.titleOwner = undefined;
-    this.sessionTitleSynced.clear();
-    this.sessionTitleSyncs.clear();
-    previous.abort();
+  private bumpSiteEpoch(): void {
+    this.siteEpoch++;
+    for (const runtime of this.accountRuntimes.values()) {
+      runtime.invalidateTitleBindings();
+    }
   }
 
-  private canSyncTitle(epoch: number): boolean {
-    return !this.disposed && this.titleEpoch === epoch && this.config().billing.syncSessionTitle;
-  }
-
-  private observeTitleOwner(epoch: number, scope: string, credential: StoredCredential): boolean {
-    if (this.disposed || this.titleEpoch !== epoch) return false;
-    // Opaque credentials without a stable user ID must not share the anonymous scope.
-    const fallback = credential.user.id
-      ? null
-      : createHash('sha256').update(credential.token).digest('hex');
-    const owner = JSON.stringify([scope, credential.user.teamId, fallback]);
-    this.titleOwner ??= owner;
-    if (this.titleOwner === owner) return true;
-    // Another process replaced credentials without going through changeIdentity.
-    this.invalidateTitleBindings();
-    return false;
-  }
-
-  /** Reserve the queue position before any asynchronous credential lookup. */
   async syncSessionTitle(
     sessionId: string,
     title: string,
     expectedEpoch = this.identityEpoch,
+    accountId?: string,
   ): Promise<boolean> {
-    if (!this.canSyncTitle(expectedEpoch)) return false;
-    const uuid = normalizeDesktopSessionUuid(sessionId);
-    const name = normalizeQwenSessionTitle(title);
-    if (uuid === undefined || name === '') return false;
-    const pending = this.sessionTitleSyncs.get(uuid);
-    if (pending?.name === name) return pending.task;
-    if (!pending && this.sessionTitleSyncs.size >= MAX_SESSION_TITLE_ROWS) return false;
-    const previous = pending?.task ?? Promise.resolve(true);
-    const task = previous
-      .then(() => this.sendSessionTitle(uuid, name, expectedEpoch))
-      .catch(() => {
-        // Do not log a server response that may echo private title data.
-        this.options.logger?.debug?.('dsh-qwenwork-connect: 会话标题同步失败');
-        return false;
-      })
-      .finally(() => {
-        if (this.sessionTitleSyncs.get(uuid)?.task === task) this.sessionTitleSyncs.delete(uuid);
-      });
-    this.sessionTitleSyncs.set(uuid, { name, task });
-    return task;
+    if (this.disposed || this.siteEpoch !== expectedEpoch) return false;
+    const runtime =
+      (accountId ? this.accountRuntimes.get(accountId) : this.activeRuntimeSync()) ??
+      (await this.resolveAccountRuntime(accountId));
+    if (!runtime) return false;
+    return runtime.syncSessionTitle(sessionId, title, expectedEpoch);
   }
 
-  private async sendSessionTitle(uuid: string, name: string, epoch: number): Promise<boolean> {
-    await this.identityWrites;
-    if (!this.canSyncTitle(epoch)) return false;
-    const path = `/api/chat-sessions/${uuid}`;
-    const request = async (method: 'GET' | 'PATCH' | 'POST', body?: object) => {
-      if (!this.canSyncTitle(epoch)) return;
-      const credential = await this.credentials.getValidCredential();
-      if (!this.canSyncTitle(epoch)) return;
-      const endpoint = resolveGatewayOrigin(credential, this.siteId);
-      const owner = deriveIdentityScopeKey(credential, endpoint);
-      if (!this.observeTitleOwner(epoch, owner, credential)) return;
-      const url = endpoint + (method === 'POST' ? '/api/desktop-sessions/report' : path);
-      const fetchImpl = this.transport.forEndpoint(endpoint);
-      const result = await requestText(
-        {
-          label: 'syncSessionTitle',
-          timeoutMs: this.options.requestTimeoutMs ?? 15_000,
-          signal: this.titleController.signal,
-        },
-        (signal) =>
-          fetchImpl(url, {
-            method,
-            signal,
-            headers: {
-              ...buildGatewayClientHeaders(this.site, { token: credential.token }),
-              'Content-Type': 'application/json',
-              'x-client-source': 'desktop',
-            },
-            ...(body && { body: JSON.stringify(body) }),
-          }),
+  async runWebSearch(params: WebSearchOptions, accountId?: string): Promise<WebSearchResponse> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
       );
-      return this.canSyncTitle(epoch) ? result : undefined;
+    }
+    return runtime.runWebSearch(params);
+  }
+
+  async ping(signal?: AbortSignal, accountId?: string): Promise<PingResponse> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (runtime) {
+      return runtime.ping(signal);
+    }
+    try {
+      const result = await pingGatewayEndpoint({
+        endpoint: this.site.gateway,
+        fetchImpl: this.transport.forEndpoint(this.site.gateway),
+        signal,
+      });
+      return {
+        ok: result.ok,
+        siteId: this.siteId,
+        gateway: this.site.gateway,
+        gatewayLatencyMs: result.latencyMs,
+        maasSessionReady: false,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        siteId: this.siteId,
+        gateway: this.site.gateway,
+        gatewayLatencyMs: 0,
+        maasSessionReady: false,
+        error: redactSecrets(error, 200),
+      };
+    }
+  }
+
+  recordPerf(modelId: string, sample: PerfSample, accountId?: string): void {
+    const runtime = accountId ? this.accountRuntimes.get(accountId) : this.activeRuntimeSync();
+    runtime?.recordPerf(modelId, sample);
+  }
+
+  perfSummary(modelId?: string, accountId?: string): PerfSummary | undefined {
+    const runtime = accountId ? this.accountRuntimes.get(accountId) : this.activeRuntimeSync();
+    return runtime?.perfSummary(modelId);
+  }
+
+  async fetchAccountOverviewCached(force = false, accountId?: string): Promise<AccountOverview> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.fetchAccountOverviewCached(force);
+  }
+
+  async updateDataPolicy(
+    mode: DataPolicyMode,
+    signal?: AbortSignal,
+    accountId?: string,
+  ): Promise<DataPolicyState> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.updateDataPolicy(mode, signal);
+  }
+
+  private async buildAccountCardItem(
+    entry: StoredAccountEntry,
+    active: boolean,
+    force: boolean,
+    signal?: AbortSignal,
+    preloaded?: {
+      readonly status: SiteAccountItem['status'];
+      readonly overview?: AccountOverview;
+      readonly creditBaseline?: number;
+      readonly error?: SiteAccountItem['error'];
+    },
+  ): Promise<SiteAccountItem> {
+    const runtime = this.ensureAccountRuntime(entry.id);
+    const cred = entry.credential;
+    const base = {
+      id: entry.id,
+      ...(entry.alias !== undefined ? { alias: entry.alias } : {}),
+      active,
+      accountTarget: cred.accountTarget,
+      loginMethod: cred.loginMethod,
+      createdAt: entry.createdAt,
     };
 
-    // Check the cache only at the head of the queue (A → B → A).
-    const previous = this.sessionTitleSynced.get(uuid);
-    if (previous === name) return true;
-    let result = previous ? await request('PATCH', { name }) : undefined;
-    if (result?.response.status === 404) {
-      // A missing route or gateway error is not evidence of a missing session.
-      const error: unknown = JSON.parse(result.text);
-      if (
-        !isRecord(error) ||
-        error.code !== 'NOT_FOUND' ||
-        !isRecord(error.detail) ||
-        error.detail.resource_type !== 'Session' ||
-        error.detail.resource_id !== uuid
-      )
-        return false;
-    }
-    if (!previous || result?.response.status === 404) {
-      const register = (createdAt: string) =>
-        request('POST', {
-          session_id: uuid,
-          session_name: name,
-          created_at: createdAt,
-          updated_at: new Date().toISOString(),
-        });
-      const createdAt = new Date().toISOString();
-      result = await register(createdAt);
-      if (result?.response.status === 409) {
-        const existing = await request('GET');
-        if (!existing?.response.ok) return false;
-        const record: unknown = JSON.parse(existing.text);
-        if (
-          !isRecord(record) ||
-          record.id !== uuid ||
-          typeof record.created_at !== 'string' ||
-          !Number.isFinite(Date.parse(record.created_at)) ||
-          record.created_at === createdAt
-        )
-          return false;
-        result = await register(record.created_at);
+    if (preloaded !== undefined) {
+      if (preloaded.overview !== undefined) {
+        const { user, plan, quota, wallets } = preloaded.overview;
+        return {
+          ...base,
+          status: 'signed-in',
+          nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
+          account: user.email ?? user.username ?? cred.user.email ?? undefined,
+          ...(user.organizationName ? { organizationName: user.organizationName } : {}),
+          ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
+          ...(quota.used !== null ? { used: quota.used } : {}),
+          ...(quota.total !== null ? { total: quota.total } : {}),
+          ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
+          ...(plan.name ? { tierName: plan.name } : {}),
+          ...(plan.pid ? { tier: plan.pid } : {}),
+          isPersonal: plan.isPersonalVersion,
+          ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
+          ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
+          wallets,
+          ...(preloaded.creditBaseline !== undefined
+            ? { creditBaseline: preloaded.creditBaseline }
+            : {}),
+        };
       }
+      return {
+        ...base,
+        status: preloaded.status,
+        nickname: cred.user.name ?? cred.user.username ?? undefined,
+        account: cred.user.email ?? cred.user.username ?? undefined,
+        ...(preloaded.error !== undefined ? { error: preloaded.error } : {}),
+      };
     }
-    if (!result?.response.ok || !this.canSyncTitle(epoch)) return false;
-    this.sessionTitleSynced.delete(uuid);
-    this.sessionTitleSynced.set(uuid, name);
-    if (this.sessionTitleSynced.size > MAX_SESSION_TITLE_ROWS) {
-      const oldest = this.sessionTitleSynced.keys().next();
-      if (!oldest.done) this.sessionTitleSynced.delete(oldest.value);
+
+    try {
+      const overview = await runtime.fetchAccountOverviewCached(force);
+      signal?.throwIfAborted();
+      const { user, plan, quota, wallets } = overview;
+      return {
+        ...base,
+        status: 'signed-in',
+        nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
+        account: user.email ?? user.username ?? cred.user.email ?? undefined,
+        ...(user.organizationName ? { organizationName: user.organizationName } : {}),
+        ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
+        ...(quota.used !== null ? { used: quota.used } : {}),
+        ...(quota.total !== null ? { total: quota.total } : {}),
+        ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
+        ...(plan.name ? { tierName: plan.name } : {}),
+        ...(plan.pid ? { tier: plan.pid } : {}),
+        isPersonal: plan.isPersonalVersion,
+        ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
+        ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
+        wallets,
+        creditBaseline: runtime.account.creditBaseline(overview),
+      };
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      const auth = isAuthQwenError(cause);
+      const error = isQwenError(cause)
+        ? cause.toJSON()
+        : {
+            code: auth ? QwenErrorCode.API_UNAUTHORIZED : QwenErrorCode.API_ERROR,
+            message: redactSecrets(cause, 200),
+          };
+      return {
+        ...base,
+        status: auth ? 'signed-out' : 'unavailable',
+        nickname: cred.user.name ?? cred.user.username ?? undefined,
+        account: cred.user.email ?? cred.user.username ?? undefined,
+        error,
+      };
     }
-    return true;
   }
 
-  runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {
-    return this.gateway.runWebSearch(params);
+  async listAccounts(
+    opts: { readonly force?: boolean; readonly signal?: AbortSignal } = {},
+  ): Promise<AccountsListResponse> {
+    const vault = await this.syncVault();
+    opts.signal?.throwIfAborted();
+    if (!vault || vault.accounts.length === 0) {
+      return { siteId: this.siteId, activeAccountId: null, accounts: [] };
+    }
+    const activeId = activeAccountOf(vault)?.id ?? null;
+    const entries = this.isMultiAccountStore
+      ? vault.accounts
+      : vault.accounts.map((entry) => ({ ...entry, id: LEGACY_SINGLE_ACCOUNT_ID }));
+    const effectiveActiveId = this.isMultiAccountStore ? activeId : LEGACY_SINGLE_ACCOUNT_ID;
+    const items = await Promise.all(
+      entries.map((entry) =>
+        this.buildAccountCardItem(
+          entry,
+          entry.id === effectiveActiveId,
+          opts.force === true,
+          opts.signal,
+        ),
+      ),
+    );
+    return {
+      siteId: this.siteId,
+      activeAccountId: effectiveActiveId,
+      accounts: items,
+    };
   }
 
-  ping(signal?: AbortSignal): Promise<PingResponse> {
-    return this.gateway.ping(signal);
-  }
-
-  recordPerf(modelId: string, sample: PerfSample): void {
-    this.performance.record(modelId, sample);
-  }
-
-  perfSummary(modelId?: string): PerfSummary | undefined {
-    return this.performance.summary(modelId);
-  }
-
-  fetchAccountOverviewCached(force = false): Promise<AccountOverview> {
-    return this.account.fetchOverview(force);
-  }
-
-  updateDataPolicy(mode: DataPolicyMode, signal?: AbortSignal): Promise<DataPolicyState> {
-    return this.account.updatePolicy(mode, signal);
-  }
-
-  async buildStatusResponse(force = false, signal?: AbortSignal): Promise<SiteStatusResponse> {
-    const account = this.account;
+  async buildStatusResponse(
+    force = false,
+    signal?: AbortSignal,
+    opts: { readonly accountId?: string; readonly includeAccounts?: boolean } = {},
+  ): Promise<SiteStatusResponse> {
     const base = {
       provider: this.site.provider,
       siteId: this.siteId,
@@ -352,11 +664,11 @@ export class SiteRuntime {
       gateway: this.site.gateway,
       settings: settingsSnapshotOf(this.resolveRawConfig()),
     };
-    const signedOut = { ...base, status: 'signed-out' } as const;
+    const signedOut = { ...base, status: 'signed-out', accounts: [] } as const;
 
-    let cred: StoredCredential | undefined;
+    let vault: SiteCredentialVault | undefined;
     try {
-      cred = await this.options.store.read(this.siteId);
+      vault = await this.syncVault();
     } catch (cause) {
       const error = isQwenError(cause)
         ? cause.toJSON()
@@ -365,27 +677,77 @@ export class SiteRuntime {
     }
 
     signal?.throwIfAborted();
-    if (!cred || account !== this.account) return signedOut;
-    if (force || !this.hasCatalogLoaded()) await this.refreshCatalog(force);
-    signal?.throwIfAborted();
-    if (account !== this.account) return signedOut;
+    if (!vault || vault.accounts.length === 0) return signedOut;
 
-    const maasBaseUrl = this.gateway.lastBaseUrl;
+    const entries: readonly StoredAccountEntry[] = this.isMultiAccountStore
+      ? vault.accounts
+      : vault.accounts.map((entry) => ({ ...entry, id: LEGACY_SINGLE_ACCOUNT_ID }));
+    const activeEntry = this.isMultiAccountStore ? activeAccountOf(vault) : entries[0];
+    const targetEntry = opts.accountId
+      ? entries.find((entry) => entry.id === opts.accountId)
+      : activeEntry;
+    if (!targetEntry) {
+      return {
+        ...signedOut,
+        error: { code: QwenErrorCode.CREDENTIALS_MISSING, message: '目标账号不存在或已被移除。' },
+      };
+    }
+
+    const runtime = this.ensureAccountRuntime(targetEntry.id);
+    const account = runtime.account;
+    const cred = targetEntry.credential;
+    const includeAccounts = opts.includeAccounts !== false && opts.accountId === undefined;
+
+    if (force || !runtime.hasCatalogLoaded()) await runtime.refreshCatalog(force);
+    signal?.throwIfAborted();
+    if (account !== runtime.account || runtime.isDisposed) return signedOut;
+
+    const maasBaseUrl = runtime.gateway.lastBaseUrl;
     const connected = {
       ...base,
       gateway: resolveGatewayOrigin(cred, this.siteId),
+      activeAccountId: targetEntry.id,
+      ...(targetEntry.alias !== undefined ? { accountAlias: targetEntry.alias } : {}),
       ...(maasBaseUrl ? { maasBaseUrl } : {}),
     };
     const models = () =>
-      catalogForCard(this.allModels(), this.disabledModels(), base.settings.contextWindowTier);
+      catalogForCard(runtime.allModels(), this.disabledModels(), base.settings.contextWindowTier);
+
+    const buildAccountList = async (preloaded: {
+      readonly status: SiteAccountItem['status'];
+      readonly overview?: AccountOverview;
+      readonly creditBaseline?: number;
+      readonly error?: SiteAccountItem['error'];
+    }) => {
+      if (!includeAccounts) return undefined;
+      return Promise.all(
+        entries.map((entry) =>
+          this.buildAccountCardItem(
+            entry,
+            entry.id === activeEntry?.id,
+            force,
+            signal,
+            entry.id === targetEntry.id ? preloaded : undefined,
+          ),
+        ),
+      );
+    };
+
     try {
       const overview = await account.fetchOverview(force);
       signal?.throwIfAborted();
       const dataPolicy = await account.resolvePolicy(overview, force);
       signal?.throwIfAborted();
-      if (account !== this.account) return signedOut;
+      if (account !== runtime.account || runtime.isDisposed) return signedOut;
       const { user, plan, quota, wallets } = overview;
-      const perf = this.perfSummary();
+      const perf = runtime.perfSummary();
+      const creditBaseline = account.creditBaseline(overview);
+      const accounts = await buildAccountList({
+        status: 'signed-in',
+        overview,
+        creditBaseline,
+      });
+      signal?.throwIfAborted();
       return {
         ...connected,
         status: 'signed-in',
@@ -402,14 +764,15 @@ export class SiteRuntime {
         ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
         ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
         wallets,
-        creditBaseline: account.creditBaseline(overview),
+        creditBaseline,
+        ...(accounts !== undefined ? { accounts } : {}),
         models: models(),
         ...(perf ? { perf } : {}),
         ...(dataPolicy ? { dataPolicy } : {}),
       };
     } catch (cause) {
       if (signal?.aborted) throw cause;
-      if (account !== this.account) return signedOut;
+      if (account !== runtime.account || runtime.isDisposed) return signedOut;
       const auth = isAuthQwenError(cause);
       const error = isQwenError(cause)
         ? cause.toJSON()
@@ -417,40 +780,186 @@ export class SiteRuntime {
             code: auth ? QwenErrorCode.API_UNAUTHORIZED : QwenErrorCode.API_ERROR,
             message: redactSecrets(cause, 200),
           };
-      if (auth) return { ...connected, status: 'signed-out', error };
+      const accounts = await buildAccountList({
+        status: auth ? 'signed-out' : 'unavailable',
+        error,
+      }).catch(() => undefined);
+      if (auth) {
+        return {
+          ...connected,
+          status: 'signed-out',
+          ...(accounts !== undefined ? { accounts } : {}),
+          error,
+        };
+      }
       return {
         ...connected,
         status: 'unavailable',
         nickname: cred.user.name ?? cred.user.username ?? undefined,
         account: cred.user.email ?? undefined,
+        ...(accounts !== undefined ? { accounts } : {}),
         models: models(),
         error,
       };
     }
   }
 
-  listIdentities(signal?: AbortSignal): Promise<IdentityItem[]> {
-    return this.credentials.listIdentities(signal);
+  async listIdentities(signal?: AbortSignal, accountId?: string): Promise<IdentityItem[]> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.listIdentities(signal);
   }
 
   async switchIdentity(
     target: SwitchIdentityTarget,
     signal?: AbortSignal,
+    accountId?: string,
   ): Promise<StoredCredential> {
     const scope = this.beginLogin(signal);
-    this.invalidateTitleBindings();
-    const next = await this.credentials.switchIdentity(target, scope);
-    return this.commitLogin(next, scope, false);
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    this.bumpSiteEpoch();
+    const next = await runtime.switchIdentity(target, scope);
+    const committed = await this.commitIdentitySwitch(runtime.accountId, next, scope);
+    return committed.credential;
   }
 
-  async loginWithPat(personalToken: string, signal?: AbortSignal): Promise<StoredCredential> {
-    const scope = this.beginLogin(signal);
-    const cred = await this.credentials.exchangePat(
+  async activateAccount(accountId: string): Promise<{ readonly activeAccountId: string }> {
+    if (!isValidAccountId(accountId)) {
+      throw new QwenError(QwenErrorCode.API_ERROR, '账号 ID 格式无效。');
+    }
+    if (!this.isMultiAccountStore) {
+      return { activeAccountId: LEGACY_SINGLE_ACCOUNT_ID };
+    }
+    let activatedId = accountId;
+    let changed = false;
+    await this.enqueueIdentityWrite(async () => {
+      const prevActive = this.currentActiveAccountId;
+      const updated = await this.vaultStore.updateVault(this.siteId, async (current) =>
+        activateAccountInVault(current, accountId),
+      );
+      this.applyVaultSnapshot(updated);
+      activatedId = this.currentActiveAccountId ?? accountId;
+      changed = prevActive !== activatedId;
+      if (changed) this.bumpSiteEpoch();
+    });
+    if (changed && !this.disposed) {
+      this.options.onCatalogChanged?.(this.siteId);
+      const nextRuntime = this.activeRuntimeSync();
+      if (nextRuntime && !nextRuntime.hasCatalogLoaded()) {
+        await nextRuntime.refreshCatalog(false);
+      }
+    }
+    return { activeAccountId: activatedId };
+  }
+
+  async renameAccount(
+    accountId: string,
+    alias: string | undefined,
+  ): Promise<{ readonly accountId: string; readonly alias?: string }> {
+    if (!isValidAccountId(accountId)) {
+      throw new QwenError(QwenErrorCode.API_ERROR, '账号 ID 格式无效。');
+    }
+    if (!this.isMultiAccountStore) {
+      return { accountId: LEGACY_SINGLE_ACCOUNT_ID, alias: normalizeAccountAlias(alias) };
+    }
+    let savedAlias: string | undefined;
+    await this.enqueueIdentityWrite(async () => {
+      const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
+        const result = renameAccountInVault(current, accountId, alias);
+        savedAlias = result.entry.alias;
+        return result.vault;
+      });
+      this.applyVaultSnapshot(updated);
+    });
+    return { accountId, ...(savedAlias !== undefined ? { alias: savedAlias } : {}) };
+  }
+
+  async removeAccount(accountId?: string): Promise<{
+    readonly removed: boolean;
+    readonly removedId: string | null;
+    readonly activeAccountId: string | null;
+  }> {
+    if (accountId !== undefined && !isValidAccountId(accountId)) {
+      throw new QwenError(QwenErrorCode.API_ERROR, '账号 ID 格式无效。');
+    }
+    if (!this.isMultiAccountStore) {
+      this.cancelLogin();
+      const removed = await this.enqueueIdentityWrite(async () => {
+        const cleared = await this.options.store.clear(this.siteId);
+        if (!this.disposed) this.resetAllAccounts();
+        return cleared;
+      });
+      return {
+        removed,
+        removedId: removed ? LEGACY_SINGLE_ACCOUNT_ID : null,
+        activeAccountId: null,
+      };
+    }
+
+    if (accountId === undefined || accountId === this.loginTargetAccountId) {
+      this.cancelLogin();
+    }
+
+    let removed = false;
+    let removedId: string | null = null;
+    let activeChanged = false;
+    await this.enqueueIdentityWrite(async () => {
+      const prevActive = this.currentActiveAccountId;
+      const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
+        const outcome = removeAccountInVault(current, accountId);
+        removed = outcome.removed;
+        removedId = outcome.removedId;
+        return outcome.removed ? outcome.vault : undefined;
+      });
+      this.applyVaultSnapshot(updated);
+      activeChanged = prevActive !== this.currentActiveAccountId;
+      if (removed) {
+        this.bumpSiteEpoch();
+      }
+    });
+
+    if (removed && activeChanged && !this.disposed) {
+      this.options.onCatalogChanged?.(this.siteId);
+      const nextRuntime = this.activeRuntimeSync();
+      if (nextRuntime && !nextRuntime.hasCatalogLoaded()) {
+        void nextRuntime.refreshCatalog(false);
+      }
+    }
+    return {
+      removed,
+      removedId,
+      activeAccountId: this.currentActiveAccountId,
+    };
+  }
+
+  async loginWithPat(
+    personalToken: string,
+    optsOrSignal?: AbortSignal | AccountLoginOptions,
+  ): Promise<StoredCredential> {
+    const opts = normalizeLoginOptions(optsOrSignal);
+    const scope = this.beginLogin(opts.signal, opts.accountId);
+    await this.validateReloginTarget(opts);
+    const cred = await exchangePersonalAccessToken({
+      siteId: this.siteId,
       personalToken,
-      this.options.machineIdPath,
-      scope,
-    );
-    return this.commitLogin(cred, scope, true);
+      machineId: await getOrCreateMachineId(this.options.machineIdPath),
+      fetchImpl: this.transport.forEndpoint(this.site.gateway),
+      timeoutMs: this.options.requestTimeoutMs,
+      signal: scope,
+    });
+    const committed = await this.commitLogin(cred, scope, true, opts);
+    return committed.credential;
   }
 
   /**
@@ -459,39 +968,71 @@ export class SiteRuntime {
    * `teamId` backfill as browser-initiated login.
    */
   async loginWithDeviceFlow(
-    opts: { readonly onUrl?: (url: string) => void; readonly signal?: AbortSignal } = {},
-  ): Promise<{ readonly url: string; readonly credential: StoredCredential }> {
-    const scope = this.beginLogin(opts.signal);
+    opts: {
+      readonly onUrl?: (url: string) => void;
+      readonly signal?: AbortSignal;
+      readonly mode?: AccountLoginMode;
+      readonly accountId?: string;
+      readonly alias?: string;
+    } = {},
+  ): Promise<{
+    readonly url: string;
+    readonly accountId: string;
+    readonly alias?: string;
+    readonly credential: StoredCredential;
+  }> {
+    const loginOpts: AccountLoginOptions = {
+      mode: opts.mode,
+      accountId: opts.accountId,
+      alias: opts.alias,
+      signal: opts.signal,
+    };
+    const scope = this.beginLogin(opts.signal, opts.accountId);
+    await this.validateReloginTarget(loginOpts);
     const session = await createDeviceLoginSession({
       siteId: this.siteId,
       machineIdPath: this.options.machineIdPath,
-      fetchImpl: this.credentials.fetchAt(this.site.gateway),
+      fetchImpl: this.transport.forEndpoint(this.site.gateway),
       signal: scope,
     });
     opts.onUrl?.(session.url);
     const cred = await session.wait(scope);
-    const committed = await this.commitLogin(cred, scope, true);
-    return { url: session.url, credential: committed };
+    const committed = await this.commitLogin(cred, scope, true, loginOpts);
+    return {
+      url: session.url,
+      accountId: committed.accountId,
+      ...(committed.alias !== undefined ? { alias: committed.alias } : {}),
+      credential: committed.credential,
+    };
   }
 
-  async startLogin(): Promise<LoginStartResponse> {
-    const signal = this.beginLogin();
+  async startLogin(opts: Omit<AccountLoginOptions, 'signal'> = {}): Promise<LoginStartResponse> {
+    const mode: AccountLoginMode = opts.mode ?? 'add';
+    await this.validateReloginTarget({ ...opts, mode });
+    const signal = this.beginLogin(undefined, opts.accountId);
     const session = await createDeviceLoginSession({
       siteId: this.siteId,
       machineIdPath: this.options.machineIdPath,
-      fetchImpl: this.credentials.fetchAt(this.site.gateway),
+      fetchImpl: this.transport.forEndpoint(this.site.gateway),
       signal,
     });
-    this.login = { ...IDLE, phase: 'pending', url: session.url };
+    this.login = {
+      ...IDLE,
+      phase: 'pending',
+      url: session.url,
+      mode,
+      accountId: opts.accountId ?? null,
+    };
     void session
       .wait(signal)
       .then(async (cred) => {
-        const { user } = await this.commitLogin(cred, signal, true);
+        const committed = await this.commitLogin(cred, signal, true, { ...opts, mode });
         if (signal.aborted) return;
-        const { id, name, organizationId, email } = user;
+        const { id, name, organizationId, email } = committed.credential.user;
         this.login = {
           ...this.login,
           phase: 'ready',
+          accountId: committed.accountId,
           account: { id, name, organizationId, email },
         };
       })
@@ -500,79 +1041,98 @@ export class SiteRuntime {
           this.login = { ...this.login, phase: 'failed', error: redactSecrets(error, 200) };
         }
       });
-    return { phase: 'pending', url: session.url, siteId: this.siteId };
+    return {
+      phase: 'pending',
+      url: session.url,
+      mode,
+      accountId: opts.accountId ?? null,
+      siteId: this.siteId,
+    };
   }
 
   getLoginStatus(): LoginStatusResponse {
     return { ...this.login, siteId: this.siteId, siteLabel: this.site.label };
   }
 
-  logout(): Promise<boolean> {
-    this.cancelLogin();
-    return this.changeIdentity(() => this.options.store.clear(this.siteId));
+  cancelLogin(): void {
+    this.loginController?.abort();
+    this.loginController = undefined;
+    this.loginTargetAccountId = null;
+    this.login = IDLE;
   }
 
-  readBillingLedgers(
+  async logout(accountId?: string): Promise<boolean> {
+    const result = await this.removeAccount(accountId);
+    return result.removed;
+  }
+
+  async readBillingLedgers(
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
+    accountId?: string,
   ): Promise<Map<string, BillingLedger | undefined>> {
-    return this.billing.ledgers(billingSessionIds, read);
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) return new Map();
+    return runtime.readBillingLedgers(billingSessionIds, read);
   }
 
-  cachedBillingLedger(billingSessionId: string): BillingLedger | undefined {
-    return this.billing.last(billingSessionId);
+  cachedBillingLedger(billingSessionId: string, accountId?: string): BillingLedger | undefined {
+    const runtime = accountId ? this.accountRuntimes.get(accountId) : this.activeRuntimeSync();
+    return runtime?.cachedBillingLedger(billingSessionId);
   }
 
   invalidateCaches(): void {
-    this.invalidateTitleBindings();
-    this.account.dispose();
-    this.account = new SiteAccount(this.credentials);
-    this.billing.dispose();
-    this.billing = new SiteBilling(this.site, this.credentials);
-    this.credentials.reset();
-    this.gateway.clear();
+    this.bumpSiteEpoch();
+    for (const runtime of this.accountRuntimes.values()) {
+      runtime.invalidateCaches();
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelLogin();
-    this.catalog.dispose();
-    this.account.dispose();
-    this.billing.dispose();
-    this.gateway.clear();
-    this.invalidateTitleBindings();
+    clearInterval(this.catalogTimer);
+    this.catalogTimer = undefined;
+    this.bumpSiteEpoch();
+    for (const runtime of this.accountRuntimes.values()) {
+      runtime.dispose();
+    }
+    this.accountRuntimes.clear();
+    this.accountMeta.clear();
     this.transport.dispose();
   }
 
-  private resetIdentity(): void {
-    this.invalidateCaches();
-    this.catalog.reset();
+  private resetAllAccounts(): void {
+    this.bumpSiteEpoch();
+    for (const runtime of this.accountRuntimes.values()) {
+      runtime.resetIdentity();
+    }
   }
 
-  private cancelLogin(): void {
-    this.loginController?.abort();
-    this.loginController = undefined;
-    this.login = IDLE;
+  private async validateReloginTarget(opts: AccountLoginOptions): Promise<void> {
+    if (opts.mode !== 'relogin') return;
+    if (!opts.accountId || !isValidAccountId(opts.accountId)) {
+      throw new QwenError(QwenErrorCode.API_ERROR, '重新登录必须指定有效的目标账号 ID。');
+    }
+    if (!this.isMultiAccountStore) return;
+    const vault = await this.syncVault();
+    if (!vault?.accounts.some((entry) => entry.id === opts.accountId)) {
+      throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
+    }
   }
 
-  private beginLogin(signal?: AbortSignal): AbortSignal {
+  private beginLogin(signal?: AbortSignal, targetAccountId?: string): AbortSignal {
     if (this.disposed) throw new DOMException('Site runtime disposed', 'AbortError');
     this.cancelLogin();
     this.loginController = new AbortController();
+    this.loginTargetAccountId = targetAccountId ?? null;
     const scope = this.loginController.signal;
     return signal ? AbortSignal.any([scope, signal]) : scope;
   }
 
-  // A store write already in progress cannot be aborted. Order clear after it,
-  // without making logout wait for a remote login or a catalog refresh.
-  private changeIdentity<T>(write: () => Promise<T>): Promise<T> {
-    this.invalidateTitleBindings();
-    const run = this.identityWrites.then(async () => {
-      const result = await write();
-      if (!this.disposed) this.resetIdentity();
-      return result;
-    });
+  private enqueueIdentityWrite<T>(write: () => Promise<T>): Promise<T> {
+    const run = this.identityWrites.then(write);
     this.identityWrites = run.then(
       () => undefined,
       () => undefined,
@@ -580,16 +1140,116 @@ export class SiteRuntime {
     return run;
   }
 
-  private async commitLogin(cred: StoredCredential, signal: AbortSignal, enrich: boolean) {
-    await this.changeIdentity(() => {
+  private async commitIdentitySwitch(
+    accountId: string,
+    cred: StoredCredential,
+    signal: AbortSignal,
+  ): Promise<LoginCommitResult> {
+    let savedAlias: string | undefined;
+    await this.enqueueIdentityWrite(async () => {
       signal.throwIfAborted();
-      return this.options.store.write(this.siteId, cred);
+      if (!this.isMultiAccountStore) {
+        await this.options.store.write(this.siteId, cred);
+        if (!this.disposed) {
+          this.bumpSiteEpoch();
+          this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID).resetIdentity();
+        }
+        return;
+      }
+      const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
+        if (!current?.accounts.some((entry) => entry.id === accountId)) {
+          throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
+        }
+        return {
+          ...current,
+          accounts: current.accounts.map((entry) => {
+            if (entry.id !== accountId) return entry;
+            savedAlias = entry.alias;
+            return { ...entry, credential: cred };
+          }),
+        };
+      });
+      this.applyVaultSnapshot(updated);
+      if (!this.disposed) {
+        this.bumpSiteEpoch();
+        this.accountRuntimes.get(accountId)?.resetIdentity();
+      }
     });
     signal.throwIfAborted();
-    const result = enrich ? await this.credentials.backfillCredentialIdentity(cred, signal) : cred;
+    const targetRuntime = this.accountRuntimes.get(accountId);
+    if (targetRuntime) {
+      await targetRuntime.refreshCatalog(true);
+    }
     signal.throwIfAborted();
-    await this.refreshCatalog(true);
-    signal.throwIfAborted();
-    return result;
+    return {
+      accountId,
+      ...(savedAlias !== undefined ? { alias: savedAlias } : {}),
+      credential: cred,
+    };
   }
+
+  private async commitLogin(
+    cred: StoredCredential,
+    signal: AbortSignal,
+    enrich: boolean,
+    opts: AccountLoginOptions,
+  ): Promise<LoginCommitResult> {
+    let committedId = LEGACY_SINGLE_ACCOUNT_ID;
+    let committedAlias = normalizeAccountAlias(opts.alias);
+    await this.enqueueIdentityWrite(async () => {
+      signal.throwIfAborted();
+      if (!this.isMultiAccountStore) {
+        await this.options.store.write(this.siteId, cred);
+        if (!this.disposed) {
+          this.bumpSiteEpoch();
+          this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID).resetIdentity();
+        }
+        return;
+      }
+      const prevActive = this.currentActiveAccountId;
+      let savedEntry: StoredAccountEntry | undefined;
+      const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
+        const outcome = upsertAccountInVault(current, this.siteId, cred, {
+          mode: opts.mode ?? 'add',
+          targetAccountId: opts.accountId,
+          alias: opts.alias,
+        });
+        savedEntry = outcome.entry;
+        return outcome.vault;
+      });
+      this.applyVaultSnapshot(updated);
+      if (savedEntry) {
+        committedId = savedEntry.id;
+        committedAlias = savedEntry.alias;
+      }
+      if (!this.disposed) {
+        this.bumpSiteEpoch();
+        this.accountRuntimes.get(committedId)?.resetIdentity();
+        if (prevActive !== this.currentActiveAccountId) {
+          this.options.onCatalogChanged?.(this.siteId);
+        }
+      }
+    });
+    signal.throwIfAborted();
+    const targetRuntime = this.ensureAccountRuntime(committedId);
+    const result = enrich
+      ? await targetRuntime.credentials.backfillCredentialIdentity(cred, signal)
+      : cred;
+    signal.throwIfAborted();
+    await targetRuntime.refreshCatalog(true);
+    signal.throwIfAborted();
+    return {
+      accountId: committedId,
+      ...(committedAlias !== undefined ? { alias: committedAlias } : {}),
+      credential: result,
+    };
+  }
+}
+
+function normalizeLoginOptions(
+  optsOrSignal: AbortSignal | AccountLoginOptions | undefined,
+): AccountLoginOptions {
+  if (optsOrSignal === undefined) return {};
+  if (optsOrSignal instanceof AbortSignal) return { signal: optsOrSignal };
+  return optsOrSignal;
 }

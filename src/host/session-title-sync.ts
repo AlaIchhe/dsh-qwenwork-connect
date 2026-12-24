@@ -33,6 +33,7 @@ interface RawTitleState {
 
 interface BillingBinding {
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly epoch: number;
   readonly review?: boolean;
   billingId: string;
@@ -47,8 +48,8 @@ type Attribution =
   | { readonly resolved: true; readonly billingId: string; readonly rootId?: string };
 
 export interface SessionTitleSyncHandle {
-  /** Remember a model call's active site; returns its billing identity. */
-  remember(siteId: SiteId, sessionId: string, purpose?: string): string;
+  /** Remember a model call's active site & account; returns its billing identity. */
+  remember(siteId: SiteId, sessionId: string, purpose?: string, accountId?: string): string;
   activeTurn(sessionId: string): Promise<number | undefined>;
   /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
   turnHistory(sessionId: string): Promise<TurnHistory | undefined>;
@@ -260,9 +261,11 @@ export function installSessionTitleSync(
         : displayTitle(rawTitles.get(binding.rootId)?.title, normalizeSubagentTitle(label));
     const runtime = options.runtimes.get(binding.siteId);
     if (runtime === undefined || runtime.identityEpoch !== binding.epoch) return;
-    void runtime.syncSessionTitle(binding.billingId, title, binding.epoch).catch((error) => {
-      options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error);
-    });
+    void runtime
+      .syncSessionTitle(binding.billingId, title, binding.epoch, binding.accountId)
+      .catch((error) => {
+        options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error);
+      });
   };
 
   /**
@@ -310,10 +313,20 @@ export function installSessionTitleSync(
     };
   };
 
-  const attach = (siteId: SiteId, sessionId: string, review = false): string => {
+  const attach = (
+    siteId: SiteId,
+    sessionId: string,
+    review = false,
+    accountId?: string,
+  ): string => {
     const runtime = options.runtimes.get(siteId);
     if (!runtime) return sessionId;
     const epoch = runtime.identityEpoch;
+    const effectiveAccountId =
+      accountId ??
+      (typeof runtime.activeAccountId === 'function'
+        ? (runtime.activeAccountId() ?? undefined)
+        : undefined);
     const raw = ensureRaw(sessionId, getSession(sessionId));
     const attribution = resolve(sessionId, raw);
     if (review) {
@@ -321,13 +334,25 @@ export function installSessionTitleSync(
       // binding so a later rename updates both rows, never the wrong one.
       const rootId = attribution.rootId ?? sessionId;
       const billingId = groupId(rootId, 'auto-review');
-      const binding = { siteId, epoch, rootId, billingId, review: true, pinned: false };
+      const binding: BillingBinding = {
+        siteId,
+        ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
+        epoch,
+        rootId,
+        billingId,
+        review: true,
+        pinned: false,
+      };
       bind(billingId, binding);
       publish(binding, billingId);
       return billingId;
     }
     let binding = bindings.get(sessionId);
-    if (binding?.siteId === siteId && binding.epoch === epoch) {
+    if (
+      binding?.siteId === siteId &&
+      binding.epoch === epoch &&
+      binding.accountId === effectiveAccountId
+    ) {
       // Only an unpinned synthetic group follows a child's normalized title.
       if (!binding.pinned && attribution.resolved) {
         binding.billingId = attribution.billingId;
@@ -340,6 +365,7 @@ export function installSessionTitleSync(
       binding = attribution.resolved
         ? {
             siteId,
+            ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
             epoch,
             billingId: attribution.billingId,
             pinned: attribution.billingId === sessionId,
@@ -347,6 +373,7 @@ export function installSessionTitleSync(
           }
         : {
             siteId,
+            ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
             epoch,
             billingId: sessionId,
             pinned: true,
@@ -377,7 +404,7 @@ export function installSessionTitleSync(
         continue;
       }
       if (binding.review || actualId !== sessionId) publish(binding, actualId);
-      else attach(binding.siteId, actualId);
+      else attach(binding.siteId, actualId, false, binding.accountId);
     }
   };
 
@@ -453,9 +480,9 @@ export function installSessionTitleSync(
   });
 
   return {
-    remember(siteId, sessionId, purpose) {
+    remember(siteId, sessionId, purpose, accountId) {
       if (disposed) return sessionId;
-      return attach(siteId, sessionId, purpose === 'auto-review');
+      return attach(siteId, sessionId, purpose === 'auto-review', accountId);
     },
     async activeTurn(sessionId) {
       if (disposed) return undefined;
@@ -516,6 +543,7 @@ export function installSessionTitleSync(
         (header !== undefined && header.origin !== 'subagent' ? sessionId : undefined);
       return {
         ...(self === undefined ? {} : { siteId: self.siteId }),
+        ...(self?.accountId === undefined ? {} : { accountId: self.accountId }),
         ...(root === undefined ? {} : { root }),
         subtasks,
       };

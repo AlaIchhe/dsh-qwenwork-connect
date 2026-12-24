@@ -18,12 +18,13 @@ function identityKey(item: IdentityItem): string {
 
 export function IdentitiesSection(props: {
   readonly siteId: SiteId;
+  readonly accountLabel?: string;
   readonly disabled?: boolean;
   readonly onSwitched: () => Promise<unknown>;
   readonly onBusyChange?: (busy: boolean) => void;
   readonly t: TranslateFn;
 }) {
-  const { siteId, disabled = false, onSwitched, onBusyChange, t } = props;
+  const { siteId, accountLabel, disabled = false, onSwitched, onBusyChange, t } = props;
   const actions = useAbortableActions();
   const [identities, setIdentities] = useState<readonly IdentityItem[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -83,6 +84,9 @@ export function IdentitiesSection(props: {
     <SettingsGroup title={t('identitiesHeading')}>
       <SettingsRow
         title={t('identitiesRowTitle')}
+        description={
+          accountLabel ? t('identitiesForAccount', { account: accountLabel }) : undefined
+        }
         control={
           <Button
             size="sm"

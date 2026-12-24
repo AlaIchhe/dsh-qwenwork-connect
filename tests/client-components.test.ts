@@ -72,6 +72,9 @@ const {
   IdentitiesSection,
   applyClientPlugin,
   en,
+  ACCOUNTS_ACTIVATE_PATH,
+  ACCOUNTS_REMOVE_PATH,
+  ACCOUNTS_RENAME_PATH,
   DATA_POLICY_PATH,
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
@@ -1243,4 +1246,127 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
     });
     await win.happyDOM.close();
   }
+});
+
+test('PluginCard renders multi-account cards, switches active account, and ComposerCredits displays active account name', async (t) => {
+  const { container, root } = setupDom(t);
+  const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+  let activeId = 'acc-aaaa1111';
+
+  const makeStatus = () => {
+    const accounts = [
+      {
+        id: 'acc-aaaa1111',
+        alias: 'Personal',
+        active: activeId === 'acc-aaaa1111',
+        status: 'signed-in' as const,
+        nickname: 'Alice',
+        account: 'alice@example.com',
+        accountTarget: 'c' as const,
+        loginMethod: 'pat' as const,
+        createdAt: 1,
+        remaining: 150,
+        total: 300,
+        tierName: 'Free',
+      },
+      {
+        id: 'acc-bbbb2222',
+        alias: 'Work',
+        active: activeId === 'acc-bbbb2222',
+        status: 'signed-in' as const,
+        nickname: 'Bob',
+        account: 'bob@example.com',
+        organizationName: 'Acme',
+        accountTarget: 'biz' as const,
+        loginMethod: 'device-flow' as const,
+        createdAt: 2,
+        remaining: 900,
+        total: 1000,
+        tierName: 'Pro',
+      },
+    ];
+    const current = accounts.find((a) => a.id === activeId)!;
+    return {
+      status: 'signed-in' as const,
+      provider: 'qwenwork',
+      siteId: 'cn' as const,
+      siteLabel: 'QwenWork',
+      gateway: 'https://gateway.qwenwork.cn',
+      activeAccountId: current.id,
+      accountAlias: current.alias,
+      nickname: current.nickname,
+      account: current.account,
+      remaining: current.remaining,
+      total: current.total,
+      tierName: current.tierName,
+      accounts,
+      models: [],
+    };
+  };
+
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url: u, method, body });
+
+    if (u.startsWith(STATUS_PATH)) {
+      return Response.json(makeStatus());
+    }
+    if (u.startsWith(ACCOUNTS_ACTIVATE_PATH)) {
+      activeId = (body as { accountId: string }).accountId;
+      return Response.json({ ok: true, siteId: 'cn', activeAccountId: activeId });
+    }
+    if (u.startsWith(ACCOUNTS_RENAME_PATH)) {
+      return Response.json({ ok: true, siteId: 'cn', ...(body as object) });
+    }
+    if (u.startsWith(ACCOUNTS_REMOVE_PATH)) {
+      return Response.json({
+        ok: true,
+        siteId: 'cn',
+        removed: true,
+        removedId: (body as { accountId: string }).accountId,
+        activeAccountId: 'acc-aaaa1111',
+      });
+    }
+    return Response.json({});
+  });
+
+  await act(async () => {
+    root.render(React.createElement(PluginCard, { t: translateEn, initialState: makeStatus() }));
+  });
+
+  assert.match(container.textContent ?? '', /Personal/);
+  assert.match(container.textContent ?? '', /Work/);
+  assert.match(container.textContent ?? '', /Active/);
+  assert.match(container.textContent ?? '', /Add Account/);
+  assert.match(container.textContent ?? '', /Active account: Personal/);
+
+  const useButton = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === 'Use',
+  );
+  assert.ok(useButton, 'expected Use button on inactive account card');
+  await act(async () => {
+    useButton.click();
+  });
+  assert.ok(
+    requests.some(
+      (r) =>
+        r.url.startsWith(ACCOUNTS_ACTIVATE_PATH) &&
+        (r.body as { accountId?: string })?.accountId === 'acc-bbbb2222',
+    ),
+    'expected activate request for Work account',
+  );
+
+  // ComposerCredits shows active account alias when multiple accounts exist
+  await act(async () => {
+    root.render(
+      React.createElement(ComposerCredits, {
+        t: translateEn,
+        useProjection: () => ({ next: { provider: 'qwenwork' } }),
+        initialState: makeStatus(),
+      }),
+    );
+  });
+  assert.match(container.textContent ?? '', /China \(\.cn\) · Work · 900/);
 });

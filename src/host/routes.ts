@@ -5,14 +5,21 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isValidAccountId } from '../protocol/auth/credentials.js';
 import { isQwenError, redactSecrets } from '../protocol/errors.js';
 import { nextRawConfig } from '../runtime/model-preferences.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
+  ACCOUNTS_ACTIVATE_PATH,
+  ACCOUNTS_PATH,
+  ACCOUNTS_REMOVE_PATH,
+  ACCOUNTS_RENAME_PATH,
+  type AccountLoginMode,
   BILLING_TURN_PATH,
   DATA_POLICY_PATH,
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
+  LOGIN_CANCEL_PATH,
   LOGIN_PAT_PATH,
   LOGIN_START_PATH,
   LOGIN_STATUS_PATH,
@@ -195,6 +202,17 @@ function queryParam(rawUrl: string | undefined, key: string): string | null {
   }
 }
 
+function optionalAccountId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+function parseLoginMode(value: unknown): AccountLoginMode | undefined {
+  if (value === undefined) return undefined;
+  return value === 'add' || value === 'relogin' ? value : undefined;
+}
+
 function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefinition> {
   const routes: readonly RouteDefinition[] = [
     {
@@ -240,8 +258,118 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       handlers: {
         GET: async ({ res, rawUrl, runtime, signal }) => {
           const force = queryParam(rawUrl, 'force') === '1';
-          const status = await runtime!.buildStatusResponse(force, signal);
+          const accountId = optionalAccountId(queryParam(rawUrl, 'accountId'));
+          if (accountId !== undefined && !isValidAccountId(accountId)) {
+            sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+            return;
+          }
+          const status = await runtime!.buildStatusResponse(force, signal, {
+            ...(accountId !== undefined ? { accountId } : {}),
+          });
           sendJson(res, 200, status);
+        },
+      },
+    },
+    {
+      path: ACCOUNTS_PATH,
+      requiresSite: true,
+      handlers: {
+        GET: async ({ res, rawUrl, runtime, signal }) => {
+          const force = queryParam(rawUrl, 'force') === '1';
+          const result = await runtime!.listAccounts({ force, signal });
+          sendJson(res, 200, result);
+        },
+      },
+    },
+    {
+      path: ACCOUNTS_ACTIVATE_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const accountId = optionalAccountId(body.accountId);
+            if (!accountId || !isValidAccountId(accountId)) {
+              sendJson(res, 400, {
+                error: 'invalid-account-id',
+                hint: '必须提供有效的 accountId。',
+              });
+              return;
+            }
+            const result = await runtime!.activateAccount(accountId);
+            sendJson(res, 200, { ok: true, siteId, activeAccountId: result.activeAccountId });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'CREDENTIALS_MISSING' ? 404 : 400;
+            sendJson(res, status, {
+              error: 'account-activate-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
+        },
+      },
+    },
+    {
+      path: ACCOUNTS_RENAME_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const accountId = optionalAccountId(body.accountId);
+            if (!accountId || !isValidAccountId(accountId)) {
+              sendJson(res, 400, {
+                error: 'invalid-account-id',
+                hint: '必须提供有效的 accountId。',
+              });
+              return;
+            }
+            const alias = typeof body.alias === 'string' ? body.alias : undefined;
+            const result = await runtime!.renameAccount(accountId, alias);
+            sendJson(res, 200, {
+              ok: true,
+              siteId,
+              accountId: result.accountId,
+              ...(result.alias !== undefined ? { alias: result.alias } : {}),
+            });
+          } catch (error) {
+            const status = isQwenError(error) && error.code === 'CREDENTIALS_MISSING' ? 404 : 400;
+            sendJson(res, status, {
+              error: 'account-rename-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
+        },
+      },
+    },
+    {
+      path: ACCOUNTS_REMOVE_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
+          try {
+            const body = await readJsonBody(req, signal);
+            const accountId = optionalAccountId(body.accountId);
+            if (!accountId || !isValidAccountId(accountId)) {
+              sendJson(res, 400, {
+                error: 'invalid-account-id',
+                hint: '必须提供有效的 accountId。',
+              });
+              return;
+            }
+            const result = await runtime!.removeAccount(accountId);
+            sendJson(res, 200, {
+              ok: true,
+              siteId,
+              removed: result.removed,
+              removedId: result.removedId,
+              activeAccountId: result.activeAccountId,
+            });
+          } catch (error) {
+            sendJson(res, 400, {
+              error: 'account-remove-failed',
+              hint: redactSecrets(error, 200),
+            });
+          }
         },
       },
     },
@@ -299,12 +427,36 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       path: LOGIN_START_PATH,
       requiresSite: true,
       handlers: {
-        POST: async ({ res, runtime }) => {
+        POST: async ({ req, res, runtime, signal }) => {
           try {
-            const started = await runtime!.startLogin();
+            const body = await readJsonBody(req, signal);
+            if (body.mode !== undefined && parseLoginMode(body.mode) === undefined) {
+              sendJson(res, 400, {
+                error: 'invalid-login-mode',
+                hint: 'mode 必须为 "add" 或 "relogin"。',
+              });
+              return;
+            }
+            const mode = parseLoginMode(body.mode);
+            const accountId = optionalAccountId(body.accountId);
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
+            const alias = typeof body.alias === 'string' ? body.alias : undefined;
+            const started = await runtime!.startLogin({
+              ...(mode !== undefined ? { mode } : {}),
+              ...(accountId !== undefined ? { accountId } : {}),
+              ...(alias !== undefined ? { alias } : {}),
+            });
             sendJson(res, 200, started);
           } catch (error) {
-            sendJson(res, 500, { error: 'login-start-failed', hint: redactSecrets(error, 200) });
+            const status =
+              isQwenError(error) &&
+              (error.code === 'API_ERROR' || error.code === 'CREDENTIALS_MISSING')
+                ? 400
+                : 500;
+            sendJson(res, status, { error: 'login-start-failed', hint: redactSecrets(error, 200) });
           }
         },
       },
@@ -315,6 +467,16 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       handlers: {
         GET: ({ res, runtime }) => {
           sendJson(res, 200, runtime!.getLoginStatus());
+        },
+      },
+    },
+    {
+      path: LOGIN_CANCEL_PATH,
+      requiresSite: true,
+      handlers: {
+        POST: ({ res, siteId, runtime }) => {
+          runtime!.cancelLogin();
+          sendJson(res, 200, { ok: true, siteId, login: runtime!.getLoginStatus() });
         },
       },
     },
@@ -333,10 +495,34 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               });
               return;
             }
-            const credential = await runtime!.loginWithPat(token, signal);
+            if (body.mode !== undefined && parseLoginMode(body.mode) === undefined) {
+              sendJson(res, 400, {
+                error: 'invalid-login-mode',
+                hint: 'mode 必须为 "add" 或 "relogin"。',
+              });
+              return;
+            }
+            const mode = parseLoginMode(body.mode);
+            const accountId = optionalAccountId(body.accountId);
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
+            const alias = typeof body.alias === 'string' ? body.alias : undefined;
+            const credential = await runtime!.loginWithPat(token, {
+              ...(mode !== undefined ? { mode } : {}),
+              ...(accountId !== undefined ? { accountId } : {}),
+              ...(alias !== undefined ? { alias } : {}),
+              signal,
+            });
+            const resolvedAccountId =
+              mode === 'relogin'
+                ? (accountId ?? runtime!.activeAccountId())
+                : runtime!.activeAccountId();
             sendJson(res, 200, {
               ok: true,
               siteId,
+              ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
               account: {
                 id: credential.user.id,
                 name: credential.user.name,
@@ -345,7 +531,13 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               },
             });
           } catch (error) {
-            const status = isQwenError(error) && error.code === 'PAT_INVALID' ? 401 : 500;
+            const status =
+              isQwenError(error) && error.code === 'PAT_INVALID'
+                ? 401
+                : isQwenError(error) &&
+                    (error.code === 'API_ERROR' || error.code === 'CREDENTIALS_MISSING')
+                  ? 400
+                  : 500;
             sendJson(res, status, { error: 'pat-login-failed', hint: redactSecrets(error, 200) });
           }
         },
@@ -355,10 +547,22 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       path: LOGOUT_PATH,
       requiresSite: true,
       handlers: {
-        POST: async ({ res, siteId, runtime }) => {
+        POST: async ({ req, res, siteId, runtime, signal }) => {
           try {
-            const removed = await runtime!.logout();
-            sendJson(res, 200, { ok: true, removed, siteId });
+            const body = await readJsonBody(req, signal);
+            const accountId = optionalAccountId(body.accountId);
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
+            const result = await runtime!.removeAccount(accountId);
+            sendJson(res, 200, {
+              ok: true,
+              removed: result.removed,
+              removedId: result.removedId,
+              activeAccountId: result.activeAccountId,
+              siteId,
+            });
           } catch (error) {
             sendJson(res, 500, { error: 'logout-failed', hint: redactSecrets(error, 200) });
           }
@@ -369,10 +573,20 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       path: IDENTITIES_PATH,
       requiresSite: true,
       handlers: {
-        GET: async ({ res, siteId, runtime, signal }) => {
+        GET: async ({ res, rawUrl, siteId, runtime, signal }) => {
           try {
-            const identities = await runtime!.listIdentities(signal);
-            sendJson(res, 200, { siteId, identities });
+            const accountId = optionalAccountId(queryParam(rawUrl, 'accountId'));
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
+            const identities = await runtime!.listIdentities(signal, accountId);
+            const activeAccountId = accountId ?? runtime!.activeAccountId() ?? undefined;
+            sendJson(res, 200, {
+              siteId,
+              ...(activeAccountId !== undefined ? { accountId: activeAccountId } : {}),
+              identities,
+            });
           } catch (error) {
             const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 500;
             sendJson(res, status, {
@@ -395,10 +609,19 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               sendJson(res, 400, { error: 'invalid-target', hint: 'target 必须为 "c" 或 "biz"。' });
               return;
             }
+            const accountId = optionalAccountId(body.accountId);
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
             const teamId = typeof body.teamId === 'string' ? body.teamId.trim() : undefined;
             const orgId = typeof body.orgId === 'string' ? body.orgId.trim() : undefined;
-            await runtime!.switchIdentity({ target, teamId, orgId }, signal);
-            sendJson(res, 200, { ok: true, siteId });
+            await runtime!.switchIdentity({ target, teamId, orgId }, signal, accountId);
+            sendJson(res, 200, {
+              ok: true,
+              siteId,
+              ...(accountId !== undefined ? { accountId } : {}),
+            });
           } catch (error) {
             const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
             sendJson(res, status, {
@@ -424,7 +647,12 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               });
               return;
             }
-            const dataPolicy = await runtime!.updateDataPolicy(mode, signal);
+            const accountId = optionalAccountId(body.accountId);
+            if (accountId !== undefined && !isValidAccountId(accountId)) {
+              sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+              return;
+            }
+            const dataPolicy = await runtime!.updateDataPolicy(mode, signal, accountId);
             sendJson(res, 200, { ok: true, siteId, dataPolicy });
           } catch (error) {
             const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
@@ -465,8 +693,13 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
       path: PING_PATH,
       requiresSite: true,
       handlers: {
-        GET: async ({ res, runtime, signal }) => {
-          const result = await runtime!.ping(signal);
+        GET: async ({ res, rawUrl, runtime, signal }) => {
+          const accountId = optionalAccountId(queryParam(rawUrl, 'accountId'));
+          if (accountId !== undefined && !isValidAccountId(accountId)) {
+            sendJson(res, 400, { error: 'invalid-account-id', hint: '账号 ID 格式无效。' });
+            return;
+          }
+          const result = await runtime!.ping(signal, accountId);
           sendJson(res, result.ok ? 200 : 502, result);
         },
       },

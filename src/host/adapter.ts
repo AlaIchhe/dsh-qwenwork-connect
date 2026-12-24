@@ -119,6 +119,7 @@ export interface QwenWorkAdapterOptions {
     siteId: SiteId,
     sessionId: string,
     purpose?: string,
+    accountId?: string,
   ) => string | undefined;
   readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
@@ -375,8 +376,24 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     const effectiveIsReasoning = titleSubtask !== undefined ? false : entry.isReasoning;
     const effectiveModelParams =
       titleSubtask !== undefined ? titleSubtask.requestOverrides : entry.modelParams;
+    const capturedAccount =
+      typeof runtime.captureActiveAccount === 'function'
+        ? await runtime.captureActiveAccount()
+        : undefined;
+    checkAbort(options.signal);
+    const activeAccountId =
+      capturedAccount?.accountId ??
+      (typeof runtime.activeAccountId === 'function'
+        ? (runtime.activeAccountId() ?? undefined)
+        : undefined);
+    const pacingScope =
+      typeof runtime.pacingScopeKey === 'function'
+        ? runtime.pacingScopeKey(activeAccountId)
+        : runtime.siteId;
+
     const traceTarget = {
       siteId: runtime.siteId,
+      ...(activeAccountId !== undefined ? { accountId: activeAccountId } : {}),
       model: effectiveModel,
       protocol: effectiveProtocol,
     };
@@ -390,14 +407,15 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
     try {
       await this.pacer.wait(
-        runtime.siteId,
+        pacingScope,
         effectiveModel,
         () => runtime.config().pacing,
         options.signal,
       );
       checkAbort(options.signal);
       const billingSessionId = hasExplicitSession
-        ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose) ?? sessionId)
+        ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose, activeAccountId) ??
+          sessionId)
         : sessionId;
       // Turn numbers are local to the executing session. Two delegated tasks can
       // share a billing row without their independent first turns colliding.
@@ -413,7 +431,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
               )
             : undefined;
       startedAt = Date.now();
-      const { response, requestId, traceId, events } = await runtime.openModelStream({
+      const streamOptions = {
         protocol: effectiveProtocol,
         input: {
           model: effectiveModel,
@@ -443,7 +461,14 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         firstContentTimeoutMs: cfg.timeouts.firstContentMs,
         idleTimeoutMs: cfg.timeouts.idleMs,
         extraHeaders: attributionHeaders(),
-        onHeaders: (info) => {
+        onHeaders: (info: {
+          readonly status: number;
+          readonly requestId?: string;
+          readonly traceId?: string;
+          readonly contentType: string | null;
+          readonly maasBaseUrl: string;
+          readonly path: string;
+        }) => {
           upstreamIdentity = {
             ...(info.requestId !== undefined ? { requestId: info.requestId } : {}),
             ...(info.traceId !== undefined ? { traceId: info.traceId } : {}),
@@ -458,7 +483,10 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
             ms: Date.now() - startedAt,
           });
         },
-      });
+      };
+      const { response, requestId, traceId, events } = capturedAccount
+        ? await capturedAccount.openModelStream(streamOptions)
+        : await runtime.openModelStream(streamOptions);
       upstreamIdentity = {
         ...(requestId !== undefined ? { requestId } : {}),
         ...(traceId !== undefined ? { traceId } : {}),
@@ -496,12 +524,14 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       if (firstContentAt !== null && outputChars > 0) {
         const endedAt = Date.now();
         const genMs = endedAt - firstContentAt;
-        runtime.recordPerf(effectiveModel, {
+        const sample = {
           ttftMs: firstContentAt - startedAt,
           charsPerSec: genMs > 0 ? (outputChars / genMs) * 1000 : 0,
           totalMs: endedAt - startedAt,
           outputChars,
-        });
+        };
+        if (capturedAccount) capturedAccount.recordPerf(effectiveModel, sample);
+        else runtime.recordPerf(effectiveModel, sample, activeAccountId);
       }
 
       this.tracer?.record('stream-end', {
@@ -516,7 +546,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     } catch (error) {
       if (error instanceof LlmError && error.code === 'RATE_LIMIT') {
         this.pacer.recordRateLimit(
-          runtime.siteId,
+          pacingScope,
           effectiveModel,
           error.failure?.providerRetryAfterMs,
           () => runtime.config().pacing,

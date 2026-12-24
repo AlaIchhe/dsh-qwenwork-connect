@@ -5,8 +5,7 @@ import {
   SegmentedQuotaBar,
   Stack,
 } from 'dsh-provider-ui';
-import type { SiteStatusResponse } from '../../shared/contracts.js';
-import { quotaView } from '../display.js';
+import { type QuotaDisplayLike, quotaView } from '../display.js';
 import { formatNumber, type TranslateFn } from '../i18n.js';
 import { Caption } from './Layout.js';
 
@@ -16,7 +15,7 @@ function formatResetTime(raw: string): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-export function QuotaBar(props: { readonly status: SiteStatusResponse; readonly t: TranslateFn }) {
+export function QuotaBar(props: { readonly status: QuotaDisplayLike; readonly t: TranslateFn }) {
   const { status, t } = props;
   const { wallets, nextResetAt } = status;
   const { remaining, total, percent, usedPercent } = quotaView(status);

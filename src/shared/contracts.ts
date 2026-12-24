@@ -10,8 +10,13 @@ export const PLUGIN_CORDIS_NAME = 'llm-qwenwork';
 
 export const ROUTE_PREFIX = '/plugins/dsh-qwenwork-connect';
 export const STATUS_PATH = `${ROUTE_PREFIX}/status`;
+export const ACCOUNTS_PATH = `${ROUTE_PREFIX}/accounts`;
+export const ACCOUNTS_ACTIVATE_PATH = `${ROUTE_PREFIX}/accounts/activate`;
+export const ACCOUNTS_RENAME_PATH = `${ROUTE_PREFIX}/accounts/rename`;
+export const ACCOUNTS_REMOVE_PATH = `${ROUTE_PREFIX}/accounts/remove`;
 export const LOGIN_START_PATH = `${ROUTE_PREFIX}/login/start`;
 export const LOGIN_STATUS_PATH = `${ROUTE_PREFIX}/login/status`;
+export const LOGIN_CANCEL_PATH = `${ROUTE_PREFIX}/login/cancel`;
 export const LOGIN_PAT_PATH = `${ROUTE_PREFIX}/login/pat`;
 export const LOGOUT_PATH = `${ROUTE_PREFIX}/logout`;
 export const IDENTITIES_PATH = `${ROUTE_PREFIX}/identities`;
@@ -143,6 +148,39 @@ export interface SettingsResponse {
   readonly settings: PluginSettingsSnapshot;
 }
 
+export type AccountLoginMode = 'add' | 'relogin';
+
+export interface SiteAccountItem {
+  readonly id: string;
+  readonly alias?: string;
+  readonly active: boolean;
+  readonly status: 'signed-in' | 'signed-out' | 'unavailable';
+  readonly nickname?: string;
+  readonly account?: string;
+  readonly organizationName?: string;
+  readonly accountTarget: 'c' | 'biz';
+  readonly loginMethod: 'device-flow' | 'pat' | 'identity-switch';
+  readonly createdAt: number;
+  readonly remaining?: number;
+  readonly used?: number;
+  readonly total?: number;
+  readonly usedPercentage?: number;
+  readonly tierName?: string;
+  readonly tier?: string;
+  readonly isPersonal?: boolean;
+  readonly nextDueDate?: string;
+  readonly nextResetAt?: string;
+  readonly wallets?: WalletBreakdown;
+  readonly creditBaseline?: number;
+  readonly error?: StatusErrorPayload;
+}
+
+export interface AccountsListResponse {
+  readonly siteId: SiteId;
+  readonly activeAccountId: string | null;
+  readonly accounts: readonly SiteAccountItem[];
+}
+
 export interface SiteStatusResponse {
   readonly status: 'signed-in' | 'signed-out' | 'unavailable';
   readonly provider: string;
@@ -150,6 +188,8 @@ export interface SiteStatusResponse {
   readonly siteLabel: string;
   readonly gateway: string;
   readonly maasBaseUrl?: string;
+  readonly activeAccountId?: string;
+  readonly accountAlias?: string;
   readonly nickname?: string;
   readonly account?: string;
   readonly organizationName?: string;
@@ -164,6 +204,7 @@ export interface SiteStatusResponse {
   readonly nextResetAt?: string;
   readonly wallets?: WalletBreakdown;
   readonly creditBaseline?: number;
+  readonly accounts?: readonly SiteAccountItem[];
   readonly models?: readonly CardModelItem[];
   readonly perf?: PerfSummary;
   readonly dataPolicy?: DataPolicyState;
@@ -173,12 +214,14 @@ export interface SiteStatusResponse {
 
 export interface IdentitiesResponse {
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly identities: readonly IdentityItem[];
 }
 
 export interface PingResponse {
   readonly ok: boolean;
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly gateway: string;
   readonly gatewayLatencyMs: number;
   readonly maasBaseUrl?: string;
@@ -200,6 +243,8 @@ export interface LoginStatusResponse {
   readonly url: string | null;
   readonly error: string | null;
   readonly account: LoginAccountSummary | null;
+  readonly mode?: AccountLoginMode;
+  readonly accountId?: string | null;
   readonly siteId: SiteId;
   readonly siteLabel: string;
 }
@@ -207,6 +252,8 @@ export interface LoginStatusResponse {
 export interface LoginStartResponse {
   readonly phase: LoginPhase;
   readonly url: string;
+  readonly mode?: AccountLoginMode;
+  readonly accountId?: string | null;
   readonly siteId: SiteId;
 }
 
@@ -221,6 +268,8 @@ export type TurnBillingMatch = 'exact' | 'span' | 'index' | 'none';
 export interface TurnBillingResponse {
   readonly ok: true;
   readonly siteId: SiteId;
+  readonly accountId?: string;
+  readonly accountLabel?: string;
   readonly sessionId: string;
   readonly turn: number;
   readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
