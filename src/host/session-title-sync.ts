@@ -20,9 +20,9 @@ import type {
   OptionalSessionQueryService,
   OptionalSessionsService,
   OptionalSessionTitleService,
-  SessionLogSnapshotLike,
   SessionLike,
   SessionLikeEvent,
+  SessionLogSnapshotLike,
 } from './dsh-services.js';
 
 type TitleSource = 'title' | 'descriptor';
