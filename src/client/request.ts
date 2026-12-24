@@ -7,6 +7,8 @@ export function errorMessage(error: unknown): string {
 
 interface RequestOptions {
   siteId?: SiteId;
+  /** Bind to the displayed account, not the host's potentially newer active account. */
+  accountId?: string;
   method?: 'POST';
   body?: object;
   signal?: AbortSignal;
@@ -15,11 +17,20 @@ interface RequestOptions {
 
 /** Host routes return JSON objects, including { hint?, error } on HTTP errors. */
 export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { siteId, body, signal, force } = options;
-  const base = siteId === undefined ? path : pathForSite(path, siteId);
-  const url = force ? `${base}${base.includes('?') ? '&' : '?'}force=1` : base;
+  const { siteId, accountId, signal, force } = options;
+  const method = options.method ?? (options.body === undefined ? 'GET' : 'POST');
+  let url = siteId === undefined ? path : pathForSite(path, siteId);
+  let body = options.body;
+  if (accountId !== undefined) {
+    if (method === 'GET') {
+      url += `${url.includes('?') ? '&' : '?'}accountId=${encodeURIComponent(accountId)}`;
+    } else {
+      body = { ...body, accountId };
+    }
+  }
+  if (force) url += `${url.includes('?') ? '&' : '?'}force=1`;
   const response = await fetch(url, {
-    method: options.method ?? (body === undefined ? 'GET' : 'POST'),
+    method,
     headers: {
       accept: 'application/json',
       ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -37,7 +48,11 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
     const detail = payload?.hint ?? payload?.error;
     throw new Error(typeof detail === 'string' && detail ? detail : `HTTP ${response.status}`);
   }
-  if (!payload || (siteId && payload.siteId !== undefined && payload.siteId !== siteId)) {
+  if (
+    !payload ||
+    (siteId && payload.siteId !== undefined && payload.siteId !== siteId) ||
+    (accountId !== undefined && payload.accountId !== undefined && payload.accountId !== accountId)
+  ) {
     throw new Error(`HTTP ${response.status}: invalid response`);
   }
   return payload as T;

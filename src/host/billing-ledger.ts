@@ -103,6 +103,10 @@ function inSpan(row: BillingLedgerRow, span: TurnSpan, nextStart: number | undef
 }
 
 export function attributeTurn(input: AttributionInput): Attribution {
+  return attributeWithRows(input).attribution;
+}
+
+function attributeWithRows(input: AttributionInput) {
   const now = input.now ?? Date.now();
   const selfRows = input.self?.rows ?? [];
   const subtaskLedgers = (input.subtasks ?? []).filter(
@@ -112,14 +116,17 @@ export function attributeTurn(input: AttributionInput): Attribution {
   const allLedgers = input.self === undefined ? subtaskLedgers : [input.self, ...subtaskLedgers];
   const sessionCredits = allLedgers.reduce((sum, ledger) => sum - ledger.sessionAmount, 0);
   const sessionRows = allLedgers.reduce((sum, ledger) => sum + ledger.rows.length, 0);
-  const base: Attribution = {
-    match: 'none',
-    credits: 0,
-    transactions: 0,
-    settling: false,
-    sessionCredits,
-    sessionRows,
-  };
+  const result = (match: TurnBillingMatch, rows: BillingLedgerRow[], settling = false) => ({
+    rows,
+    attribution: {
+      match,
+      credits: spendOf(rows),
+      transactions: transactionsOf(rows),
+      settling,
+      sessionCredits,
+      sessionRows,
+    },
+  });
 
   const span = input.spans.find((entry) => entry.turn === input.turn);
   const nextStart = span === undefined ? undefined : nextSpanStart(input.spans, span);
@@ -146,14 +153,7 @@ export function attributeTurn(input: AttributionInput): Attribution {
           : subtaskRows.filter(
               (row) => !seenSubtaskRows.has(row) && inSpan(row, span, nextStart, now),
             );
-      const matched = [...exactSelf, ...exactSubtasks, ...spanSubtasks];
-      return {
-        ...base,
-        match: 'exact',
-        credits: spendOf(matched),
-        transactions: transactionsOf(matched),
-        settling: spanSettling,
-      };
+      return result('exact', [...exactSelf, ...exactSubtasks, ...spanSubtasks], spanSettling);
     }
   }
 
@@ -162,14 +162,7 @@ export function attributeTurn(input: AttributionInput): Attribution {
       (row) => !input.otherTurnIds?.has(row.turnId) && inSpan(row, span, nextStart, now),
     );
     const matchedSubtasks = subtaskRows.filter((row) => inSpan(row, span, nextStart, now));
-    const matched = [...matchedSelf, ...matchedSubtasks];
-    return {
-      ...base,
-      match: 'span',
-      credits: spendOf(matched),
-      transactions: transactionsOf(matched),
-      settling: spanSettling,
-    };
+    return result('span', [...matchedSelf, ...matchedSubtasks], spanSettling);
   }
 
   if (input.mergeMode === 'turn' && input.self !== undefined && !input.self.truncated) {
@@ -184,16 +177,11 @@ export function attributeTurn(input: AttributionInput): Attribution {
     if (rank >= 0) {
       const ascending = [...selfRows].sort((a, b) => a.epochMs - b.epochMs);
       const hit = ascending[rank];
-      return {
-        ...base,
-        match: 'index',
-        credits: hit === undefined ? 0 : spendOf([hit]),
-        transactions: hit?.transactions ?? 0,
-      };
+      if (hit !== undefined) return result('index', [hit]);
     }
   }
 
-  return base;
+  return result('none', []);
 }
 
 export interface BillingLedgerDeps {
@@ -219,16 +207,18 @@ const ERROR_TEXT = {
   LEDGER_UNAVAILABLE: '账单读取失败，稍后自动重试。',
 } as const;
 
-interface CandidateResult {
-  readonly siteId: SiteId;
-  readonly accountId?: string;
-  readonly accountLabel?: string;
-  readonly runtime: SiteRuntime;
-  readonly self?: BillingLedger;
-  readonly subtasks: readonly (BillingLedger | undefined)[];
-  readonly fetched: boolean;
-  /** 3 = matched this exact turn/span, 2 = has ledger rows, 1 = valid empty ledger (free model), 0 = read failed. */
-  readonly rank: 0 | 1 | 2 | 3;
+// Combine only snapshots for the same site and billing session. A turn ID is
+// deterministic across accounts, so identical IDs here represent distinct costs.
+function mergeLedgers(parts: readonly (BillingLedger | undefined)[]): BillingLedger | undefined {
+  const ledgers = parts.filter((ledger) => ledger !== undefined);
+  if (ledgers.length <= 1) return ledgers[0];
+  return {
+    billingSessionId: ledgers[0]!.billingSessionId,
+    rows: ledgers.flatMap((ledger) => ledger.rows),
+    sessionAmount: ledgers.reduce((sum, ledger) => sum + ledger.sessionAmount, 0),
+    pages: ledgers.reduce((sum, ledger) => sum + ledger.pages, 0),
+    truncated: ledgers.some((ledger) => ledger.truncated),
+  };
 }
 
 export async function readTurnBilling(
@@ -294,202 +284,143 @@ export async function readTurnBilling(
         ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
         : [preferred];
 
-  let best: CandidateResult | undefined;
+  const root = ids.root;
+  const subtaskIds = [...new Set(ids.subtasks)].filter((id) => id !== root);
+  const read = {
+    force: params.force === true,
+    ...(span !== undefined && Number.isFinite(span.startedAt)
+      ? { olderThanMs: span.startedAt - SLACK_BEFORE_MS }
+      : {}),
+  };
+  let best: TurnBillingResponse | undefined;
+  let bestRank = -1;
   for (const siteId of candidates) {
     const runtime = deps.runtimes.get(siteId);
     if (runtime === undefined) continue;
-    const siteMergeMode = runtime.config().billing.mergeMode;
-    const siteExpectedTurnId =
-      siteMergeMode === 'turn'
-        ? deterministicTurnRequestId(siteId, ids.root, params.sessionId, params.turn)
-        : undefined;
-    const siteExpectedSubtaskTurnIds =
-      siteMergeMode === 'turn' && ids.subtasks.length > 0
-        ? new Set(
-            ids.subtasks
-              .map((subId) =>
-                deterministicTurnRequestId(siteId, subId, params.sessionId, params.turn),
-              )
-              .filter((value): value is string => value !== undefined),
-          )
-        : undefined;
-
-    // Ensure the runtime has synced saved accounts before enumerating candidates.
-    if (typeof runtime.hasCredential === 'function') {
-      await runtime.hasCredential().catch(() => false);
-    }
-    const knownAccountIds =
-      typeof runtime.listAccountIds === 'function' ? runtime.listAccountIds() : [];
-    const activeId =
-      typeof runtime.activeAccountId === 'function'
-        ? (runtime.activeAccountId() ?? undefined)
-        : undefined;
-    const preferredAccountId = ids.siteId === siteId ? ids.accountId : undefined;
-    const accountCandidates: (string | undefined)[] = [];
-    const pushAccount = (id: string | undefined) => {
-      if (id !== undefined && !accountCandidates.includes(id)) accountCandidates.push(id);
-    };
-    pushAccount(preferredAccountId);
-    pushAccount(activeId);
-    for (const id of knownAccountIds) pushAccount(id);
-    if (accountCandidates.length === 0) accountCandidates.push(undefined);
-
-    for (const accountId of accountCandidates) {
-      let ledgers: Map<string, BillingLedger | undefined>;
-      try {
-        ledgers = await runtime.readBillingLedgers(
-          [ids.root, ...ids.subtasks],
-          {
-            force: params.force === true,
-            ...(span !== undefined && Number.isFinite(span.startedAt)
-              ? { olderThanMs: span.startedAt - SLACK_BEFORE_MS }
-              : {}),
-          },
+    const mergeMode = runtime.config().billing.mergeMode;
+    // Sync the vault once before enumerating saved accounts. The current
+    // binding alone cannot identify every request made earlier in this turn.
+    await runtime.hasCredential?.().catch(() => false);
+    const accounts = runtime.listAccountIds?.() ?? [];
+    const boundAccount = ids.siteId === siteId ? ids.accountId : undefined;
+    const accountIds = accounts.length
+      ? accounts
+      : [boundAccount ?? runtime.activeAccountId?.() ?? undefined];
+    const snapshots = await Promise.all(
+      accountIds.map(async (accountId) => {
+        const ledgers = await runtime
+          .readBillingLedgers([root, ...subtaskIds], read, accountId)
+          .catch((error) => {
+            deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
+            return new Map<string, BillingLedger | undefined>();
+          });
+        const get = (id: string) => ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId);
+        return {
           accountId,
-        );
-      } catch (error) {
-        deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
-        ledgers = new Map();
-      }
-      const self = ledgers.get(ids.root) ?? runtime.cachedBillingLedger(ids.root, accountId);
-      const subtasks = ids.subtasks.map(
-        (id) => ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId),
-      );
-      const allRows = [...(self?.rows ?? []), ...subtasks.flatMap((ledger) => ledger?.rows ?? [])];
-      const rowCount = allRows.length;
-      const matchesExactTurn =
-        (siteExpectedTurnId !== undefined &&
-          (self?.rows ?? []).some((row) => row.turnId === siteExpectedTurnId)) ||
-        (siteExpectedSubtaskTurnIds !== undefined &&
-          subtasks.some((ledger) =>
-            (ledger?.rows ?? []).some((row) => siteExpectedSubtaskTurnIds.has(row.turnId)),
-          ));
-      const matchesSpan =
-        span !== undefined &&
-        allRows.some((row) => inSpan(row, span, nextSpanStart(spans, span), Date.now()));
-      const rank: 0 | 1 | 2 | 3 =
-        matchesExactTurn || matchesSpan ? 3 : rowCount > 0 ? 2 : self !== undefined ? 1 : 0;
-      const resolvedAccountId =
-        accountId ??
-        (typeof runtime.activeAccountId === 'function'
-          ? (runtime.activeAccountId() ?? undefined)
-          : undefined);
-      const accountLabel =
-        resolvedAccountId !== undefined && typeof runtime.accountLabel === 'function'
-          ? runtime.accountLabel(resolvedAccountId)
-          : undefined;
-      const current: CandidateResult = {
+          self: get(root),
+          subtasks: subtaskIds.map(get),
+          fetched: ledgers.get(root) !== undefined,
+        };
+      }),
+    );
+    const self = mergeLedgers(snapshots.map((s) => s.self));
+    if (!self) {
+      best ??= failure('LEDGER_UNAVAILABLE', {
         siteId,
-        ...(resolvedAccountId !== undefined ? { accountId: resolvedAccountId } : {}),
-        ...(accountLabel !== undefined ? { accountLabel } : {}),
-        runtime,
-        self,
-        subtasks,
-        fetched: ledgers.get(ids.root) !== undefined,
-        rank,
-      };
-      // Keep the highest-quality result; a valid empty cn ledger must never be replaced by an unauth intl error.
-      if (best === undefined || current.rank > best.rank) best = current;
-      if (rank === 3) break;
+        mergeMode,
+        subtaskCount: subtaskIds.length,
+      });
+      continue;
     }
-    if (best?.rank === 3) break;
-  }
-
-  if (best === undefined) return failure('SITE_UNAVAILABLE', { siteId: preferred });
-  const mergeMode = best.runtime.config().billing.mergeMode;
-  if (best.self === undefined) {
-    return failure('LEDGER_UNAVAILABLE', {
-      siteId: best.siteId,
+    const subtasks = subtaskIds.map((_, i) => mergeLedgers(snapshots.map((s) => s.subtasks[i])));
+    const { attribution, rows } = attributeWithRows({
+      turn: params.turn,
+      spans,
+      self,
+      subtasks,
       mergeMode,
-      subtaskCount: best.subtasks.length,
+      turnCount: history?.turnCount,
+      ...turnKeys(siteId, root, subtaskIds, params, history, spans, mergeMode),
     });
+    const rank =
+      attribution.match === 'exact' ? 3 : rows.length ? 2 : attribution.sessionRows ? 1 : 0;
+    if (rank <= bestRank) continue;
+    bestRank = rank;
+    const matched = new Set(rows);
+    const owners = snapshots.filter((s) =>
+      [s.self, ...s.subtasks].some((ledger) => ledger?.rows.some((row) => matched.has(row))),
+    );
+    const accountId = owners.length === 1 ? owners[0]?.accountId : undefined;
+    const accountLabel = owners
+      .map((s) => s.accountId && (runtime.accountLabel?.(s.accountId) ?? s.accountId))
+      .filter(Boolean)
+      .join(' + ');
+    // Do not present a partial sum as final if an account could not be read.
+    const failed = snapshots.some(
+      (s) => !s.fetched || s.subtasks.some((ledger) => ledger === undefined),
+    );
+    best = {
+      ok: true,
+      siteId,
+      ...(accountId !== undefined ? { accountId } : {}),
+      ...(accountLabel ? { accountLabel } : {}),
+      sessionId: params.sessionId,
+      turn: params.turn,
+      mergeMode,
+      match: attribution.match,
+      credits: attribution.credits,
+      transactions: attribution.transactions,
+      subtaskCount: subtasks.length,
+      settling: attribution.settling,
+      session: { credits: attribution.sessionCredits, rows: attribution.sessionRows },
+      fetchedAt: Date.now(),
+      ...(failed
+        ? {
+            error: {
+              code: 'LEDGER_UNAVAILABLE',
+              message: ERROR_TEXT.LEDGER_UNAVAILABLE,
+              retryable: true,
+            },
+          }
+        : {}),
+    };
+    if (attribution.match === 'exact') break;
   }
+  return best ?? failure('SITE_UNAVAILABLE', { siteId: preferred });
+}
 
+function turnKeys(
+  siteId: SiteId,
+  root: string,
+  subtasks: readonly string[],
+  params: TurnBillingParams,
+  history: TurnHistory | undefined,
+  spans: readonly TurnSpan[],
+  mergeMode: AttributionInput['mergeMode'],
+) {
+  if (mergeMode !== 'turn') return {};
   const siteTurns =
     history?.turnSites === undefined
       ? undefined
       : [...history.turnSites.entries()]
-          .filter(([, sites]) => sites.includes(best.siteId))
+          .filter(([, sites]) => sites.includes(siteId))
           .map(([turn]) => turn)
           .sort((a, b) => a - b);
-  let expectedTurnId: string | undefined;
-  let otherTurnIds: Set<string> | undefined;
-  let expectedSubtaskTurnIds: Set<string> | undefined;
-  if (mergeMode === 'turn') {
-    expectedTurnId = deterministicTurnRequestId(
-      best.siteId,
-      ids.root,
-      params.sessionId,
-      params.turn,
-    );
-    const neighborTurns = new Set<number>();
-    for (const entry of spans) {
-      if (entry.turn !== params.turn) neighborTurns.add(entry.turn);
-    }
-    if (siteTurns !== undefined) {
-      for (const turn of siteTurns) {
-        if (turn !== params.turn) neighborTurns.add(turn);
-      }
-    }
-    if (params.turn > 1) neighborTurns.add(params.turn - 1);
-    neighborTurns.add(params.turn + 1);
-    const others = new Set<string>();
-    for (const otherTurn of neighborTurns) {
-      const id = deterministicTurnRequestId(best.siteId, ids.root, params.sessionId, otherTurn);
-      if (id !== undefined && id !== expectedTurnId) others.add(id);
-    }
-    if (others.size > 0) otherTurnIds = others;
-    if (ids.subtasks.length > 0) {
-      const subIds = new Set<string>();
-      for (const subBillingId of ids.subtasks) {
-        const id = deterministicTurnRequestId(
-          best.siteId,
-          subBillingId,
-          params.sessionId,
-          params.turn,
-        );
-        if (id !== undefined) subIds.add(id);
-      }
-      if (subIds.size > 0) expectedSubtaskTurnIds = subIds;
-    }
+  const expectedTurnId = deterministicTurnRequestId(siteId, root, params.sessionId, params.turn);
+  const neighborTurns = new Set(siteTurns);
+  for (const entry of spans) neighborTurns.add(entry.turn);
+  if (params.turn > 1) neighborTurns.add(params.turn - 1);
+  neighborTurns.add(params.turn + 1);
+  neighborTurns.delete(params.turn);
+  const otherTurnIds = new Set<string>();
+  for (const turn of neighborTurns) {
+    const id = deterministicTurnRequestId(siteId, root, params.sessionId, turn);
+    if (id !== undefined && id !== expectedTurnId) otherTurnIds.add(id);
   }
-  const attribution = attributeTurn({
-    turn: params.turn,
-    spans,
-    self: best.self,
-    subtasks: best.subtasks,
-    mergeMode,
-    turnCount: history?.turnCount,
-    ...(siteTurns === undefined ? {} : { siteTurns }),
-    ...(expectedTurnId === undefined ? {} : { expectedTurnId }),
-    ...(otherTurnIds === undefined ? {} : { otherTurnIds }),
-    ...(expectedSubtaskTurnIds === undefined ? {} : { expectedSubtaskTurnIds }),
-  });
-  const failed = !best.fetched || best.subtasks.some((ledger) => ledger === undefined);
-
-  return {
-    ok: true,
-    siteId: best.siteId,
-    ...(best.accountId !== undefined ? { accountId: best.accountId } : {}),
-    ...(best.accountLabel !== undefined ? { accountLabel: best.accountLabel } : {}),
-    sessionId: params.sessionId,
-    turn: params.turn,
-    mergeMode,
-    match: attribution.match,
-    credits: attribution.credits,
-    transactions: attribution.transactions,
-    subtaskCount: best.subtasks.length,
-    settling: attribution.settling,
-    session: { credits: attribution.sessionCredits, rows: attribution.sessionRows },
-    fetchedAt: Date.now(),
-    ...(failed
-      ? {
-          error: {
-            code: 'LEDGER_UNAVAILABLE',
-            message: ERROR_TEXT.LEDGER_UNAVAILABLE,
-            retryable: true,
-          },
-        }
-      : {}),
-  };
+  const expectedSubtaskTurnIds = new Set<string>();
+  for (const subtask of subtasks) {
+    const id = deterministicTurnRequestId(siteId, subtask, params.sessionId, params.turn);
+    if (id !== undefined) expectedSubtaskTurnIds.add(id);
+  }
+  return { siteTurns, expectedTurnId, otherTurnIds, expectedSubtaskTurnIds };
 }

@@ -25,6 +25,7 @@ const { outputFiles } = await build({
       export { ComposerCredits } from './client/components/ComposerCredits';
       export { TurnBillingBadge } from './client/components/TurnBilling';
       export { readBillingPerTurn, setBillingPerTurn } from './client/billing-store';
+      export { fetchSiteStatus } from './client/store';
       export { ModelsSection } from './client/components/ModelsSection';
       export { QuotaBar } from './client/components/QuotaBar';
       export { IdentitiesSection } from './client/components/IdentitiesSection';
@@ -67,6 +68,7 @@ const {
   TurnBillingBadge,
   readBillingPerTurn,
   setBillingPerTurn,
+  fetchSiteStatus,
   ModelsSection,
   QuotaBar,
   IdentitiesSection,
@@ -1369,4 +1371,72 @@ test('PluginCard renders multi-account cards, switches active account, and Compo
     );
   });
   assert.match(container.textContent ?? '', /China \(\.cn\) · Work · 900/);
+});
+
+test('PluginCard binds identity and privacy actions to the displayed account across status changes', async (t) => {
+  const { container, root } = setupDom(t);
+  const siteId = 'intl';
+  let activeAccountId = 'acc-a';
+  const policy = { mode: 'private', modifiable: true, userType: 'personal' };
+  const pending = Promise.withResolvers<Response>();
+  const identityQueries: string[] = [];
+  const writes: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const { pathname, searchParams } = new URL(String(url), 'https://dsh.local');
+    if (pathname === STATUS_PATH) {
+      return Response.json({
+        siteId,
+        activeAccountId,
+        status: 'signed-in',
+        nickname: activeAccountId,
+        settings: defaultBillingSettings,
+        dataPolicy: policy,
+      });
+    }
+    if (pathname === IDENTITIES_PATH) {
+      identityQueries.push(searchParams.toString());
+      return Response.json({
+        siteId,
+        accountId: searchParams.get('accountId'),
+        identities: [{ target: 'c', userId: 'person', status: 'active', current: false }],
+      });
+    }
+    writes.push({ pathname, site: searchParams.get('site'), body: JSON.parse(String(init?.body)) });
+    if (pathname === DATA_POLICY_PATH) return pending.promise;
+    return Response.json({ ok: true, siteId, accountId: 'acc-a' });
+  });
+
+  const click = async (label: string) => {
+    const button = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === label || b.getAttribute('aria-label') === label,
+    );
+    assert.ok(button, `missing button: ${label}`);
+    await act(async () => {
+      button.click();
+    });
+  };
+  await act(async () => {
+    root.render(React.createElement(PluginCard, { initialSite: siteId, t: translateEn }));
+  });
+  await click('Load identities');
+  await click('Switch');
+  await click('Advanced');
+  await click('Share conversations');
+  assert.deepEqual(identityQueries, ['site=intl&accountId=acc-a']);
+  assert.deepEqual(writes, [
+    { pathname: IDENTITIES_SWITCH_PATH, site: siteId, body: { target: 'c', accountId: 'acc-a' } },
+    { pathname: DATA_POLICY_PATH, site: siteId, body: { mode: 'shared', accountId: 'acc-a' } },
+  ]);
+
+  // A status poll observes another tab's switch to B before A's privacy response arrives.
+  activeAccountId = 'acc-b';
+  await act(async () => {
+    await fetchSiteStatus(siteId, { force: true });
+  });
+  await act(async () => {
+    pending.resolve(Response.json({ siteId, dataPolicy: { ...policy, mode: 'shared' } }));
+  });
+  const toggle = container.querySelector('button[aria-label="Share conversations"]');
+  assert.equal(toggle?.getAttribute('aria-checked'), 'false');
+  assert.equal(toggle?.hasAttribute('disabled'), false);
 });

@@ -75,6 +75,7 @@ export function useSettingsEditor(t: TranslateFn) {
 
 export function SettingsSection(props: {
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly signedIn: boolean;
   readonly dataPolicy?: DataPolicyState;
   readonly settings: PluginSettingsSnapshot;
@@ -105,6 +106,7 @@ export function SettingsSection(props: {
     try {
       const body = await requestJson<DataPolicyResponse>(DATA_POLICY_PATH, {
         siteId,
+        accountId: props.accountId,
         body: { mode: shared ? 'shared' : 'private' },
         signal,
       });

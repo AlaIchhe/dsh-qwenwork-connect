@@ -34,7 +34,7 @@ import {
   deterministicWindowRequestId,
 } from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
-import type { SiteRuntime } from '../runtime/site-runtime.js';
+import type { AccountRuntime, SiteRuntime } from '../runtime/site-runtime.js';
 import {
   describeModel,
   formatModelDisplayName,
@@ -44,6 +44,7 @@ import {
   resolveModelBadge,
   resolveModelContextWindow,
   resolveModelReasoningOptions,
+  type SubtaskRouteEntry,
 } from '../shared/catalog.js';
 import { type SiteId, siteIdOfProvider } from '../shared/sites.js';
 import type {
@@ -79,9 +80,18 @@ const EFFORT_LABELS: Readonly<Record<ReasoningEffort, string>> = Object.freeze({
 
 interface ResolvedCallContext {
   readonly runtime: SiteRuntime;
+  readonly account?: AccountRuntime;
   readonly entry: ModelCatalogEntry;
+  readonly titleRoute?: SubtaskRouteEntry;
   readonly resolvedModel: LlmResolvedModelInfo;
   readonly defaultEffort?: ReasoningEffort;
+}
+
+function missingCredential(runtime: SiteRuntime): LlmError {
+  return new LlmError(
+    `尚未登录 ${runtime.site.label}，无法加载 chat-modes-v2 模型目录。`,
+    'MISSING_CREDENTIAL',
+  );
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -264,21 +274,27 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   ): Promise<ResolvedCallContext> {
     checkAbort(signal);
     const runtime = this.runtimeForProvider(provider);
-    if (!runtime.hasCatalogLoaded()) {
-      await runtime.refreshCatalog(false);
+    // Bind once, before resolving the model. Prepared calls reuse this context on every retry.
+    let account: AccountRuntime | undefined;
+    if (typeof runtime.captureActiveAccount === 'function') {
+      account = await runtime.captureActiveAccount();
+      checkAbort(signal);
+      if (!account) throw missingCredential(runtime);
+    }
+    const source = account ?? runtime;
+    if (!source.hasCatalogLoaded()) {
+      await source.refreshCatalog(false);
       checkAbort(signal);
     }
 
-    const entry = runtime.findModel(requestedModel);
+    const catalog = account?.catalogMetadata();
+    const entry = account
+      ? catalog?.models.find((model) => model.id === requestedModel)
+      : runtime.findModel(requestedModel);
     if (entry === undefined) {
-      const authed = await runtime.hasCredential();
+      const authed = await source.hasCredential();
       checkAbort(signal);
-      if (!authed) {
-        throw new LlmError(
-          `尚未登录 ${runtime.site.label}，无法加载 chat-modes-v2 模型目录。`,
-          'MISSING_CREDENTIAL',
-        );
-      }
+      if (!authed) throw missingCredential(runtime);
       throw new LlmError(
         `模型 "${requestedModel}" 不在 ${runtime.site.label} 的 chat-modes-v2 目录中。`,
         'INVALID_REQUEST',
@@ -317,7 +333,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
     return {
       runtime,
+      account,
       entry,
+      titleRoute: account
+        ? catalog?.subtaskRouting.title_generation
+        : runtime.subtaskRoute?.('title_generation'),
       resolvedModel,
       defaultEffort: reasoningOptions?.defaultEffort,
     };
@@ -328,7 +348,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     ctx: ResolvedCallContext,
   ): AsyncIterable<StreamChunk> {
     let startedAt = Date.now();
-    const { runtime, entry } = ctx;
+    const { runtime, account, entry } = ctx;
 
     checkAbort(options.signal);
 
@@ -369,23 +389,14 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     let firstContentAt: number | null = null;
     let upstreamIdentity: UpstreamIdentity = {};
 
-    const titleSubtask =
-      options.purpose === 'session-title' ? runtime.subtaskRoute('title_generation') : undefined;
+    const titleSubtask = options.purpose === 'session-title' ? ctx.titleRoute : undefined;
     const effectiveProtocol = titleSubtask?.format ?? entry.format;
     const effectiveModel = titleSubtask?.key ?? entry.id;
     const effectiveIsReasoning = titleSubtask !== undefined ? false : entry.isReasoning;
     const effectiveModelParams =
       titleSubtask !== undefined ? titleSubtask.requestOverrides : entry.modelParams;
-    const capturedAccount =
-      typeof runtime.captureActiveAccount === 'function'
-        ? await runtime.captureActiveAccount()
-        : undefined;
     checkAbort(options.signal);
-    const activeAccountId =
-      capturedAccount?.accountId ??
-      (typeof runtime.activeAccountId === 'function'
-        ? (runtime.activeAccountId() ?? undefined)
-        : undefined);
+    const activeAccountId = account?.accountId;
     const pacingScope =
       typeof runtime.pacingScopeKey === 'function'
         ? runtime.pacingScopeKey(activeAccountId)
@@ -413,6 +424,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         options.signal,
       );
       checkAbort(options.signal);
+      if (account?.isDisposed) throw missingCredential(runtime);
       const billingSessionId = hasExplicitSession
         ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose, activeAccountId) ??
           sessionId)
@@ -484,9 +496,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           });
         },
       };
-      const { response, requestId, traceId, events } = capturedAccount
-        ? await capturedAccount.openModelStream(streamOptions)
-        : await runtime.openModelStream(streamOptions);
+      const { response, requestId, traceId, events } = await (account ?? runtime).openModelStream(
+        streamOptions,
+      );
       upstreamIdentity = {
         ...(requestId !== undefined ? { requestId } : {}),
         ...(traceId !== undefined ? { traceId } : {}),
@@ -530,8 +542,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
           totalMs: endedAt - startedAt,
           outputChars,
         };
-        if (capturedAccount) capturedAccount.recordPerf(effectiveModel, sample);
-        else runtime.recordPerf(effectiveModel, sample, activeAccountId);
+        (account ?? runtime).recordPerf(effectiveModel, sample);
       }
 
       this.tracer?.record('stream-end', {

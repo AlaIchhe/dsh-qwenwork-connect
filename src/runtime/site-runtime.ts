@@ -389,20 +389,29 @@ export class SiteRuntime {
 
   startBackgroundCatalogSync(): void {
     if (this.catalogTimer || this.disposed) return;
-    void this.refreshCatalog(false);
-    this.catalogTimer = setInterval(() => void this.refreshCatalog(false), CATALOG_POLL_MS);
+    this.refreshCatalogInBackground();
+    this.catalogTimer = setInterval(() => this.refreshCatalogInBackground(), CATALOG_POLL_MS);
     this.catalogTimer.unref?.();
   }
 
   onCredentialsReady(): void {
     if (this.disposed) return;
     this.resetAllAccounts();
-    void this.refreshCatalog(true);
+    this.refreshCatalogInBackground(true);
   }
 
-  async refreshCatalog(force = false): Promise<readonly ModelCatalogEntry[]> {
+  private refreshCatalogInBackground(force = false): void {
+    void this.refreshCatalog(force).catch((error) => {
+      if (this.disposed) return;
+      this.options.logger?.warn?.(
+        `dsh-qwenwork-connect: 后台刷新模型目录失败（${this.siteId}）：${redactSecrets(error, 200)}`,
+      );
+    });
+  }
+
+  async refreshCatalog(force = false, accountId?: string): Promise<readonly ModelCatalogEntry[]> {
     if (this.disposed) return this.allModels();
-    const runtime = await this.resolveAccountRuntime();
+    const runtime = await this.resolveAccountRuntime(accountId);
     if (this.disposed) return this.allModels();
     if (!runtime) return [];
     return runtime.refreshCatalog(force);
@@ -933,7 +942,7 @@ export class SiteRuntime {
       this.options.onCatalogChanged?.(this.siteId);
       const nextRuntime = this.activeRuntimeSync();
       if (nextRuntime && !nextRuntime.hasCatalogLoaded()) {
-        void nextRuntime.refreshCatalog(false);
+        this.refreshCatalogInBackground();
       }
     }
     return {
@@ -1115,9 +1124,8 @@ export class SiteRuntime {
     if (!opts.accountId || !isValidAccountId(opts.accountId)) {
       throw new QwenError(QwenErrorCode.API_ERROR, '重新登录必须指定有效的目标账号 ID。');
     }
-    if (!this.isMultiAccountStore) return;
-    const vault = await this.syncVault();
-    if (!vault?.accounts.some((entry) => entry.id === opts.accountId)) {
+    await this.syncVault();
+    if (!this.accountMeta.has(opts.accountId)) {
       throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
     }
   }
@@ -1198,7 +1206,7 @@ export class SiteRuntime {
     let committedAlias = normalizeAccountAlias(opts.alias);
     await this.enqueueIdentityWrite(async () => {
       signal.throwIfAborted();
-      if (!this.isMultiAccountStore) {
+      if (!this.isMultiAccountStore && opts.mode !== 'relogin') {
         await this.options.store.write(this.siteId, cred);
         if (!this.disposed) {
           this.bumpSiteEpoch();
@@ -1211,7 +1219,11 @@ export class SiteRuntime {
       const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
         const outcome = upsertAccountInVault(current, this.siteId, cred, {
           mode: opts.mode ?? 'add',
-          targetAccountId: opts.accountId,
+          // Legacy stores expose acc-default publicly, but the vault adapter
+          // derives its single internal ID from the current credential.
+          targetAccountId: this.isMultiAccountStore
+            ? opts.accountId
+            : (current?.activeAccountId ?? opts.accountId),
           alias: opts.alias,
         });
         savedEntry = outcome.entry;
@@ -1219,7 +1231,7 @@ export class SiteRuntime {
       });
       this.applyVaultSnapshot(updated);
       if (savedEntry) {
-        committedId = savedEntry.id;
+        committedId = this.isMultiAccountStore ? savedEntry.id : LEGACY_SINGLE_ACCOUNT_ID;
         committedAlias = savedEntry.alias;
       }
       if (!this.disposed) {

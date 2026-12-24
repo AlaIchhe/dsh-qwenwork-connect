@@ -255,8 +255,13 @@ function SitePanel(props: {
     }
   };
 
+  const accountId = state?.activeAccountId;
   const handleDataPolicyChanged = (nextPolicy: DataPolicyState) => {
-    patchSiteStatus(activeSite, (prev) => (prev ? { ...prev, dataPolicy: nextPolicy } : prev));
+    patchSiteStatus(activeSite, (prev) =>
+      prev?.status === 'signed-in' && prev.activeAccountId === accountId
+        ? { ...prev, dataPolicy: nextPolicy }
+        : prev,
+    );
   };
 
   const signedIn = state?.status === 'signed-in';
@@ -281,8 +286,9 @@ function SitePanel(props: {
       />
       {signedIn ? (
         <IdentitiesSection
-          key={`${activeSite}:${state?.activeAccountId ?? ''}`}
+          key={accountId}
           siteId={activeSite}
+          accountId={accountId}
           accountLabel={activeAccountLabel}
           disabled={logoutBusy}
           onSwitched={refreshStatus}
@@ -318,7 +324,9 @@ function SitePanel(props: {
       <Caption>{t('loading')}</Caption>
     ) : state.settings ? (
       <SettingsSection
+        key={accountId}
         siteId={activeSite}
+        accountId={accountId}
         signedIn={signedIn}
         dataPolicy={state.dataPolicy}
         settings={state.settings}

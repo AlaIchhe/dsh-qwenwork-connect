@@ -253,16 +253,23 @@ export function upsertAccountInVault(
     if (!target) {
       throw new QwenError(QwenErrorCode.CREDENTIALS_MISSING, '目标账号不存在或已被移除。');
     }
+    // Browser authorization may silently pick a different signed-in user. Never
+    // replace a saved identity (or another account) on an unverified relogin.
+    if (!matchAccountByIdentity([target], credential, siteId)) {
+      throw new QwenError(
+        QwenErrorCode.API_ERROR,
+        '无法确认授权账号与目标账号一致，未更改凭据。请使用原账号重新登录，或选择添加账号。',
+      );
+    }
   } else {
     target = matchAccountByIdentity(existing, credential, siteId);
   }
 
-  const duplicate = matchAccountByIdentity(existing, credential, siteId);
   const accounts: StoredAccountEntry[] = [];
   let savedEntry: StoredAccountEntry;
 
   if (target) {
-    const resolvedAlias = nextAlias ?? target.alias ?? duplicate?.alias;
+    const resolvedAlias = nextAlias ?? target.alias;
     savedEntry = {
       id: target.id,
       ...(resolvedAlias !== undefined ? { alias: resolvedAlias } : {}),
@@ -270,12 +277,7 @@ export function upsertAccountInVault(
       credential,
     };
     for (const row of existing) {
-      if (row.id === target.id) {
-        accounts.push(savedEntry);
-      } else if (duplicate && duplicate.id !== target.id && row.id === duplicate.id) {
-      } else {
-        accounts.push(row);
-      }
+      accounts.push(row.id === target.id ? savedEntry : row);
     }
   } else {
     let id = generateAccountId();

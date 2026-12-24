@@ -653,7 +653,7 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
               return;
             }
             const dataPolicy = await runtime!.updateDataPolicy(mode, signal, accountId);
-            sendJson(res, 200, { ok: true, siteId, dataPolicy });
+            sendJson(res, 200, { ok: true, siteId, accountId, dataPolicy });
           } catch (error) {
             const status = isQwenError(error) && error.code === 'API_UNAUTHORIZED' ? 401 : 400;
             sendJson(res, status, {

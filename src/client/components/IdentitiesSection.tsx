@@ -18,6 +18,7 @@ function identityKey(item: IdentityItem): string {
 
 export function IdentitiesSection(props: {
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly accountLabel?: string;
   readonly disabled?: boolean;
   readonly onSwitched: () => Promise<unknown>;
@@ -42,7 +43,11 @@ export function IdentitiesSection(props: {
     setError(null);
     const { signal, release } = actions.nextSignal();
     try {
-      const body = await requestJson<IdentitiesResponse>(IDENTITIES_PATH, { siteId, signal });
+      const body = await requestJson<IdentitiesResponse>(IDENTITIES_PATH, {
+        siteId,
+        accountId: props.accountId,
+        signal,
+      });
       if (signal.aborted) return;
       if (!Array.isArray(body.identities)) throw new Error(t('requestFailed'));
       setIdentities(body.identities);
@@ -62,6 +67,7 @@ export function IdentitiesSection(props: {
     try {
       await requestJson(IDENTITIES_SWITCH_PATH, {
         siteId,
+        accountId: props.accountId,
         body: {
           target: item.target,
           ...(item.teamId ? { teamId: item.teamId } : {}),

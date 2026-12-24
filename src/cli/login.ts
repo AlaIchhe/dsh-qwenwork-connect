@@ -280,7 +280,7 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
       }
       const [overview, models] = await Promise.all([
         runtime.fetchAccountOverviewCached(true, selected.id),
-        runtime.refreshCatalog(true),
+        runtime.refreshCatalog(true, selected.id),
       ]);
       if (jsonOutput) {
         emitJson({

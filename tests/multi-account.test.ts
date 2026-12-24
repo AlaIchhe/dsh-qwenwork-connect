@@ -22,6 +22,7 @@ import {
   ACCOUNTS_RENAME_PATH,
   CREDENTIAL_SCHEMA_VERSION,
   CREDENTIAL_VAULT_SCHEMA_VERSION,
+  DATA_POLICY_PATH,
   deterministicTurnRequestId,
   FileCredentialStore,
   isValidAccountId,
@@ -34,8 +35,9 @@ import {
   SiteRuntime,
   STATUS_PATH,
   type StoredCredential,
+  upsertAccountInVault,
 } from 'dsh-qwenwork-connect/core';
-import { fakeJwt } from './helpers/fixtures.ts';
+import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = fileURLToPath(new URL('../dist/cli/login.mjs', import.meta.url));
@@ -184,6 +186,79 @@ test('v3 single-account records migrate seamlessly to v4 vault with deterministi
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('relogin requires a verifiable user on the original gateway', () => {
+  const vault = normalizeSiteVault({ token: 'old', user: { id: 'u-a' } }, 'cn');
+  const entry = vault.accounts[0]!;
+  const opts = { mode: 'relogin', targetAccountId: entry.id } as const;
+  const next = { ...entry.credential, token: 'new' };
+  for (const invalid of [
+    { ...next, gatewayOrigin: 'https://other.example.test' },
+    { ...next, user: { ...next.user, id: null } },
+    { ...next, user: { ...next.user, id: 'unknown-user' } },
+  ]) {
+    assert.throws(() => upsertAccountInVault(vault, 'cn', invalid, opts), { code: 'API_ERROR' });
+  }
+  assert.equal(upsertAccountInVault(vault, 'cn', next, opts).entry.credential.token, 'new');
+});
+
+test('legacy stores enforce the same relogin check behind their public account ID', async (t) => {
+  const cred = makeCredential({
+    userId: 'u-a',
+    name: 'Alice',
+    email: 'a@example.com',
+    tokenTag: 'original',
+  });
+  const store = createMemoryStore(cred);
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {},
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('/api/desktop/chat-modes'))
+        return Response.json({ schema_version: 2, catalog: [] });
+      const user = JSON.parse(String(init?.body)).personal_token;
+      return Response.json({ data: { access_token: fakeJwt({ sub: user }), expires_in: 7200 } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const opts = { mode: 'relogin', accountId: runtime.activeAccountId()! } as const;
+  await assert.rejects(runtime.loginWithPat('u-b', opts), { code: 'API_ERROR' });
+  assert.equal(store.value, cred);
+  await runtime.loginWithPat('u-a', opts);
+  assert.equal(store.value?.token, fakeJwt({ sub: 'u-a' }));
+  assert.equal(runtime.activeAccountId(), opts.accountId);
+});
+
+test('background catalog sync contains vault errors, redacts logs and can retry', async (t) => {
+  const warnings: string[] = [];
+  let reads = 0;
+  const store = new DshCredentialStore(() => ({
+    ...createFakeDshCredentials().service,
+    async readRecord() {
+      if (++reads <= 2) throw new Error('read failed: Bearer sensitive-test-value');
+      return undefined;
+    },
+  }));
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {},
+    logger: { warn: (message) => warnings.push(String(message)) },
+  });
+  t.after(() => runtime.dispose());
+  runtime.startBackgroundCatalogSync();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  runtime.onCredentialsReady();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(warnings.length, 2);
+  for (const message of warnings) {
+    assert.match(message, /read failed/);
+    assert.doesNotMatch(message, /sensitive-test-value/);
+  }
+  assert.deepEqual(await runtime.refreshCatalog(), []);
+  assert.equal(reads, 3);
 });
 
 test('SiteRuntime supports dual accounts on one site with isolated caches, refresh, identity switch, dedupe, and logout', async () => {
@@ -337,6 +412,17 @@ test('SiteRuntime supports dual accounts on one site with isolated caches, refre
     assert.equal(cardB?.alias, '工作号');
     assert.equal(cardB?.remaining, 800);
     assert.equal(cardB?.active, true);
+
+    // A different browser/PAT identity must not overwrite A or silently remove B.
+    const beforeRelogin = await store.readVault('cn');
+    await assert.rejects(runtime.loginWithPat('pat-b', { mode: 'relogin', accountId: idA }), {
+      code: 'API_ERROR',
+    });
+    assert.deepEqual(await store.readVault('cn'), beforeRelogin);
+    assert.equal(runtime.activeAccountId(), idB);
+    await runtime.loginWithPat('pat-a2', { mode: 'relogin', accountId: idA });
+    assert.equal(runtime.activeAccountId(), idB);
+    assert.equal((await runtime.getValidCredential({ accountId: idA })).token, credA2.token);
 
     // 3. Re-adding same upstream user A updates A in place and preserves alias (no duplicate entry)
     await runtime.loginWithPat('pat-a2');
@@ -601,20 +687,24 @@ test('readTurnBilling attributes historical turns across accounts on the same si
   const turn2Id = deterministicTurnRequestId('cn', sessionId, sessionId, 2)!;
   const t1 = Date.parse('2026-12-24T10:00:00Z');
   const t2 = Date.parse('2026-12-24T10:05:00Z');
+  let sharedTurn = false;
+  let unavailableA = false;
 
   const fetchImpl: typeof fetch = async (url, init) => {
     const u = String(url);
     const auth = new Headers(init?.headers).get('authorization') ?? '';
     if (u.includes('/user/billings/sessions/')) {
       if (auth.includes(credA.token)) {
+        if (unavailableA) return new Response(null, { status: 503 });
         return Response.json({
           code: 0,
           data: {
             session_amount: -12.5,
             items: [
               {
-                turn_id: turn1Id,
-                turn_time: new Date(t1 + 5000).toISOString(),
+                turn_id: sharedTurn ? turn2Id : turn1Id,
+                // A previous charge may settle inside a later turn's window.
+                turn_time: new Date(t2 + 5000).toISOString(),
                 amount: -12.5,
                 details: [{ transaction_count: 2 }],
               },
@@ -665,12 +755,33 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(res1.credits, 12.5);
     assert.equal(res1.accountId, 'acc-aaaa1111');
     assert.equal(res1.accountLabel, '旧账号A');
+    assert.deepEqual(res1.session, { credits: 16.75, rows: 2 });
 
+    // The first account checked has only a timestamp hit, not this turn's ID.
+    await runtime.activateAccount('acc-aaaa1111');
     const res2 = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 });
     assert.equal(res2.match, 'exact');
     assert.equal(res2.credits, 4.25);
     assert.equal(res2.accountId, 'acc-bbbb2222');
     assert.equal(res2.accountLabel, '新账号B');
+
+    sharedTurn = true;
+    const combined = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2, force: true });
+    assert.equal(combined.match, 'exact');
+    assert.equal(combined.credits, 16.75);
+    assert.equal(combined.transactions, 3);
+    assert.equal(combined.accountId, undefined);
+    assert.equal(combined.accountLabel, '旧账号A + 新账号B');
+    assert.deepEqual(combined.session, { credits: 16.75, rows: 2 });
+    assert.equal(combined.error, undefined);
+
+    unavailableA = true;
+    runtime.invalidateCaches();
+    const partial = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 });
+    assert.equal(partial.credits, 4.25);
+    assert.equal(partial.accountId, 'acc-bbbb2222');
+    assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(partial.error?.retryable, true);
   } finally {
     runtime.dispose();
   }
@@ -712,6 +823,10 @@ test('HTTP routes expose multi-account CRUD, activate, rename, remove, and login
     }
     if (u.includes('/api/v1/deviceToken/poll')) {
       return new Response('', { status: 404 });
+    }
+    if (u.includes('/api/v1/adapter/user/account-settings')) {
+      assert.equal(auth, `Bearer ${credA.token}`);
+      return Response.json({ code: 0, data: { data_sharing_mode: 'shared' } });
     }
     if (u.includes('/api/desktop/chat-modes')) {
       return Response.json({ schema_version: 2, catalog: [] });
@@ -768,6 +883,14 @@ test('HTTP routes expose multi-account CRUD, activate, rename, remove, and login
     assert.equal(statusRes.status, 200);
     assert.equal(statusRes.json.activeAccountId, idB);
     assert.equal((statusRes.json.accounts as unknown[]).length, 2);
+
+    const policy = await invokeRoute(handler, 'POST', DATA_POLICY_PATH, {
+      accountId: idA,
+      mode: 'shared',
+    });
+    assert.equal(policy.status, 200);
+    assert.equal(policy.json.accountId, idA);
+    assert.equal(runtime.activeAccountId(), idB);
 
     const act = await invokeRoute(handler, 'POST', ACCOUNTS_ACTIVATE_PATH, { accountId: idA });
     assert.equal(act.status, 200);
@@ -848,6 +971,38 @@ test('CLI accounts subcommands manage multi-account vault files and preserve v3 
     };
     assert.equal(listed.activeAccountId, 'acc-1111aaaa');
     assert.equal(listed.accounts.length, 2);
+
+    // Intercept the child process's network calls; only Beta may be queried.
+    const mockFetch = `globalThis.fetch = async (url, init) => {
+      if (new Headers(init.headers).get('authorization') !== ${JSON.stringify(`Bearer ${credB.token}`)}) {
+        throw new Error('wrong account');
+      }
+      if (String(url).includes('/api/desktop/chat-modes')) {
+        return Response.json({ schema_version: 2, catalog: [
+          { key: 'beta-only', enable: true, format: 'openai/chat-completions', max_input_tokens: 200000 }
+        ] });
+      }
+      return Response.json({ code: 0, data: { user: { id: 'u-cli-b', name: 'CliBob' },
+        plan: { is_personal_version: true }, quota: { remaining: 500 }, daily_balance: 500 } });
+    };`;
+    const status = await execFileAsync(process.execPath, [
+      '--import',
+      `data:text/javascript,${encodeURIComponent(mockFetch)}`,
+      CLI_ENTRY,
+      'status',
+      '--account',
+      'Beta',
+      '--credential',
+      credFile,
+      '--json',
+    ]);
+    const result = JSON.parse(status.stdout);
+    assert.equal(result.accountId, 'acc-2222bbbb');
+    assert.equal(result.modelCount, 1);
+    assert.equal(
+      JSON.parse((await runCli(['accounts', 'list'])).stdout).activeAccountId,
+      'acc-1111aaaa',
+    );
 
     const used = JSON.parse((await runCli(['accounts', 'use', 'Beta'])).stdout) as {
       activeAccountId: string;

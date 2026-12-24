@@ -112,6 +112,7 @@ export interface DataPolicyState {
 export interface DataPolicyResponse {
   readonly ok: true;
   readonly siteId: SiteId;
+  readonly accountId?: string;
   readonly dataPolicy: DataPolicyState;
 }
 
