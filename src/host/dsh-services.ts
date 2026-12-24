@@ -140,6 +140,16 @@ export interface OptionalSessionsService {
   get(sessionId: string): SessionLike | undefined;
 }
 
+export interface SessionLogSnapshotLike {
+  readonly session: SessionHeaderLike;
+  readonly inheritedEventCount?: number;
+  readonly events: readonly SessionLikeEvent[];
+}
+
+export interface OptionalSessionQueryService {
+  readSession(sessionId: string): Promise<SessionLogSnapshotLike>;
+}
+
 export interface OptionalSessionTitleService {
   get(session: unknown): { readonly title?: string } | undefined;
 }
@@ -168,6 +178,7 @@ export type HostContext = Context & {
   fs?: OptionalFsService;
   sessionProjections?: OptionalSessionProjectionRegistry;
   sessions?: OptionalSessionsService;
+  sessionQuery?: OptionalSessionQueryService;
   sessionTitle?: OptionalSessionTitleService;
   web?: OptionalWebRuntime;
   get<T = unknown>(name: string): T | undefined;

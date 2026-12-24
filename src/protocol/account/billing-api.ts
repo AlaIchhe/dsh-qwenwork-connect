@@ -84,12 +84,22 @@ function parseRow(item: unknown): BillingLedgerRow | undefined {
     if (!isRecord(entry)) continue;
     transactions += asFiniteNumber(entry.transaction_count ?? entry.transactionCount) ?? 0;
   }
+  const pagination = isRecord(item.details_pagination)
+    ? item.details_pagination
+    : isRecord(item.detailsPagination)
+      ? item.detailsPagination
+      : undefined;
+  const totalTransactions = asFiniteNumber(
+    pagination?.total_transactions ?? pagination?.totalTransactions,
+  );
+  const transactionCount =
+    totalTransactions !== null && totalTransactions >= 0 ? totalTransactions : transactions;
   return {
     turnId,
     turnTime,
     epochMs: Date.parse(turnTime),
     amount,
-    transactions: transactions > 0 ? transactions : 1,
+    transactions: transactionCount > 0 ? transactionCount : 1,
   };
 }
 
@@ -108,7 +118,13 @@ function parseLedgerPage(payload: unknown) {
   };
 }
 
-/** Walk the newest-first session ledger until exhausted, bounded by `maxPages` or `olderThanMs`. */
+/**
+ * Walk the session ledger until exhausted, bounded by `maxPages`.
+ *
+ * The vendor API returns rows oldest-first (chronological), and caps each
+ * page to 10 rows regardless of `page_size`. Never stop early based on row
+ * timestamps: the requested turn usually lives in a later page, not page 1.
+ */
 export async function fetchBillingLedger(
   options: BillingApiOptions,
   billingSessionId: string,
@@ -143,13 +159,6 @@ export async function fetchBillingLedger(
       if (seen.has(row.turnId)) continue;
       seen.add(row.turnId);
       rows.push(row);
-    }
-    if (
-      fetchOptions.olderThanMs !== undefined &&
-      rows.some((row) => Number.isFinite(row.epochMs) && row.epochMs < fetchOptions.olderThanMs!)
-    ) {
-      truncated = parsed.hasMore;
-      break;
     }
     if (!parsed.hasMore || parsed.nextCursor === undefined || parsed.nextCursor === cursor) {
       break;
