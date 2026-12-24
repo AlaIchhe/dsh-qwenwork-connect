@@ -18,6 +18,18 @@ npx dsh-qwenwork-connect ping --site intl
 
 未设置 PAT 时，第一条命令会打印授权链接。使用已登录该站点的浏览器打开链接并完成授权，等待终端确认凭据已写入。每次调用都要指定 `--site intl`；国内版可省略 `--site cn`。
 
+### 同一站点使用多个账号
+
+```bash
+npx dsh-qwenwork-connect login --alias 工作号
+npx dsh-qwenwork-connect login --alias 个人号
+npx dsh-qwenwork-connect accounts list
+npx dsh-qwenwork-connect status --account 工作号 --json
+npx dsh-qwenwork-connect accounts use 工作号
+```
+
+两次授权时请选择不同的登录账号。新增账号会成为当前账号；用 `status --account` 查看另一账号不会切换当前账号。别名重复时请使用 `accounts list` 列出的账号 ID。
+
 ### 命令与选项
 
 下表省略公共前缀 `npx dsh-qwenwork-connect`。尖括号表示占位符，不要原样输入。
@@ -31,7 +43,11 @@ npx dsh-qwenwork-connect ping --site intl
 | `switch --target biz --team <团队ID>` | 切换到指定企业团队，须提供同一站点的团队 ID |
 | `switch --target c` | 切回个人身份 |
 | `ping` | 检查网关连通性；有凭据时还会尝试获取 MaaS 会话 |
-| `logout` | 删除当前选定的本机凭据文件，不等同于撤销上游 PAT |
+| `accounts list` | 列出当前站点已保存的账号，`*` 标记当前账号 |
+| `accounts use <账号>` | 将指定账号设为当前账号 |
+| `accounts rename <账号> <新备注>` | 修改备注，省略新备注可清除备注 |
+| `accounts remove <账号>` | 仅移除指定账号 |
+| `logout` | 移除当前账号或 `--account` 指定的账号；最后一个账号移除后才删除凭据文件，不撤销上游 PAT |
 | `help`、`--help`、`-h` | 显示帮助 |
 
 ### 通用选项
@@ -39,6 +55,8 @@ npx dsh-qwenwork-connect ping --site intl
 | 选项 | 环境变量回退 | 说明 |
 | --- | --- | --- |
 | `--site <cn\|intl>` | — | 选择站点（默认 `cn`） |
+| `--account <ID或别名>` | — | 指定操作账号。用于 `login` 时表示重新登录该账号，身份不匹配时拒绝覆盖 |
+| `--alias <备注>` | — | 登录时设置账号备注 |
 | `--credential <文件路径>` | `QWENWORK_CREDENTIAL_FILE` / `QWENWORK_INTL_CREDENTIAL_FILE` | 指定本次操作的凭据文件；后续查询、切换与退出须保持一致 |
 | `--ca-cert <PEM路径>` | `QWENWORK_VPC_CA_CERT` | 指定企业 VPC 自签根证书 |
 | `--insecure-tls` | `QWENWORK_VPC_INSECURE_TLS=1` | 受控内网下跳过 VPC TLS 证书校验（仅排障使用） |
@@ -49,6 +67,8 @@ npx dsh-qwenwork-connect ping --site intl
 ## 凭据与站点
 
 DSH 插件优先使用宿主的 `credentials` 服务。**只有该服务不存在时**，插件才回退到文件；服务存在但没有登录记录时，不会继续查找 CLI 文件。独立 CLI 始终使用本机文件，也不加载 DSH 插件的高级配置。
+
+旧版 v3 单账号文件可原地读取，后续写入时升级为 v4 多账号格式。升级后不要再用旧版 CLI 写入同一文件，以免丢失其他账号。
 
 文件路径的优先级是：CLI 的 `--credential` → 对应站点的环境变量 → 当前系统用户主目录下的默认文件。
 

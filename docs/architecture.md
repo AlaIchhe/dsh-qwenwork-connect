@@ -17,7 +17,7 @@ flowchart LR
 
 ## 模块边界
 
-- [站点运行时](../src/runtime/site-runtime.ts)是 Host 与独立调用方共用的入口。它管理登录和退出顺序，把凭据续期、账号与隐私、目录、模型网关和性能统计分别交给同目录下的模块。性能统计按站点和模型各保留最近 20 个样本，不作为账号额度使用。
+- [站点运行时](../src/runtime/site-runtime.ts)是 Host 与独立调用方共用的入口。它管理登录、切换和退出顺序，并为每个已保存账号建立独立的 [AccountRuntime](../src/runtime/account-runtime.ts)，隔离凭据续期、账号与隐私、目录、模型网关、账单及性能统计。
 - [配置解析](../src/runtime/config.ts)与[模型偏好](../src/runtime/model-preferences.ts)采用声明式规格表统一负责默认值、单位换算、校验、局部写入与模型开关。[宿主配置](../src/host/config.ts)只负责 Schemastery 绑定。Core 与 CLI 不能导入 Host，构建时会检查依赖图并输出 `.d.ts` 类型声明。
 - [VPC 传输层](../src/runtime/transport.ts)按 TLS 配置（`caCertPath` + `insecureTls`）懒加载并复用单个 `undici.Agent`，同时服务同一 VPC 下的网关与 MaaS 多个端点，避免交替请求时反复重建连接池。
 - [客户端界面](../src/client/components/PluginCard.tsx)拆分为账号与额度（`AccountSection`）、多身份切换（`IdentitiesSection`）、模型管理（`ModelsSection`）与高级设置（`SettingsSection`），共用 `useAbortableActions` 卸载/切站取消保护与 [客户端状态库](../src/client/status-store.ts)。
@@ -26,7 +26,7 @@ flowchart LR
 
 [宿主入口](../src/host/index.ts)为每个启用的[站点](../src/shared/sites.ts)创建一个 `SiteRuntime`。国内版 `qwenwork` 和国际版 `qwenwork-intl` 共用适配器，但各自维护登录状态、模型目录、账号概览和会话缓存。
 
-在设置面板**切换站点**只会改变当前查看的站点。**切换身份**则是在当前站点切换个人或企业团队，插件会清空账号概览、隐私策略和模型会话的缓存，并请求刷新模型目录。
+在设置面板**切换站点**只会改变当前查看的站点。**切换账号**改变本站后续请求使用的账号，不改变已经准备好的模型调用及其重试；活动账号不与 DSH 会话永久绑定。**切换身份**则是在同一账号下切换个人或企业团队，插件会清空该账号的概览、隐私策略和模型会话缓存，并请求刷新模型目录。
 
 [设置面板](../src/client/components/PluginCard.tsx) 通过[宿主路由](../src/host/routes.ts)发起浏览器授权或 PAT 登录。两种登录方式都由宿主管理凭据。独立 CLI 与面板的区别在于存储位置，而非登录方式：
 

@@ -2,6 +2,15 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.5.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.3...v3.5.0)
+
+### 同一站点保存和切换多个独立账号（[#32](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/32)）
+
+- 在 **设置 → 千问办公 → 账号与额度** 通过浏览器或 PAT 添加账号。国内版和国际版各有独立列表，支持查看额度、备注、重新登录、设为当前和单独移除。个人／企业身份切换仍在一个账号内完成。
+- **每站一个活动账号，不按会话固定。** 添加新账号后会自动使用它。切换不改变已经开始的模型请求；之后的请求（包括旧会话的后续请求）使用新的活动账号。发送前请确认输入框旁的账号和余额。
+- 各账号独立维护凭据、MaaS 会话、模型目录、额度和限流状态。重新登录时若无法确认是原账号，不会覆盖已有凭据。历史账单按轮次 ID 优先匹配，同一轮涉及多个已保存账号时合计实际消耗，不合并可用额度。
+- 独立 CLI 新增 `accounts list/use/rename/remove`、`--account` 和 `--alias`。原有 v3 单账号记录可直接读取，后续写入采用 v4 格式，无需为升级重新授权。请勿用旧版插件或 CLI 写入已升级的凭据库。
+
 ## [v3.4.3](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.2...v3.4.3)
 
 ### DSH `v0.4.0-alpha.1` 契约适配（兼容 `0.3.x`）
