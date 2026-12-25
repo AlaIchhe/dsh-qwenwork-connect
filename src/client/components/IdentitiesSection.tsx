@@ -148,7 +148,7 @@ export function IdentitiesSection(props: {
         );
       })}
       {error ? (
-        <Notice kind="error" style={{ marginTop: 8 }}>
+        <Notice kind="error" dismissible onDismiss={() => setError(null)} style={{ marginTop: 8 }}>
           {error}
         </Notice>
       ) : null}

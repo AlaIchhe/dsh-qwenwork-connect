@@ -6,7 +6,9 @@
 
 import {
   type DshLocationBoundaryEvent,
+  type DshTurnLocation,
   type DshTurnTailSlotProps,
+  readTurnTailData,
   TurnUsageLine,
   type TurnUsageMetric,
 } from 'dsh-provider-ui';
@@ -50,9 +52,7 @@ type TurnRouteInfo =
   | { readonly kind: 'unknown' };
 
 function routeOf(turn: TurnLocationLike | undefined): TurnRouteInfo {
-  const tail = turn?.data?.get('turn-tail') as
-    | { readonly tokenUsage?: { readonly routes?: readonly { readonly provider?: unknown }[] } }
-    | undefined;
+  const tail = turn ? readTurnTailData(turn as DshTurnLocation) : undefined;
   const routes = tail?.tokenUsage?.routes;
   if (!Array.isArray(routes) || routes.length === 0) return { kind: 'unknown' };
   for (const route of routes) {

@@ -13,7 +13,6 @@ const { outputFiles } = await build({
       export * from './client/status-store';
       export * from './client/login-poll';
       export * from './client/request';
-      export * from './client/settings-draft';
       export * from './client/display';
       export * from './client/i18n';
       export * from './shared/sites';
@@ -36,9 +35,9 @@ const {
   createStatusStore,
   pollLogin,
   requestJson,
-  settingsChanges,
   quotaView,
   modelMeta,
+  buildUiMessages,
   en,
   zh,
   describeModel,
@@ -227,15 +226,13 @@ test('JSON requests preserve global settings, bodyless POST and error hints', as
   await assert.rejects(ping, /unreachable/);
 });
 
-test('draft survives polls and does not overwrite fresh untouched fields', () => {
-  const base = { contextWindowTier: 0, stallGuardEnabled: true };
-  const patch = settingsChanges(base, { ...base, stallGuardEnabled: false });
-  assert.deepEqual(patch, { stallGuardEnabled: false });
-  assert.deepEqual(settingsChanges({ ...base, contextWindowTier: 400000 }, patch), patch);
-  assert.deepEqual(settingsChanges({ ...base, ...patch }, patch), {});
-  assert.deepEqual(settingsChanges({ ...base, contextWindowTier: 200000 }, base), {
-    contextWindowTier: 0,
-  });
+test('buildUiMessages populates v1.3.0 UI message keys cleanly', () => {
+  const messages = buildUiMessages((key: string) => zh[key] ?? key);
+  assert.equal(messages.retry, '重试');
+  assert.equal(messages.dismiss, '关闭');
+  assert.equal(messages.settings, '设置');
+  assert.equal(messages.enabledOnly, '仅看已启用');
+  assert.equal(messages.matched, '匹配');
 });
 
 test('quota handles real totals, observed peaks, missing numbers and bounds consistently', () => {

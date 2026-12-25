@@ -5,12 +5,13 @@ import type { TranslateFn } from '../i18n.js';
 
 export function ModelsSection(props: {
   readonly models: readonly CardModelItem[];
+  readonly loading?: boolean;
   readonly refreshing?: boolean;
   readonly onRefresh?: () => void;
   readonly onToggle: (model: CardModelItem, enabled: boolean) => void;
   readonly t: TranslateFn;
 }) {
-  const { models, refreshing, onRefresh, onToggle, t } = props;
+  const { models, loading, refreshing, onRefresh, onToggle, t } = props;
   const enabledIds = models.filter((m) => m.enabled !== false).map((m) => m.id);
   const byId = new Map(models.map((m) => [m.id, m]));
 
@@ -32,7 +33,10 @@ export function ModelsSection(props: {
     <ModelList
       models={items}
       enabledIds={enabledIds}
+      loading={loading}
       searchable
+      showEnabledFilter
+      enabledOnlyLabel={t('enabledOnlyLabel')}
       searchPlaceholder={t('searchModels')}
       emptyState={t('noModels')}
       noMatchesState={t('noMatches')}

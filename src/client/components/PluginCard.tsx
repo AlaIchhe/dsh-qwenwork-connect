@@ -1,11 +1,15 @@
 import {
+  Button,
   type DshPluginConfigViewProps,
   type DshSettingsSectionProps,
   Notice,
+  type OptimisticSettingsState,
+  Row,
   SegmentedControl,
   SettingsPage,
   SettingsTabs,
   Stack,
+  useOptimisticSettings,
 } from 'dsh-provider-ui';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
@@ -24,7 +28,7 @@ import { AccountSection } from './AccountSection.js';
 import { IdentitiesSection } from './IdentitiesSection.js';
 import { Caption } from './Layout.js';
 import { ModelsSection } from './ModelsSection.js';
-import { SettingsSection, useSettingsEditor } from './SettingsSection.js';
+import { SettingsSection, type UiSettings, useGlobalSettings } from './SettingsSection.js';
 
 type Tab = 'account' | 'models' | 'advanced';
 
@@ -101,8 +105,33 @@ export function PluginCard(props: PluginCardProps) {
   const t = props.t ?? getClientTranslator();
   const [tab, setTab] = useState<Tab>('account');
   const [activeSite, setActiveSite] = useState<SiteId>(props.initialSite ?? SITE_CN);
-  const editor = useSettingsEditor(t);
   const writable = props.form ? props.form.state.writable : true;
+
+  const state = useSiteStatus(activeSite, true, {
+    initialState: props.initialState,
+    errorPrefix: t('requestFailed'),
+  });
+
+  const confirmedContextTierRef = useRef<number | undefined>(state?.settings?.contextWindowTier);
+  if (state?.settings) {
+    confirmedContextTierRef.current = state.settings.contextWindowTier;
+  }
+
+  const handleSettingsSaved = useCallback((nextSettings: PluginSettingsSnapshot) => {
+    const contextChanged =
+      confirmedContextTierRef.current !== undefined &&
+      confirmedContextTierRef.current !== nextSettings.contextWindowTier;
+    confirmedContextTierRef.current = nextSettings.contextWindowTier;
+    for (const siteId of SITE_IDS) {
+      patchSiteStatus(
+        siteId,
+        (prev) => (prev ? { ...prev, settings: nextSettings } : prev),
+        contextChanged ? 'normal' : undefined,
+      );
+    }
+  }, []);
+
+  const globalSettings = useGlobalSettings(state?.settings, handleSettingsSaved, t);
 
   // A new site must never inherit pending actions, credentials or notices from another.
   return (
@@ -121,11 +150,11 @@ export function PluginCard(props: PluginCardProps) {
       <SitePanel
         key={activeSite}
         t={t}
-        initialState={props.initialState}
+        state={state}
         activeSite={activeSite}
         tab={tab}
         setTab={setTab}
-        editor={editor}
+        settings={globalSettings}
       />
     </SettingsPage>
   );
@@ -133,74 +162,37 @@ export function PluginCard(props: PluginCardProps) {
 
 function SitePanel(props: {
   readonly t: TranslateFn;
-  readonly initialState?: SiteStatusResponse | null;
+  readonly state: SiteStatusResponse | null;
   readonly activeSite: SiteId;
   readonly tab: Tab;
   readonly setTab: (value: Tab) => void;
-  readonly editor: ReturnType<typeof useSettingsEditor>;
+  readonly settings: OptimisticSettingsState<UiSettings>;
 }) {
-  const { t, activeSite, tab, setTab } = props;
+  const { t, state, activeSite, tab, setTab } = props;
   const actions = useAbortableActions();
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [identitiesBusy, setIdentitiesBusy] = useState(false);
-  const [toggleError, setToggleError] = useState<string | null>(null);
-  const [modelOverrides, setModelOverrides] = useState<ReadonlyMap<string, boolean>>(
-    () => new Map(),
-  );
-  const overridesRef = useRef(modelOverrides);
-  const flushingTogglesRef = useRef(false);
+  const [modelRev, setModelRev] = useState(0);
 
-  const state = useSiteStatus(activeSite, true, {
-    initialState: props.initialState,
-    errorPrefix: t('requestFailed'),
-  });
+  const modelSource = useMemo<Record<string, boolean>>(() => {
+    const map: Record<string, boolean> = {};
+    for (const model of state?.models ?? []) {
+      map[model.id] = model.enabled !== false;
+    }
+    return map;
+  }, [state?.models]);
 
-  const applyOverrides = useCallback((next: ReadonlyMap<string, boolean>) => {
-    overridesRef.current = next;
-    setModelOverrides(next);
-  }, []);
-
-  const models = useMemo(() => {
-    const base = state?.models ?? [];
-    if (modelOverrides.size === 0) return base;
-    return base.map((model) => {
-      const override = modelOverrides.get(model.id);
-      return override === undefined || override === (model.enabled !== false)
-        ? model
-        : { ...model, enabled: override };
-    });
-  }, [state?.models, modelOverrides]);
-
-  // Apply each switch flip to the UI before the write settles; writes are serialized
-  // and coalesced so rapid toggles keep the latest desired state and roll back on failure.
-  const flushModelToggles = useCallback(async () => {
-    if (flushingTogglesRef.current) return;
-    flushingTogglesRef.current = true;
-    try {
-      while (actions.isMounted() && overridesRef.current.size > 0) {
-        const entry = overridesRef.current.entries().next().value;
-        if (entry === undefined) break;
-        const [modelId, enabled] = entry;
-        const { signal, release } = actions.nextSignal();
-        try {
-          await requestJson(MODELS_TOGGLE_PATH, {
-            siteId: activeSite,
-            body: { model: modelId, enabled },
-            signal,
-          });
-        } catch (error) {
-          release();
-          if (signal.aborted) return;
-          // Drop the failed optimistic flip so the UI returns to the confirmed state.
-          const next = new Map(overridesRef.current);
-          next.delete(modelId);
-          applyOverrides(next);
-          setToggleError(`${t('toggleFailed')}: ${errorMessage(error)}`);
-          continue;
-        }
-        release();
-        if (signal.aborted || !actions.isMounted()) return;
+  const modelToggles = useOptimisticSettings<Record<string, boolean>>({
+    source: modelSource,
+    revision: modelRev,
+    onCommit: async (patch) => {
+      for (const [modelId, enabled] of Object.entries(patch)) {
+        if (typeof enabled !== 'boolean') continue;
+        await requestJson(MODELS_TOGGLE_PATH, {
+          siteId: activeSite,
+          body: { model: modelId, enabled },
+        });
         patchSiteStatus(activeSite, (prev) => {
           if (!prev?.models) return prev;
           return {
@@ -208,25 +200,28 @@ function SitePanel(props: {
             models: prev.models.map((item) => (item.id === modelId ? { ...item, enabled } : item)),
           };
         });
-        // Keep a newer desired value for the same model so the loop sends it next.
-        if (overridesRef.current.get(modelId) === enabled) {
-          const next = new Map(overridesRef.current);
-          next.delete(modelId);
-          applyOverrides(next);
+        if (actions.isMounted()) {
+          setModelRev((n) => n + 1);
         }
-        setToggleError(null);
       }
-    } finally {
-      flushingTogglesRef.current = false;
-    }
-  }, [actions, activeSite, applyOverrides, t]);
+      return true;
+    },
+  });
+
+  const models = useMemo(() => {
+    const base = state?.models ?? [];
+    return base.map((model) => {
+      const optimistic = modelToggles.value[model.id];
+      return optimistic === undefined || optimistic === (model.enabled !== false)
+        ? model
+        : { ...model, enabled: optimistic };
+    });
+  }, [state?.models, modelToggles.value]);
+
+  const failedToggle = Object.entries(modelToggles.errors).find(([, err]) => err !== undefined);
 
   const handleToggleModel = (model: CardModelItem, enabled: boolean) => {
-    setToggleError(null);
-    const next = new Map(overridesRef.current);
-    next.set(model.id, enabled);
-    applyOverrides(next);
-    void flushModelToggles();
+    void modelToggles.setField(model.id, enabled);
   };
 
   const refreshStatus = useCallback(
@@ -243,17 +238,6 @@ function SitePanel(props: {
       if (actions.isMounted()) setRefreshBusy(false);
     }
   }, [refreshBusy, refreshStatus, actions]);
-
-  const handleSettingsSaved = (nextSettings: PluginSettingsSnapshot) => {
-    const contextChanged = state?.settings?.contextWindowTier !== nextSettings.contextWindowTier;
-    for (const siteId of SITE_IDS) {
-      patchSiteStatus(
-        siteId,
-        (prev) => (prev ? { ...prev, settings: nextSettings } : prev),
-        contextChanged ? 'normal' : undefined,
-      );
-    }
-  };
 
   const accountId = state?.activeAccountId;
   const handleDataPolicyChanged = (nextPolicy: DataPolicyState) => {
@@ -301,21 +285,33 @@ function SitePanel(props: {
 
   const modelsContent = (
     <Stack gap="10px">
-      {toggleError ? <Notice kind="error">{toggleError}</Notice> : null}
+      {failedToggle ? (
+        <Notice kind="error" dismissible onDismiss={() => modelToggles.clearError()}>
+          <Row between wrap gap="8px">
+            <span>{`${t('toggleFailed')}: ${errorMessage(failedToggle[1])}`}</span>
+            <Button
+              size="sm"
+              variant="subtle"
+              onClick={() => {
+                void modelToggles.retry();
+              }}
+            >
+              {t('retry')}
+            </Button>
+          </Row>
+        </Notice>
+      ) : null}
       {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
-      {state === null ? (
-        <Caption>{t('loading')}</Caption>
-      ) : (
-        <ModelsSection
-          models={models}
-          refreshing={refreshBusy}
-          onRefresh={() => {
-            void handleRefresh();
-          }}
-          onToggle={handleToggleModel}
-          t={t}
-        />
-      )}
+      <ModelsSection
+        models={models}
+        loading={state === null}
+        refreshing={refreshBusy}
+        onRefresh={() => {
+          void handleRefresh();
+        }}
+        onToggle={handleToggleModel}
+        t={t}
+      />
     </Stack>
   );
 
@@ -329,9 +325,8 @@ function SitePanel(props: {
         accountId={accountId}
         signedIn={signedIn}
         dataPolicy={state.dataPolicy}
-        settings={state.settings}
-        editor={props.editor}
-        onSaved={handleSettingsSaved}
+        confirmedSettings={state.settings}
+        settings={props.settings}
         onDataPolicyChanged={handleDataPolicyChanged}
         t={t}
       />

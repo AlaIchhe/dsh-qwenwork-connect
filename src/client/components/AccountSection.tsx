@@ -360,6 +360,7 @@ export function AccountSection(props: {
                     <div style={{ flex: '1 1 200px', minWidth: 0 }}>
                       <SecretInput
                         value={patInput}
+                        hideOnBlur
                         disabled={patBusy || loginBusy || authPending}
                         placeholder={t('patPlaceholder')}
                         onChange={(e) => setPatInput(e.target.value)}
@@ -413,9 +414,15 @@ export function AccountSection(props: {
               </Notice>
             ) : null}
             {login?.phase === 'failed' && login.error ? (
-              <Notice kind="error">{login.error}</Notice>
+              <Notice kind="error" dismissible onDismiss={() => setLogin(null)}>
+                {login.error}
+              </Notice>
             ) : null}
-            {actionError ? <Notice kind="error">{actionError}</Notice> : null}
+            {actionError ? (
+              <Notice kind="error" dismissible onDismiss={() => setActionError(null)}>
+                {actionError}
+              </Notice>
+            ) : null}
             {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
           </Stack>
         ) : null}
@@ -538,9 +545,15 @@ export function AccountSection(props: {
           ) : null}
 
           {login?.phase === 'failed' && login.error ? (
-            <Notice kind="error">{login.error}</Notice>
+            <Notice kind="error" dismissible onDismiss={() => setLogin(null)}>
+              {login.error}
+            </Notice>
           ) : null}
-          {actionError ? <Notice kind="error">{actionError}</Notice> : null}
+          {actionError ? (
+            <Notice kind="error" dismissible onDismiss={() => setActionError(null)}>
+              {actionError}
+            </Notice>
+          ) : null}
 
           <Stack gap="10px">
             {accounts.map((account) => {

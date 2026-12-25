@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-qwenwork-connect
 
 ![对话偏好中的上下文窗口档位和自动续跑开关](./docs/assets/preferences.webp)
 
-对话偏好由两个站点共用，修改后点击 **保存设置**。
+对话偏好由两个站点共用，修改后即时生效；保存失败时会自动回滚并在对应行内提示重试。
 
 </details>
 

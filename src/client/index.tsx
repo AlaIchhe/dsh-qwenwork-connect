@@ -1,9 +1,10 @@
 /**
- * DSH Client plugin entry point (dsh-provider-ui v1.1).
+ * DSH Client plugin entry point (dsh-provider-ui v1.3).
  */
 
 import {
   type DshClientContext,
+  type DshPluginNavigationService,
   type DshSettingsSectionIconProps,
   registerComposerQuotaSlot,
   registerProviderSettings,
@@ -17,6 +18,7 @@ import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from '
 
 interface ClientContext extends DshClientContext {
   readonly effect?: (callback: () => (() => void) | undefined) => () => void;
+  readonly get?: (name: string) => unknown;
   readonly locale: {
     register(namespace: string, bundles: Record<string, Record<string, string>>): () => void;
     bind(namespace: string): TranslateFn;
@@ -73,6 +75,12 @@ export function apply(ctx: ClientContext): void {
         id: 'dsh-qwenwork-connect-composer-credits',
         order: 1004,
         messages: () => buildUiMessages(t),
+        inject: () => {
+          const nav = ctx.get?.('pluginNavigation') as DshPluginNavigationService | undefined;
+          return typeof nav?.openBundle === 'function'
+            ? { onOpenSettings: () => nav.openBundle(PLUGIN_PACKAGE_NAME) }
+            : {};
+        },
       },
       ComposerCredits,
     );

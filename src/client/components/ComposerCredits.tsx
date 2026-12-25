@@ -24,11 +24,17 @@ const useNoopProjection = (_key: string): ModelSelectionProjection | undefined =
 export interface ComposerCreditsProps extends DshComposerSlotProps {
   readonly t?: TranslateFn;
   readonly useProjection?: (key: string) => ModelSelectionProjection | undefined;
+  readonly onOpenSettings?: () => void;
   readonly initialState?: SiteStatusResponse | null;
 }
 
 export function ComposerCredits(props: ComposerCreditsProps) {
-  const { t = getClientTranslator(), useProjection = useNoopProjection, initialState } = props;
+  const {
+    t = getClientTranslator(),
+    useProjection = useNoopProjection,
+    onOpenSettings,
+    initialState,
+  } = props;
   const actions = useAbortableActions();
   const projection = useProjection('modelSelection');
   const provider = (projection?.next ?? projection?.lastUsed)?.provider;
@@ -93,6 +99,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       percent={percent ?? null}
       tone={tone}
       unavailable={!hasQuota}
+      compact="auto"
       ariaLabel={`${displayPrefix} · ${value}`}
       onRefresh={() => {
         void handleRefresh();
@@ -100,6 +107,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       refreshing={refreshing}
       refreshLabel={t('refresh')}
       refreshPlacement="header"
+      onOpenSettings={onOpenSettings}
+      settingsLabel={t('openSettings')}
       showClose={false}
     >
       {hasQuota && state ? (

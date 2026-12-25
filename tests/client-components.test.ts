@@ -21,7 +21,7 @@ const { outputFiles } = await build({
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
     contents: `
       export { PluginCard } from './client/components/PluginCard';
-      export { SettingsSection, useSettingsEditor } from './client/components/SettingsSection';
+      export { SettingsSection, useGlobalSettings } from './client/components/SettingsSection';
       export { ComposerCredits } from './client/components/ComposerCredits';
       export { TurnBillingBadge } from './client/components/TurnBilling';
       export { readBillingPerTurn, setBillingPerTurn } from './client/billing-store';
@@ -30,7 +30,8 @@ const { outputFiles } = await build({
       export { QuotaBar } from './client/components/QuotaBar';
       export { IdentitiesSection } from './client/components/IdentitiesSection';
       export { apply as applyClientPlugin } from './client/index';
-      export { en, zh } from './client/i18n';
+      export { buildUiMessages, en, zh } from './client/i18n';
+      export { UiProvider } from 'dsh-provider-ui';
       export * from './shared/contracts';
     `,
   },
@@ -63,7 +64,7 @@ const uiMod = (await import(uiModUrl)) as Record<string, any>;
 const {
   PluginCard,
   SettingsSection,
-  useSettingsEditor,
+  useGlobalSettings,
   ComposerCredits,
   TurnBillingBadge,
   readBillingPerTurn,
@@ -73,6 +74,8 @@ const {
   QuotaBar,
   IdentitiesSection,
   applyClientPlugin,
+  buildUiMessages,
+  UiProvider,
   en,
   ACCOUNTS_ACTIVATE_PATH,
   ACCOUNTS_REMOVE_PATH,
@@ -193,13 +196,12 @@ function SettingsHarness(props: {
   readonly onPolicyUpdate: () => void;
   readonly onSettingsUpdate: () => void;
 }) {
-  const editor = useSettingsEditor(translateEn);
   const [policy, setPolicy] = React.useState({
     mode: 'private' as 'private' | 'shared',
     modifiable: true,
     userType: 'personal' as const,
   });
-  const [settings, setSettings] = React.useState({
+  const [confirmed, setConfirmed] = React.useState({
     maxOutputTokens: 0,
     contextWindowTier: 0,
     stallGuardEnabled: true,
@@ -215,62 +217,52 @@ function SettingsHarness(props: {
     vpcInsecureTls: false,
     debugTraceEnabled: false,
     debugTraceLogPath: '',
+    billingSyncSessionTitle: false,
+    billingMergeMode: 'turn' as 'turn' | 'window' | 'none',
+    billingMergeWindowMin: 15,
+    billingPerTurn: true,
   });
-
-  return React.createElement(SettingsSection, {
-    siteId: 'cn',
-    signedIn: true,
-    dataPolicy: policy,
-    settings,
-    editor,
-    onSaved: (next: typeof settings) => {
+  const settings = useGlobalSettings(
+    confirmed,
+    (next: typeof confirmed) => {
       props.onSettingsUpdate();
-      setSettings(next);
+      setConfirmed(next);
     },
-    onDataPolicyChanged: (next: typeof policy) => {
-      props.onPolicyUpdate();
-      setPolicy(next);
-    },
-    t: translateEn,
-  });
+    translateEn,
+  );
+
+  return React.createElement(
+    UiProvider,
+    { messages: buildUiMessages(translateEn) },
+    React.createElement(SettingsSection, {
+      siteId: 'cn',
+      signedIn: true,
+      dataPolicy: policy,
+      confirmedSettings: confirmed,
+      settings,
+      onDataPolicyChanged: (next: typeof policy) => {
+        props.onPolicyUpdate();
+        setPolicy(next);
+      },
+      t: translateEn,
+    }),
+  );
 }
 
-test('SettingsSection toggles dataPolicy and saves global preferences through DirtyBar', async (t) => {
+test('SettingsSection applies dataPolicy and global preferences optimistically with inline rollback and retry', async (t) => {
   const { container, root } = setupDom(t);
-  const calls: Array<{ url: string; body: unknown }> = [];
+  const pending: Array<{
+    url: string;
+    body: unknown;
+    respond: (response: Response) => void;
+  }> = [];
 
-  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    calls.push({ url: u, body });
-    if (u.startsWith(DATA_POLICY_PATH)) {
-      return Response.json({
-        siteId: 'cn',
-        dataPolicy: { mode: 'shared', modifiable: true, userType: 'personal' },
-      });
-    }
-    if (u === SETTINGS_PATH) {
-      return Response.json({
-        settings: {
-          maxOutputTokens: 0,
-          contextWindowTier: 400_000,
-          stallGuardEnabled: true,
-          stallGuardMaxContinues: 2,
-          headerTimeoutSec: 300,
-          firstContentTimeoutSec: 90,
-          idleTimeoutSec: 600,
-          imageMaxTotalMiB: 12,
-          imageMaxPerImageMiB: 4,
-          imageMaxCount: 10,
-          imageMaxPixels: 0,
-          vpcCaCertPath: '',
-          vpcInsecureTls: false,
-          debugTraceEnabled: false,
-          debugTraceLogPath: '',
-        },
-      });
-    }
-    return Response.json({});
+    return new Promise<Response>((resolve) => {
+      pending.push({ url: u, body, respond: resolve });
+    });
   });
 
   let policyUpdates = 0;
@@ -289,39 +281,168 @@ test('SettingsSection toggles dataPolicy and saves global preferences through Di
     );
   });
 
-  // Toggle Account Privacy switch
-  const switches = Array.from(
-    container.querySelectorAll('button[role="switch"], input[type="checkbox"]'),
-  );
-  assert.ok(switches.length >= 2, 'expected privacy and stall-guard switches');
-  await act(async () => {
-    (switches[0] as unknown as { click(): void }).click();
-  });
-  assert.equal(policyUpdates, 1);
-  assert.deepEqual(calls[0], { url: DATA_POLICY_PATH, body: { mode: 'shared' } });
-
-  // Select 400K context window tier chip and click Save settings
+  // Optimistic mode renders no DirtyBar / Save settings button
+  assert.equal(container.querySelector('.dp2-dirty-bar'), null);
   assert.equal(container.querySelector('.dp2-chip'), null);
   assert.equal(container.querySelector('.dp2-settings-row-note'), null);
+
+  // 1) Toggle Account Privacy switch: flips immediately, rolls back on error with inline retry
+  const privacySwitch = container.querySelector(
+    'button[role="switch"][aria-label="Share conversations"]',
+  ) as HTMLButtonElement | null;
+  assert.ok(privacySwitch, 'expected privacy switch');
+  assert.equal(privacySwitch.getAttribute('aria-checked'), 'false');
+  await act(async () => {
+    privacySwitch.click();
+  });
+  assert.equal(privacySwitch.getAttribute('aria-checked'), 'true');
+  const privacyRow = privacySwitch.closest('.dp2-settings-row');
+  assert.equal(privacyRow?.getAttribute('data-busy'), 'true');
+  assert.equal(pending.length, 1);
+  assert.deepEqual(
+    { url: pending[0]?.url, body: pending[0]?.body },
+    { url: DATA_POLICY_PATH, body: { mode: 'shared' } },
+  );
+
+  // Reject first privacy write -> rolls back & renders inline alert + retry
+  await act(async () => {
+    pending[0]?.respond(Response.json({ error: 'policy-denied' }, { status: 500 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(policyUpdates, 0);
+  assert.equal(privacySwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(privacyRow?.getAttribute('data-error'), 'true');
+  assert.match(privacyRow?.querySelector('[role="alert"]')?.textContent ?? '', /policy-denied/);
+
+  const privacyRetry = privacyRow?.querySelector(
+    '.dp2-settings-row-retry',
+  ) as HTMLButtonElement | null;
+  assert.ok(privacyRetry, 'expected inline retry button on failed privacy row');
+  await act(async () => {
+    privacyRetry.click();
+  });
+  assert.equal(privacySwitch.getAttribute('aria-checked'), 'true');
+  assert.equal(pending.length, 2);
+  await act(async () => {
+    pending[1]?.respond(
+      Response.json({
+        ok: true,
+        siteId: 'cn',
+        dataPolicy: { mode: 'shared', modifiable: true, userType: 'personal' },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(policyUpdates, 1);
+  assert.equal(privacySwitch.getAttribute('aria-checked'), 'true');
+  assert.equal(privacyRow?.getAttribute('data-error'), null);
+
+  // 2) Click 400K context window tier and flip stall-guard concurrently: both apply immediately
   const tier400k = Array.from(
     container.querySelectorAll('[role="radiogroup"] button[role="radio"]'),
-  ).find((b) => b.textContent?.trim() === '400K');
-  assert.ok(tier400k, 'expected 400K SegmentedControl radio button');
-  await act(async () => {
-    (tier400k as unknown as { click(): void }).click();
-  });
+  ).find((b) => b.textContent?.trim() === '400K') as HTMLButtonElement | undefined;
+  const stallSwitch = container.querySelector(
+    'button[role="switch"][aria-label="Auto-continue on stall"]',
+  ) as HTMLButtonElement | null;
+  assert.ok(tier400k && stallSwitch);
 
-  const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-    b.textContent?.includes('Save settings'),
+  await act(async () => {
+    tier400k.click();
+    stallSwitch.click();
+  });
+  assert.equal(tier400k.getAttribute('aria-checked'), 'true');
+  assert.equal(stallSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(pending.length, 3);
+  assert.deepEqual(
+    { url: pending[2]?.url, body: pending[2]?.body },
+    { url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } },
   );
-  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
-  await act(async () => {
-    saveBtn.click();
-  });
 
+  // First global setting settles -> queued stall-guard write starts automatically
+  await act(async () => {
+    pending[2]?.respond(
+      Response.json({
+        ok: true,
+        settings: {
+          maxOutputTokens: 0,
+          contextWindowTier: 400_000,
+          stallGuardEnabled: true,
+          stallGuardMaxContinues: 2,
+          headerTimeoutSec: 300,
+          firstContentTimeoutSec: 90,
+          idleTimeoutSec: 600,
+          imageMaxTotalMiB: 12,
+          imageMaxPerImageMiB: 4,
+          imageMaxCount: 10,
+          imageMaxPixels: 0,
+          vpcCaCertPath: '',
+          vpcInsecureTls: false,
+          debugTraceEnabled: false,
+          debugTraceLogPath: '',
+          billingSyncSessionTitle: false,
+          billingMergeMode: 'turn',
+          billingMergeWindowMin: 15,
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
   assert.equal(settingsUpdates, 1);
-  assert.deepEqual(calls[1], { url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } });
-  assert.match(container.textContent ?? '', /Settings saved and applied/);
+  assert.equal(pending.length, 4);
+  assert.deepEqual(
+    { url: pending[3]?.url, body: pending[3]?.body },
+    { url: SETTINGS_PATH, body: { stallGuardEnabled: false } },
+  );
+
+  // Second global setting fails -> only stall-guard rolls back; 400K stays confirmed
+  await act(async () => {
+    pending[3]?.respond(Response.json({ error: 'disk-full' }, { status: 500 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(tier400k.getAttribute('aria-checked'), 'true');
+  assert.equal(stallSwitch.getAttribute('aria-checked'), 'true');
+  const stallRow = stallSwitch.closest('.dp2-settings-row');
+  assert.equal(stallRow?.getAttribute('data-error'), 'true');
+  assert.match(stallRow?.querySelector('[role="alert"]')?.textContent ?? '', /disk-full/);
+
+  const stallRetry = stallRow?.querySelector('.dp2-settings-row-retry') as HTMLButtonElement | null;
+  assert.ok(stallRetry);
+  await act(async () => {
+    stallRetry.click();
+  });
+  assert.equal(stallSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(pending.length, 5);
+  await act(async () => {
+    pending[4]?.respond(
+      Response.json({
+        ok: true,
+        settings: {
+          maxOutputTokens: 0,
+          contextWindowTier: 400_000,
+          stallGuardEnabled: false,
+          stallGuardMaxContinues: 2,
+          headerTimeoutSec: 300,
+          firstContentTimeoutSec: 90,
+          idleTimeoutSec: 600,
+          imageMaxTotalMiB: 12,
+          imageMaxPerImageMiB: 4,
+          imageMaxCount: 10,
+          imageMaxPixels: 0,
+          vpcCaCertPath: '',
+          vpcInsecureTls: false,
+          debugTraceEnabled: false,
+          debugTraceLogPath: '',
+          billingSyncSessionTitle: false,
+          billingMergeMode: 'turn',
+          billingMergeWindowMin: 15,
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(settingsUpdates, 2);
+  assert.equal(stallSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(stallRow?.getAttribute('data-error'), null);
 });
 
 const defaultBillingSettings = {
@@ -355,29 +476,34 @@ function BillingSettingsHarness(props: {
   readonly initialSettings: BillingTestSettings;
   readonly onSaved?: (next: BillingTestSettings) => void;
 }) {
-  const editor = useSettingsEditor(translateEn);
-  const [settings, setSettings] = React.useState(props.initialSettings);
+  const [confirmed, setConfirmed] = React.useState(props.initialSettings);
+  const settings = useGlobalSettings(
+    confirmed,
+    (next: BillingTestSettings) => {
+      props.onSaved?.(next);
+      setConfirmed(next);
+    },
+    translateEn,
+  );
   return React.createElement(SettingsSection, {
     siteId: 'cn',
     signedIn: false,
+    confirmedSettings: confirmed,
     settings,
-    editor,
-    onSaved: (next: BillingTestSettings) => {
-      props.onSaved?.(next);
-      setSettings(next);
-    },
     onDataPolicyChanged: () => undefined,
     t: translateEn,
   });
 }
 
-test('SettingsSection offers 5, 10, 15 and 30 minute billing windows with 15 minutes selected by default', async (t) => {
+test('SettingsSection offers 5, 10, 15 and 30 minute billing windows and saves immediately', async (t) => {
   const { container, root } = setupDom(t);
   const calls: Array<{ url: string; body: unknown }> = [];
+  let current = { ...defaultBillingSettings, billingMergeWindowMin: 0 };
   t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     calls.push({ url: String(url), body });
-    return Response.json({ settings: { ...defaultBillingSettings, ...body } });
+    current = { ...current, ...body };
+    return Response.json({ ok: true, settings: current });
   });
   const radios = (label: string) =>
     Array.from(
@@ -390,9 +516,7 @@ test('SettingsSection offers 5, 10, 15 and 30 minute billing windows with 15 min
   };
 
   await act(async () => {
-    root.render(
-      React.createElement(BillingSettingsHarness, { initialSettings: defaultBillingSettings }),
-    );
+    root.render(React.createElement(BillingSettingsHarness, { initialSettings: current }));
   });
 
   assert.equal(radios('Window length').length, 0, 'window length is hidden while grouping by turn');
@@ -413,38 +537,38 @@ test('SettingsSection offers 5, 10, 15 and 30 minute billing windows with 15 min
       .map((button) => button.textContent?.trim()),
     ['15 min'],
   );
+  assert.equal(container.querySelectorAll('.dp2-settings-row[data-sub="true"]').length, 1);
 
   const tenMinutes = windows.find((button) => button.textContent?.trim() === '10 min');
   assert.ok(tenMinutes, 'expected 10 min billing window');
   await click(tenMinutes);
-  const saveBtn = Array.from(container.querySelectorAll('button')).find((button) =>
-    button.textContent?.includes('Save settings'),
-  );
-  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
-  await click(saveBtn);
 
   assert.deepEqual(calls, [
     {
       url: SETTINGS_PATH,
-      body: { billingMergeMode: 'window', billingMergeWindowMin: 10 },
+      body: { billingMergeMode: 'window', billingMergeWindowMin: 15 },
+    },
+    {
+      url: SETTINGS_PATH,
+      body: { billingMergeWindowMin: 10 },
     },
   ]);
-  assert.match(container.textContent ?? '', /Settings saved and applied/);
+  assert.equal(container.querySelector('.dp2-dirty-bar'), null);
 });
 
 test('SettingsSection keeps a previously configured non-preset billing window selected', async (t) => {
   const { container, root } = setupDom(t);
   const calls: Array<{ url: string; body: unknown }> = [];
-  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : {};
-    calls.push({ url: String(url), body });
-    return Response.json({ settings: { ...initial, ...body } });
-  });
   const initial: BillingTestSettings = {
     ...defaultBillingSettings,
     billingMergeMode: 'window',
     billingMergeWindowMin: 120,
   };
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    calls.push({ url: String(url), body });
+    return Response.json({ ok: true, settings: { ...initial, ...body } });
+  });
   await act(async () => {
     root.render(React.createElement(BillingSettingsHarness, { initialSettings: initial }));
   });
@@ -475,11 +599,6 @@ test('SettingsSection keeps a previously configured non-preset billing window se
   );
   assert.ok(tier400k, 'expected 400K context window tier');
   await click(tier400k);
-  const saveBtn = Array.from(container.querySelectorAll('button')).find((button) =>
-    button.textContent?.includes('Save settings'),
-  );
-  assert.ok(saveBtn, 'expected Save settings button in DirtyBar');
-  await click(saveBtn);
 
   assert.deepEqual(calls, [{ url: SETTINGS_PATH, body: { contextWindowTier: 400_000 } }]);
   assert.deepEqual(
@@ -491,30 +610,34 @@ test('SettingsSection keeps a previously configured non-preset billing window se
 });
 
 function ReadOnlyDataPolicyHarness() {
-  const editor = useSettingsEditor(translateEn);
+  const confirmed = {
+    maxOutputTokens: 0,
+    contextWindowTier: 0,
+    stallGuardEnabled: true,
+    stallGuardMaxContinues: 2,
+    headerTimeoutSec: 300,
+    firstContentTimeoutSec: 90,
+    idleTimeoutSec: 600,
+    imageMaxTotalMiB: 12,
+    imageMaxPerImageMiB: 4,
+    imageMaxCount: 10,
+    imageMaxPixels: 0,
+    vpcCaCertPath: '',
+    vpcInsecureTls: false,
+    debugTraceEnabled: false,
+    debugTraceLogPath: '',
+    billingSyncSessionTitle: false,
+    billingMergeMode: 'turn' as const,
+    billingMergeWindowMin: 15,
+    billingPerTurn: true,
+  };
+  const settings = useGlobalSettings(confirmed, () => undefined, translateEn);
   return React.createElement(SettingsSection, {
     siteId: 'cn',
     signedIn: true,
     dataPolicy: { mode: 'private', modifiable: false, userType: 'org' },
-    settings: {
-      maxOutputTokens: 0,
-      contextWindowTier: 0,
-      stallGuardEnabled: true,
-      stallGuardMaxContinues: 2,
-      headerTimeoutSec: 300,
-      firstContentTimeoutSec: 90,
-      idleTimeoutSec: 600,
-      imageMaxTotalMiB: 12,
-      imageMaxPerImageMiB: 4,
-      imageMaxCount: 10,
-      imageMaxPixels: 0,
-      vpcCaCertPath: '',
-      vpcInsecureTls: false,
-      debugTraceEnabled: false,
-      debugTraceLogPath: '',
-    },
-    editor,
-    onSaved: () => undefined,
+    confirmedSettings: confirmed,
+    settings,
     onDataPolicyChanged: () => undefined,
     t: translateEn,
   });
@@ -600,6 +723,46 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
     /Refresh/,
   );
 
+  // Mobile compact="auto" hides pill label while keeping bars and renders Settings shortcut when provided.
+  let settingsOpened = 0;
+  await act(async () => {
+    root.render(
+      React.createElement(
+        UiProvider,
+        { isMobile: true, messages: buildUiMessages(translateEn) },
+        React.createElement(ComposerCredits, {
+          t: translateEn,
+          useProjection: () => ({ next: { provider: 'qwenwork' } }),
+          onOpenSettings: () => {
+            settingsOpened += 1;
+          },
+          initialState: {
+            siteId: 'cn',
+            status: 'signed-in',
+            tierName: 'Enterprise',
+            remaining: 1500,
+            total: 2000,
+          },
+        }),
+      ),
+    );
+  });
+  const compactPill = container.querySelector('.dp2-quota-pill') as HTMLButtonElement | null;
+  assert.ok(compactPill);
+  assert.equal(compactPill.getAttribute('data-compact'), 'true');
+  assert.equal(container.querySelector('.dp2-quota-pill-label'), null);
+  await act(async () => {
+    compactPill.click();
+  });
+  const settingsBtn = container.ownerDocument.querySelector(
+    '.dp2-quota-settings-btn',
+  ) as HTMLButtonElement | null;
+  assert.ok(settingsBtn, 'expected Settings shortcut button in quota popover footer');
+  await act(async () => {
+    settingsBtn.click();
+  });
+  assert.equal(settingsOpened, 1);
+
   // Signed-out / unavailable state omits the inline progress bar.
   await act(async () => {
     root.render(
@@ -665,6 +828,29 @@ test('ModelsSection adapts to ModelList, prevents disabling the last enabled mod
     (switches[1] as unknown as { click(): void }).click();
   });
   assert.deepEqual(toggled, [{ id: 'flash', enabled: true }]);
+
+  // v1.3.0 enabled-only filter chip hides disabled models when toggled
+  const enabledOnlyChip = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === 'Enabled only',
+  );
+  assert.ok(enabledOnlyChip, 'expected Enabled only filter chip');
+  await act(async () => {
+    enabledOnlyChip.click();
+  });
+  assert.equal(container.querySelectorAll('button[role="switch"]').length, 1);
+
+  // v1.3.0 loading skeleton renders when models are empty and loading=true
+  await act(async () => {
+    root.render(
+      React.createElement(ModelsSection, {
+        models: [],
+        loading: true,
+        onToggle: () => undefined,
+        t: translateEn,
+      }),
+    );
+  });
+  assert.ok(container.querySelector('.dp2-model-skeleton'), 'expected loading skeleton rows');
 });
 
 test('PluginCard applies model switches optimistically and rolls back when saving fails', async (t) => {
@@ -760,6 +946,18 @@ test('PluginCard applies model switches optimistically and rolls back when savin
   });
   assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'true');
   assert.match(container.textContent ?? '', /Failed to save the model switch: nope/);
+
+  // Model toggle error notice offers a one-click retry action
+  const retryButton = Array.from(container.querySelectorAll('.dp2-notice button')).find(
+    (b) => b.textContent?.trim() === 'Retry',
+  ) as HTMLButtonElement | undefined;
+  assert.ok(retryButton, 'expected Retry button inside model toggle error notice');
+  await act(async () => {
+    retryButton.click();
+  });
+  assert.equal(toggleCalls.length, 3);
+  assert.deepEqual(toggleCalls[2]?.body, { model: 'flash', enabled: false });
+  assert.equal(flashSwitch()?.getAttribute('aria-checked'), 'false');
 });
 
 test('QuotaBar renders QuotaProgressBar and SegmentedQuotaBar for wallet buckets', async (t) => {
@@ -933,11 +1131,22 @@ test('client apply() registers settings, icon, composer quota, and per-turn cred
     },
   };
 
+  const openedBundles: string[] = [];
   const fakeCtx = {
     effect(fn: () => (() => void) | undefined) {
       const d = fn();
       if (typeof d === 'function') disposers.push(d);
       return () => d?.();
+    },
+    get(service: string) {
+      if (service === 'pluginNavigation') {
+        return {
+          openBundle: (pkgName: string) => {
+            openedBundles.push(pkgName);
+          },
+        };
+      }
+      return undefined;
     },
     inject(deps: string[], callback: (scope: { slots: typeof slots }) => () => void) {
       injectedDeps.push([...deps]);
@@ -972,6 +1181,14 @@ test('client apply() registers settings, icon, composer quota, and per-turn cred
   assert.equal(byName.get('plugins.bundle.config')?.key, 'dsh-qwenwork-connect');
   assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
   assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
+  const composerInject = (
+    byName.get('conversation.input.right') as {
+      inject?: (sessionId: string) => { onOpenSettings?: () => void };
+    }
+  )?.inject;
+  assert.equal(typeof composerInject, 'function');
+  composerInject?.('session-1').onOpenSettings?.();
+  assert.deepEqual(openedBundles, ['dsh-qwenwork-connect']);
   assert.equal(byName.get('conversation.chat.turnTail')?.id, 'dsh-qwenwork-connect-turn-credits');
   assert.equal(byName.get('conversation.chat.turnTail')?.order, 40);
 

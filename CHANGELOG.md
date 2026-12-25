@@ -2,6 +2,25 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.6.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.5.1...v3.6.0)
+
+### 界面交互与 `dsh-provider-ui@1.3.0` 适配
+
+- **设置页全面改为乐观即时更新**：
+  - 将「对话偏好」（上下文窗口档位、自动续跑）、「账单记录」（会话名称同步、每轮积分显示、账单归集方式与窗口时长）及「账号隐私」（共享对话数据）迁移至 `dsh-provider-ui@1.3.0` 的 `useOptimisticSettings`，移除底部 `DirtyBar` 显式保存/放弃栏，点击即时生效并按手势顺序串行提交；
+  - 全局偏好状态提升至面板顶层，切换站点或标签页不打断已发起的写入；每行接入 `SettingsRow` 的 `busy`、行内 `role="alert"` 错误提示与一键 `onRetry` 重试，单行失败仅回滚该行而不锁定其他设置项；
+  - 切换账单归集方式至「固定窗口」且原窗口为 `0` 时自动原子提交 `15 分钟` 默认值，窗口时长子行采用 `SettingsRow sub` 原生缩进层级；
+  - 模型列表启停开关同样收敛至 `useOptimisticSettings`，失败自动回滚并在可关闭错误提示中提供一键重试。
+- **适配新版 `dsh-provider-ui@^1.3.0`（支持 DSH 0.3 / 0.4）**：
+  - 对话输入框积分胶囊启用 `compact="auto"`（移动端窄屏自动收起文字保留圆点与进度条）并通过可选 `pluginNavigation` 注入弹层底部「设置」直达入口；
+  - 模型目录支持首次加载骨架（`loading`）与「仅看已启用」快捷筛选（`showEnabledFilter`）；
+  - 每轮积分组件改用官方 `readTurnTailData` 读取 `turn-tail` 路由数据；
+  - PAT 密钥输入框启用失焦自动隐藏（`hideOnBlur`），账号/身份瞬态错误提示支持关闭（`dismissible`）；补齐 `retry`、`dismiss`、`settings`、`enabledOnly`、`matched` 等多语言文案键。
+
+### 工程与测试
+
+- 清理已废弃的 `settings-draft.ts`，更新配置文档与首页说明，并补充设置页乐观即时更新、行内错误回滚与重试、隐私开关乐观重试、模型骨架与筛选及移动端紧凑积分胶囊等客户端组件测试（165/165 通过）。
+
 ## [v3.5.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.5.0...v3.5.1)
 
 ### 修复与可靠性

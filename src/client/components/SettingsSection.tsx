@@ -1,16 +1,16 @@
 import {
-  DirtyBar,
-  Notice,
+  type OptimisticSettingsState,
   SegmentedControl,
   SettingsGroup,
   SettingsRow,
-  Stack,
   Switch,
   Tag,
+  useOptimisticSettings,
 } from 'dsh-provider-ui';
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DATA_POLICY_PATH,
+  type DataPolicyMode,
   type DataPolicyResponse,
   type DataPolicyState,
   type PluginSettingsSnapshot,
@@ -19,10 +19,38 @@ import {
 } from '../../shared/contracts.js';
 import type { SiteId } from '../../shared/sites.js';
 import { setBillingPerTurn } from '../billing-store.js';
-import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
-import { settingsChanges, type UiChanges } from '../settings-draft.js';
+
+export type UiSettings = Pick<
+  PluginSettingsSnapshot,
+  | 'contextWindowTier'
+  | 'stallGuardEnabled'
+  | 'billingSyncSessionTitle'
+  | 'billingMergeMode'
+  | 'billingMergeWindowMin'
+  | 'billingPerTurn'
+>;
+
+export const DEFAULT_UI_SETTINGS: UiSettings = {
+  contextWindowTier: 0,
+  stallGuardEnabled: true,
+  billingSyncSessionTitle: false,
+  billingMergeMode: 'turn',
+  billingMergeWindowMin: 15,
+  billingPerTurn: true,
+};
+
+export function pickUiSettings(snapshot: PluginSettingsSnapshot): UiSettings {
+  return {
+    contextWindowTier: snapshot.contextWindowTier,
+    stallGuardEnabled: snapshot.stallGuardEnabled,
+    billingSyncSessionTitle: snapshot.billingSyncSessionTitle,
+    billingMergeMode: snapshot.billingMergeMode,
+    billingMergeWindowMin: snapshot.billingMergeWindowMin,
+    billingPerTurn: snapshot.billingPerTurn,
+  };
+}
 
 const CONTEXT_TIERS = [
   { value: 0, labelKey: 'settingsContextDefault' },
@@ -31,46 +59,51 @@ const CONTEXT_TIERS = [
   { value: 1_000_000, label: '1M' },
 ] as const;
 
-// Global preferences outlive the site-specific account and privacy controls.
-export function useSettingsEditor(t: TranslateFn) {
-  const actions = useAbortableActions();
-  const [changes, setChanges] = useState<UiChanges>({});
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState(false);
+function formatRowError(error: unknown, prefix: string): string | undefined {
+  if (error === undefined || error === null) return undefined;
+  return `${prefix}: ${errorMessage(error)}`;
+}
 
-  const edit = (next: UiChanges) => {
-    if (saving) return;
-    setChanges(next);
-    setSavedNotice(false);
-    setError(null);
-  };
+// Global preferences outlive site-specific account and privacy controls.
+export function useGlobalSettings(
+  confirmed: PluginSettingsSnapshot | undefined,
+  onSaved: (next: PluginSettingsSnapshot) => void,
+  t: TranslateFn,
+): OptimisticSettingsState<UiSettings> {
+  const lastConfirmedRef = useRef<UiSettings>(DEFAULT_UI_SETTINGS);
+  const [revision, setRevision] = useState(0);
+  const mountedRef = useRef(true);
 
-  const save = async (patch: UiChanges, onSaved: (next: PluginSettingsSnapshot) => void) => {
-    if (saving || !Object.keys(patch).length) return;
-    setSaving(true);
-    setError(null);
-    setSavedNotice(false);
-    const { signal, release } = actions.nextSignal();
-    try {
-      const body = await requestJson<SettingsResponse>(SETTINGS_PATH, { body: patch, signal });
-      if (signal.aborted) return;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const source = useMemo<UiSettings>(() => {
+    if (!confirmed) return lastConfirmedRef.current;
+    const next = pickUiSettings(confirmed);
+    lastConfirmedRef.current = next;
+    return next;
+  }, [confirmed]);
+
+  return useOptimisticSettings<UiSettings>({
+    source,
+    revision,
+    onCommit: async (patch) => {
+      const body = await requestJson<SettingsResponse>(SETTINGS_PATH, { body: patch });
       if (!body.settings) throw new Error(t('requestFailed'));
       if (typeof body.settings.billingPerTurn === 'boolean') {
         setBillingPerTurn(body.settings.billingPerTurn);
       }
       onSaved(body.settings);
-      setChanges({});
-      setSavedNotice(true);
-    } catch (err) {
-      if (!signal.aborted) setError(`${t('settingsSaveFailed')}: ${errorMessage(err)}`);
-    } finally {
-      release();
-      if (actions.isMounted()) setSaving(false);
-    }
-  };
-
-  return { changes, saving, error, savedNotice, edit, save };
+      if (mountedRef.current) {
+        setRevision((n) => n + 1);
+      }
+      return true;
+    },
+  });
 }
 
 export function SettingsSection(props: {
@@ -78,51 +111,53 @@ export function SettingsSection(props: {
   readonly accountId?: string;
   readonly signedIn: boolean;
   readonly dataPolicy?: DataPolicyState;
-  readonly settings: PluginSettingsSnapshot;
-  readonly editor: ReturnType<typeof useSettingsEditor>;
-  readonly onSaved: (next: PluginSettingsSnapshot) => void;
+  readonly confirmedSettings: PluginSettingsSnapshot;
+  readonly settings: OptimisticSettingsState<UiSettings>;
   readonly onDataPolicyChanged: (next: DataPolicyState) => void;
   readonly t: TranslateFn;
 }) {
-  const { siteId, signedIn, dataPolicy, settings, onSaved, onDataPolicyChanged, t } = props;
+  const { siteId, signedIn, dataPolicy, confirmedSettings, settings, onDataPolicyChanged, t } =
+    props;
 
-  const actions = useAbortableActions();
-  const { changes, saving, error, savedNotice, edit, save } = props.editor;
-  const patch = settingsChanges(settings, changes);
-  const draft = { ...settings, ...patch };
-  const dirty = Object.keys(patch).length > 0;
+  const [policyRevision, setPolicyRevision] = useState(0);
+  const policyMountedRef = useRef(true);
 
-  const [policyBusy, setPolicyBusy] = useState(false);
-  const [policyError, setPolicyError] = useState<string | null>(null);
+  useEffect(() => {
+    policyMountedRef.current = true;
+    return () => {
+      policyMountedRef.current = false;
+    };
+  }, []);
 
-  const updateDraft = (update: UiChanges) => {
-    edit(settingsChanges(settings, { ...patch, ...update }));
-  };
+  const policySource = useMemo<{ mode: DataPolicyMode }>(
+    () => ({ mode: dataPolicy?.mode ?? 'private' }),
+    [dataPolicy?.mode],
+  );
 
-  const handleToggleDataPolicy = async (shared: boolean) => {
-    setPolicyBusy(true);
-    setPolicyError(null);
-    const { signal, release } = actions.nextSignal();
-    try {
+  const policy = useOptimisticSettings<{ mode: DataPolicyMode }>({
+    source: policySource,
+    revision: policyRevision,
+    onCommit: async (patch) => {
+      if (!patch.mode) return true;
       const body = await requestJson<DataPolicyResponse>(DATA_POLICY_PATH, {
         siteId,
         accountId: props.accountId,
-        body: { mode: shared ? 'shared' : 'private' },
-        signal,
+        body: { mode: patch.mode },
       });
-      if (signal.aborted) return;
       if (!body.dataPolicy) throw new Error(t('requestFailed'));
       onDataPolicyChanged(body.dataPolicy);
-    } catch (err) {
-      if (!signal.aborted) setPolicyError(`${t('privacySaveFailed')}: ${errorMessage(err)}`);
-    } finally {
-      release();
-      if (actions.isMounted()) setPolicyBusy(false);
-    }
-  };
+      if (policyMountedRef.current) {
+        setPolicyRevision((n) => n + 1);
+      }
+      return true;
+    },
+  });
+
+  const current = settings.value;
+  const saveFailedPrefix = t('settingsSaveFailed');
 
   const customTiers = Array.from(
-    new Set([settings.contextWindowTier, draft.contextWindowTier]),
+    new Set([confirmedSettings.contextWindowTier, current.contextWindowTier]),
   ).filter((value) => !CONTEXT_TIERS.some((tier) => tier.value === value));
 
   const tierOptions = [
@@ -144,13 +179,17 @@ export function SettingsSection(props: {
             <SettingsRow
               title={t('privacyDataSharingSwitch')}
               description={t('privacyDataSharingHint')}
+              busy={policy.isPending('mode')}
+              error={formatRowError(policy.errorOf('mode'), t('privacySaveFailed'))}
+              onRetry={() => {
+                void policy.retry('mode');
+              }}
               control={
                 <Switch
-                  checked={dataPolicy.mode === 'shared'}
-                  disabled={policyBusy}
+                  checked={policy.value.mode === 'shared'}
                   aria-label={t('privacyDataSharingSwitch')}
                   onChange={(checked) => {
-                    void handleToggleDataPolicy(checked);
+                    void policy.setField('mode', checked ? 'shared' : 'private');
                   }}
                 />
               }
@@ -166,11 +205,6 @@ export function SettingsSection(props: {
               }
             />
           )}
-          {policyError ? (
-            <Notice kind="error" style={{ marginTop: 8 }}>
-              {policyError}
-            </Notice>
-          ) : null}
         </SettingsGroup>
       ) : null}
 
@@ -178,13 +212,19 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsContextTier')}
           description={t('settingsContextTierHint')}
+          busy={settings.isPending('contextWindowTier')}
+          error={formatRowError(settings.errorOf('contextWindowTier'), saveFailedPrefix)}
+          onRetry={() => {
+            void settings.retry('contextWindowTier');
+          }}
           controlWidth="wide"
           control={
             <SegmentedControl
               ariaLabel={t('settingsContextTier')}
-              value={String(draft.contextWindowTier)}
-              disabled={saving}
-              onChange={(value) => updateDraft({ contextWindowTier: Number(value) })}
+              value={String(current.contextWindowTier)}
+              onChange={(value) => {
+                void settings.setField('contextWindowTier', Number(value));
+              }}
               options={tierOptions}
             />
           }
@@ -193,12 +233,18 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsStallGuard')}
           description={t('settingsStallGuardHint')}
+          busy={settings.isPending('stallGuardEnabled')}
+          error={formatRowError(settings.errorOf('stallGuardEnabled'), saveFailedPrefix)}
+          onRetry={() => {
+            void settings.retry('stallGuardEnabled');
+          }}
           control={
             <Switch
-              checked={draft.stallGuardEnabled}
-              disabled={saving}
+              checked={current.stallGuardEnabled}
               aria-label={t('settingsStallGuard')}
-              onChange={(checked) => updateDraft({ stallGuardEnabled: checked })}
+              onChange={(checked) => {
+                void settings.setField('stallGuardEnabled', checked);
+              }}
             />
           }
         />
@@ -208,45 +254,62 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsBillingTitleSync')}
           description={t('settingsBillingTitleSyncHint')}
+          busy={settings.isPending('billingSyncSessionTitle')}
+          error={formatRowError(settings.errorOf('billingSyncSessionTitle'), saveFailedPrefix)}
+          onRetry={() => {
+            void settings.retry('billingSyncSessionTitle');
+          }}
           control={
             <Switch
-              checked={draft.billingSyncSessionTitle}
-              disabled={saving}
+              checked={current.billingSyncSessionTitle}
               aria-label={t('settingsBillingTitleSync')}
-              onChange={(checked) => updateDraft({ billingSyncSessionTitle: checked })}
+              onChange={(checked) => {
+                void settings.setField('billingSyncSessionTitle', checked);
+              }}
             />
           }
         />
         <SettingsRow
           title={t('settingsBillingPerTurn')}
           description={t('settingsBillingPerTurnHint')}
+          busy={settings.isPending('billingPerTurn')}
+          error={formatRowError(settings.errorOf('billingPerTurn'), saveFailedPrefix)}
+          onRetry={() => {
+            void settings.retry('billingPerTurn');
+          }}
           control={
             <Switch
-              checked={draft.billingPerTurn}
-              disabled={saving}
+              checked={current.billingPerTurn}
               aria-label={t('settingsBillingPerTurn')}
-              onChange={(checked) => updateDraft({ billingPerTurn: checked })}
+              onChange={(checked) => {
+                void settings.setField('billingPerTurn', checked);
+              }}
             />
           }
         />
         <SettingsRow
           title={t('settingsBillingMerge')}
           description={t('settingsBillingMergeHint')}
+          busy={settings.isPending('billingMergeMode')}
+          error={formatRowError(settings.errorOf('billingMergeMode'), saveFailedPrefix)}
+          onRetry={() => {
+            void settings.retry('billingMergeMode');
+          }}
           controlWidth="wide"
           control={
             <SegmentedControl
               ariaLabel={t('settingsBillingMerge')}
-              value={draft.billingMergeMode}
-              disabled={saving}
+              value={current.billingMergeMode}
               onChange={(value) => {
                 if (value === 'turn' || value === 'window' || value === 'none') {
-                  updateDraft({
-                    billingMergeMode: value,
-                    billingMergeWindowMin:
-                      value === 'window'
-                        ? draft.billingMergeWindowMin || 15
-                        : settings.billingMergeWindowMin,
-                  });
+                  if (value === 'window' && !(current.billingMergeWindowMin > 0)) {
+                    void settings.update({
+                      billingMergeMode: value,
+                      billingMergeWindowMin: 15,
+                    });
+                  } else {
+                    void settings.setField('billingMergeMode', value);
+                  }
                 }
               }}
               options={[
@@ -257,42 +320,30 @@ export function SettingsSection(props: {
             />
           }
         />
-        {draft.billingMergeMode === 'window' && (
+        {current.billingMergeMode === 'window' && (
           <SettingsRow
+            sub
             title={t('settingsBillingWindowLength')}
             description={t('settingsBillingWindowHint')}
+            busy={settings.isPending('billingMergeWindowMin')}
+            error={formatRowError(settings.errorOf('billingMergeWindowMin'), saveFailedPrefix)}
+            onRetry={() => {
+              void settings.retry('billingMergeWindowMin');
+            }}
             controlWidth="wide"
             control={
               <SegmentedControl
                 ariaLabel={t('settingsBillingWindowLength')}
-                value={String(draft.billingMergeWindowMin)}
-                disabled={saving}
-                onChange={(value) => updateDraft({ billingMergeWindowMin: Number(value) })}
-                options={mergeWindowOptions(t, draft.billingMergeWindowMin)}
+                value={String(current.billingMergeWindowMin)}
+                onChange={(value) => {
+                  void settings.setField('billingMergeWindowMin', Number(value));
+                }}
+                options={mergeWindowOptions(t, current.billingMergeWindowMin)}
               />
             }
           />
         )}
       </SettingsGroup>
-
-      {error || savedNotice || dirty ? (
-        <Stack gap="10px" style={{ marginTop: 10 }}>
-          {error ? <Notice kind="error">{error}</Notice> : null}
-          {savedNotice ? <Notice kind="ok">{t('settingsSaved')}</Notice> : null}
-
-          <DirtyBar
-            dirty={dirty}
-            saving={saving}
-            saveLabel={t('settingsSave')}
-            savingLabel={t('settingsSaving')}
-            discardLabel={t('discard')}
-            onSave={() => {
-              void save(patch, onSaved);
-            }}
-            onDiscard={() => edit({})}
-          />
-        </Stack>
-      ) : null}
     </>
   );
 }
