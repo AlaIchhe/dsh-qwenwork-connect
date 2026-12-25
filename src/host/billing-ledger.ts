@@ -187,7 +187,7 @@ function attributeWithRows(input: AttributionInput) {
 export interface BillingLedgerDeps {
   readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
   readonly turnHistory: (sessionId: string) => Promise<TurnHistory | undefined>;
-  readonly billingIds: (sessionId: string) => BillingIds;
+  readonly billingIds: (sessionId: string) => Promise<BillingIds> | BillingIds;
   readonly logger?: LoggerLike;
 }
 
@@ -245,7 +245,7 @@ export async function readTurnBilling(
   if (!params.sessionId || !Number.isSafeInteger(params.turn) || params.turn <= 0) {
     return failure('SESSION_INVALID');
   }
-  const ids = deps.billingIds(params.sessionId);
+  const ids = await deps.billingIds(params.sessionId);
   if (ids.root === undefined) return failure('NOT_BILLED');
 
   const history = await deps.turnHistory(params.sessionId).catch(() => undefined);

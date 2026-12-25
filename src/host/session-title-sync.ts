@@ -17,10 +17,12 @@ import type { BillingIds, TurnHistory, TurnSpan } from './billing-ledger.js';
 import type {
   HostContext,
   LoggerLike,
+  OptionalSessionQueryService,
   OptionalSessionsService,
   OptionalSessionTitleService,
   SessionLike,
   SessionLikeEvent,
+  SessionLogSnapshotLike,
 } from './dsh-services.js';
 
 type TitleSource = 'title' | 'descriptor';
@@ -54,7 +56,7 @@ export interface SessionTitleSyncHandle {
   /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
   turnHistory(sessionId: string): Promise<TurnHistory | undefined>;
   /** Active billing identity for a session and any delegated/review rows folded into it. */
-  billingIds(sessionId: string): BillingIds;
+  billingIds(sessionId: string): Promise<BillingIds>;
   dispose(): void;
 }
 
@@ -211,6 +213,7 @@ export function installSessionTitleSync(
   // Session objects change on restore. Never reuse the previous object's live turn.
   const turns = new WeakMap<SessionLike, number | undefined>();
   const histories = new WeakMap<SessionLike, { seq: number; value: TurnHistory }>();
+  const coldHistories = new Map<string, TurnHistory>();
   let disposed = false;
 
   const forget = (id: string) => {
@@ -244,6 +247,31 @@ export function installSessionTitleSync(
 
   const getSession = (sessionId: string): SessionLike | undefined =>
     ctx.get?.<OptionalSessionsService>('sessions')?.get(sessionId);
+
+  /**
+   * Read a cold (not currently live) session log through DSH's session query
+   * service without making the session live. Older DSH builds without that
+   * service simply fall back to the previous live-only behavior.
+   */
+  const readStoredSession = async (
+    sessionId: string,
+  ): Promise<SessionLogSnapshotLike | undefined> => {
+    let query: OptionalSessionQueryService | undefined;
+    try {
+      query =
+        ctx.get?.<OptionalSessionQueryService>('sessionQuery') ??
+        (ctx as { sessionQuery?: OptionalSessionQueryService }).sessionQuery;
+    } catch {
+      query = undefined;
+    }
+    if (query === undefined || typeof query.readSession !== 'function') return undefined;
+    try {
+      return await query.readSession(sessionId);
+    } catch (error) {
+      options.logger?.debug?.('dsh-qwenwork-connect: 读取历史会话日志失败', error);
+      return undefined;
+    }
+  };
 
   const explicitTitle = (session: SessionLike): string | undefined => {
     const title = ctx.get?.<OptionalSessionTitleService>('sessionTitle')?.get(session)?.title;
@@ -475,6 +503,7 @@ export function installSessionTitleSync(
     if (!id) return;
     turns.delete(session as SessionLike);
     rawTitles.delete(id);
+    coldHistories.delete(id);
     forget(id);
     for (const child of children.get(id) ?? []) forget(child);
   });
@@ -507,7 +536,27 @@ export function installSessionTitleSync(
     async turnHistory(sessionId) {
       if (disposed) return undefined;
       const session = getSession(sessionId);
-      if (!session) return undefined;
+      if (!session) {
+        // Historical sessions opened after a restart are not live in
+        // ctx.sessions; read their canonical log through sessionQuery instead.
+        const cached = coldHistories.get(sessionId);
+        if (cached !== undefined) {
+          coldHistories.delete(sessionId);
+          coldHistories.set(sessionId, cached);
+          return cached;
+        }
+        const snapshot = await readStoredSession(sessionId);
+        if (disposed || snapshot === undefined) return undefined;
+        const from = snapshot.inheritedEventCount ?? 0;
+        const events = snapshot.events.slice(from);
+        const value = readTurnHistory(events);
+        if (disposed) return undefined;
+        coldHistories.set(sessionId, value);
+        if (coldHistories.size > 32) {
+          coldHistories.delete(coldHistories.keys().next().value as string);
+        }
+        return value;
+      }
       const seq = typeof session.seq === 'number' ? session.seq : undefined;
       if (seq !== undefined) {
         const cached = histories.get(session);
@@ -528,7 +577,7 @@ export function installSessionTitleSync(
         return undefined;
       }
     },
-    billingIds(sessionId) {
+    async billingIds(sessionId) {
       const self = bindings.get(sessionId);
       const subtasks: string[] = [];
       for (const child of children.get(sessionId) ?? []) {
@@ -537,7 +586,12 @@ export function installSessionTitleSync(
         if (self !== undefined && binding.epoch !== self.epoch) continue;
         subtasks.push(binding.billingId);
       }
-      const header = getSession(sessionId)?.header;
+      let header = getSession(sessionId)?.header;
+      if (self === undefined && header === undefined) {
+        const snapshot = await readStoredSession(sessionId);
+        if (disposed) return { subtasks };
+        header = snapshot?.session;
+      }
       const root =
         self?.billingId ??
         (header !== undefined && header.origin !== 'subagent' ? sessionId : undefined);
@@ -556,6 +610,7 @@ export function installSessionTitleSync(
       rawTitles.clear();
       bindings.clear();
       children.clear();
+      coldHistories.clear();
     },
   };
 }

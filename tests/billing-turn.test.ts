@@ -115,15 +115,61 @@ test('fetchBillingLedger paginates, deduplicates, respects olderThanMs, and avoi
     ],
   );
 
-  // Stop early on olderThanMs while retaining truncated=true when server still has more.
-  const stopped = await fetchBillingLedger(
+  // Vendor rows are oldest-first: olderThanMs must NOT stop page 1 before the
+  // requested newer turn on page 2 is reached.
+  const ascending = [
+    ledgerResponse(
+      [
+        {
+          turn_id: 'old',
+          turn_time: new Date(T0).toISOString(),
+          amount: -0.1,
+          details: [{ transaction_count: 1 }],
+        },
+      ],
+      { sessionAmount: -1, hasMore: true, nextCursor: 'next' },
+    ),
+    ledgerResponse(
+      [
+        {
+          turn_id: 'new',
+          turn_time: new Date(T0 + min(30)).toISOString(),
+          amount: -0.9,
+          details: [{ transaction_count: 9 }],
+        },
+      ],
+      { sessionAmount: -1, hasMore: false },
+    ),
+  ];
+  let ascendingPages = 0;
+  const combined = await fetchBillingLedger(
     {
       origin: siteOf('cn').billing,
       site: siteOf('cn'),
       token: 'tok',
       fetchImpl: async (_url, init) => {
         assert.equal(((init?.headers ?? {}) as Record<string, string>)['x-mule-language'], 'zh-CN');
-        return ledgerResponse(
+        return ascending[ascendingPages++] ?? ledgerResponse([]);
+      },
+    },
+    'session-uuid-ascending',
+    { olderThanMs: T0 + min(29), pageDelayMs: 0 },
+  );
+  assert.equal(ascendingPages, 2);
+  assert.equal(combined.truncated, false);
+  assert.deepEqual(
+    combined.rows.map((row) => row.turnId),
+    ['new', 'old'],
+  );
+
+  // Hitting maxPages while the server still reports more marks the read truncated.
+  const capped = await fetchBillingLedger(
+    {
+      origin: siteOf('cn').billing,
+      site: siteOf('cn'),
+      token: 'tok',
+      fetchImpl: async () =>
+        ledgerResponse(
           [
             {
               turn_id: 'r1',
@@ -133,13 +179,60 @@ test('fetchBillingLedger paginates, deduplicates, respects olderThanMs, and avoi
             },
           ],
           { hasMore: true, nextCursor: 'more' },
-        );
-      },
+        ),
     },
     'session-uuid-cn',
-    { olderThanMs: T0 + 1_000, pageDelayMs: 0 },
+    { maxPages: 1, pageDelayMs: 0 },
   );
-  assert.equal(stopped.truncated, true);
+  assert.equal(capped.truncated, true);
+});
+
+test('fetchBillingLedger uses details_pagination.total_transactions when details are capped', async () => {
+  const rows = await fetchBillingLedger(
+    {
+      origin: siteOf('cn').billing,
+      site: siteOf('cn'),
+      token: 'tok',
+      fetchImpl: async () =>
+        ledgerResponse([
+          {
+            turn_id: 'capped-snake',
+            turn_time: new Date(T0).toISOString(),
+            amount: -13.5,
+            details: [{ transaction_count: 200 }],
+            details_pagination: {
+              transaction_count: 200,
+              total_transactions: 224,
+              has_more: true,
+            },
+          },
+          {
+            turn_id: 'capped-camel',
+            turn_time: new Date(T0 - min(1)).toISOString(),
+            amount: -19.2,
+            details: [{ transaction_count: 200 }],
+            detailsPagination: { transactionCount: 200, totalTransactions: 316, hasMore: true },
+          },
+          {
+            turn_id: 'summed-fallback',
+            turn_time: new Date(T0 - min(2)).toISOString(),
+            amount: -0.5,
+            details: [{ transaction_count: 13 }],
+          },
+        ]),
+    },
+    'session-uuid-1',
+    { maxPages: 1, pageDelayMs: 0 },
+  );
+
+  assert.deepEqual(
+    rows.rows.map((row) => [row.turnId, row.transactions]),
+    [
+      ['capped-snake', 224],
+      ['capped-camel', 316],
+      ['summed-fallback', 13],
+    ],
+  );
 });
 
 test('attributeTurn clamps trailing slack, folds subtasks, supports free turns and honest fallbacks', () => {
@@ -441,8 +534,8 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
   const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
   try {
     // Restored top-level session resolves lazily; delegated session stays unbound.
-    assert.deepEqual(sync.billingIds('root-1'), { root: 'root-1', subtasks: [] });
-    assert.deepEqual(sync.billingIds('sub-1'), { subtasks: [] });
+    assert.deepEqual(await sync.billingIds('root-1'), { root: 'root-1', subtasks: [] });
+    assert.deepEqual(await sync.billingIds('sub-1'), { subtasks: [] });
 
     const first = await sync.turnHistory('root-1');
     assert.equal(readCalls, 1);
@@ -464,6 +557,73 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
       { turn: 2, startedAt: T0 + 10_000, endedAt: T0 + 18_000 },
     ]);
     assert.deepEqual([...(third?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
+  } finally {
+    sync.dispose();
+  }
+});
+
+test('installSessionTitleSync resolves cold historical sessions through sessionQuery', async () => {
+  const coldEvents = [
+    { type: 'turn/start', data: { turn: 1 }, time: T0, seq: 0 },
+    { type: 'request/context', data: { provider: 'qwenwork', model: 'pro' }, seq: 1 },
+    {
+      type: 'assistant/message',
+      data: { turn: 1, message: { source: { provider: 'qwenwork', model: 'pro' } } },
+      seq: 2,
+    },
+    { type: 'turn/end', data: { turn: 1 }, time: T0 + 5_000, seq: 3 },
+  ];
+  const snapshots = new Map([
+    [
+      'cold-1',
+      {
+        session: { id: 'cold-1' },
+        inheritedEventCount: 0,
+        events: coldEvents,
+      },
+    ],
+    [
+      'cold-sub',
+      {
+        session: { id: 'cold-sub', origin: 'subagent', parentSession: 'cold-1' },
+        inheritedEventCount: 0,
+        events: [],
+      },
+    ],
+  ]);
+  let readCalls = 0;
+  const ctx = {
+    get: (name: string) => {
+      if (name === 'sessions') return { get: () => undefined };
+      if (name === 'sessionQuery') {
+        return {
+          async readSession(id: string) {
+            readCalls += 1;
+            const snapshot = snapshots.get(id);
+            if (snapshot === undefined) throw new Error('session/not-found');
+            return snapshot;
+          },
+        };
+      }
+      return undefined;
+    },
+    on: () => () => undefined,
+  } as unknown as HostContext;
+
+  const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
+  try {
+    assert.deepEqual(await sync.billingIds('cold-1'), { root: 'cold-1', subtasks: [] });
+    const history = await sync.turnHistory('cold-1');
+    assert.equal(readCalls, 2);
+    assert.deepEqual(history?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
+    assert.deepEqual([...(history?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
+
+    const cached = await sync.turnHistory('cold-1');
+    assert.equal(readCalls, 2);
+    assert.deepEqual(cached, history);
+
+    assert.deepEqual(await sync.billingIds('cold-sub'), { subtasks: [] });
+    assert.equal(await sync.turnHistory('missing'), undefined);
   } finally {
     sync.dispose();
   }

@@ -23,8 +23,11 @@ interface Entry {
 }
 
 function covers(ledger: BillingLedger, olderThanMs?: number): boolean {
-  if (olderThanMs === undefined || !ledger.truncated) return true;
-  return ledger.rows.some((row) => Number.isFinite(row.epochMs) && row.epochMs <= olderThanMs);
+  if (olderThanMs === undefined) return true;
+  // The vendor returns ledger pages oldest-first. A truncated read has only
+  // the earliest pages, so it may be missing the requested newer turn; only a
+  // complete ledger can be trusted for a bounded lookup.
+  return !ledger.truncated;
 }
 
 export class SiteBilling {
