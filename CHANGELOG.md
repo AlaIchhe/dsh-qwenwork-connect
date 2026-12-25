@@ -2,6 +2,23 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.5.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.5.0...v3.5.1)
+
+### 修复与可靠性
+
+- **修复长会话账单分页与明细计数（[#33](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/33)）**：
+  - 修正 `/user/billings/sessions/{id}` 按时间从旧到新分页的游标遍历逻辑，不再因首页出现旧轮次而提前停止翻页，解决长会话（>10 轮）较新轮次积分漏读问题；
+  - 明细被截断时优先读取 `details_pagination.total_transactions`（兼容 snake/camel 命名），缺失时回退累加 `details[].transaction_count`，避免请求次数少算；
+  - `SiteBilling` 截断缓存按 `maxPages` 上限判定覆盖：同上限或更低上限在 TTL 内直接复用缓存（避免超长会话 >200 轮时反复击穿缓存），仅当请求更深页数时重新拉取。
+- **支持冷历史会话解析并加固缓存（[#33](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/33)）**：
+  - 重启后打开的历史会话不再活跃在 `ctx.sessions` 时，自动通过可选的 DSH `sessionQuery.readSession()` 读取持久化日志快照解析会话头与轮次窗口（旧版 DSH 无该服务时安全回退）；
+  - 将冷会话的 `header` 与 `turnHistory` 合并至单次读盘 LRU 缓存并进行并发请求去重，同一冷会话的多次/并发轮次查询只触发一次日志回放；当会话恢复活跃、产生新事件或释放时自动清理冷缓存。
+
+### 协议适配与测试
+
+- **同步 QwenWork `2.9.2-26122405` 客户端指纹**：更新网关请求头中的版本与构建号（`X-QwenWork-Version` / `X-QwenWork-Release-Version` / `X-QwenWork-Build`），并同步包描述与多语言文案。
+- 补充冷会话单次读盘缓存与并发去重、`SiteBilling` 截断缓存按 `maxPages` 覆盖、明细截断计数以及 `2.9.2-26122405` 指纹头断言测试（165/165 通过）。
+
 ## [v3.5.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.4.3...v3.5.0)
 
 ### 同一站点保存和切换多个独立账号（[#32](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/32)）

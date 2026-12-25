@@ -1,5 +1,5 @@
 /**
- * Single source of truth for QwenWork 2.9.1 site presets.
+ * Single source of truth for QwenWork 2.9.2 site presets.
  * Shared across host, protocol, runtime, CLI, and browser client bundles.
  */
 
@@ -30,8 +30,8 @@ export interface SitePreset {
   readonly envCredentialFile: string;
 }
 
-const appVersion = '2.9.1';
-const appBuild = '26122201';
+const appVersion = '2.9.2';
+const appBuild = '26122405';
 const appDefaults = {
   appVersion,
   appBuild,
