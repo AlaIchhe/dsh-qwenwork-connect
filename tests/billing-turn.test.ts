@@ -562,7 +562,7 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
   }
 });
 
-test('installSessionTitleSync resolves cold historical sessions through sessionQuery', async () => {
+test('installSessionTitleSync resolves cold historical sessions through sessionQuery with single-read cache and in-flight dedupe', async () => {
   const coldEvents = [
     { type: 'turn/start', data: { turn: 1 }, time: T0, seq: 0 },
     { type: 'request/context', data: { provider: 'qwenwork', model: 'pro' }, seq: 1 },
@@ -583,6 +583,14 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
       },
     ],
     [
+      'cold-concurrent',
+      {
+        session: { id: 'cold-concurrent' },
+        inheritedEventCount: 0,
+        events: coldEvents,
+      },
+    ],
+    [
       'cold-sub',
       {
         session: { id: 'cold-sub', origin: 'subagent', parentSession: 'cold-1' },
@@ -591,14 +599,16 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
       },
     ],
   ]);
-  let readCalls = 0;
+  const readCounts = new Map<string, number>();
+  const listeners = new Map<string, (...args: unknown[]) => void>();
   const ctx = {
     get: (name: string) => {
       if (name === 'sessions') return { get: () => undefined };
       if (name === 'sessionQuery') {
         return {
           async readSession(id: string) {
-            readCalls += 1;
+            readCounts.set(id, (readCounts.get(id) ?? 0) + 1);
+            await new Promise((r) => setTimeout(r, 5));
             const snapshot = snapshots.get(id);
             if (snapshot === undefined) throw new Error('session/not-found');
             return snapshot;
@@ -607,25 +617,113 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
       }
       return undefined;
     },
-    on: () => () => undefined,
+    on: (event: string, fn: (...args: unknown[]) => void) => {
+      listeners.set(event, fn);
+      return () => {
+        listeners.delete(event);
+      };
+    },
   } as unknown as HostContext;
 
   const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
   try {
+    // Sequential billingIds + turnHistory + repeats share ONE readSession call.
     assert.deepEqual(await sync.billingIds('cold-1'), { root: 'cold-1', subtasks: [] });
     const history = await sync.turnHistory('cold-1');
-    assert.equal(readCalls, 2);
+    assert.equal(readCounts.get('cold-1'), 1);
     assert.deepEqual(history?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
     assert.deepEqual([...(history?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
 
+    assert.deepEqual(await sync.billingIds('cold-1'), { root: 'cold-1', subtasks: [] });
     const cached = await sync.turnHistory('cold-1');
-    assert.equal(readCalls, 2);
+    assert.equal(readCounts.get('cold-1'), 1);
     assert.deepEqual(cached, history);
+
+    // Concurrent lookups on the same cold session coalesce onto a single in-flight read.
+    const [concurrentIds, concurrentHistory] = await Promise.all([
+      sync.billingIds('cold-concurrent'),
+      sync.turnHistory('cold-concurrent'),
+    ]);
+    assert.deepEqual(concurrentIds, { root: 'cold-concurrent', subtasks: [] });
+    assert.deepEqual(concurrentHistory?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
+    assert.equal(readCounts.get('cold-concurrent'), 1);
+
+    // Live session events invalidate the cold cache so subsequent cold reads reload fresh data.
+    listeners.get('session/event')?.(
+      { id: 'cold-1' },
+      { type: 'turn/start', data: { turn: 2 }, time: T0 + 10_000 },
+    );
+    await sync.turnHistory('cold-1');
+    assert.equal(readCounts.get('cold-1'), 2);
 
     assert.deepEqual(await sync.billingIds('cold-sub'), { subtasks: [] });
     assert.equal(await sync.turnHistory('missing'), undefined);
   } finally {
     sync.dispose();
+  }
+});
+
+test('SiteBilling reuses same-ceiling truncated cache within TTL but digs deeper when maxPages grows', async () => {
+  let fetches = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async (url) => {
+      fetches += 1;
+      const u = new URL(String(url));
+      const cursor = u.searchParams.get('cursor');
+      if (!cursor) {
+        return ledgerResponse(
+          [{ turn_id: 'r1', turn_time: new Date(T0).toISOString(), amount: -1 }],
+          { sessionAmount: -3, hasMore: true, nextCursor: 'c2' },
+        );
+      }
+      if (cursor === 'c2') {
+        return ledgerResponse(
+          [{ turn_id: 'r2', turn_time: new Date(T0 + min(1)).toISOString(), amount: -1 }],
+          { sessionAmount: -3, hasMore: true, nextCursor: 'c3' },
+        );
+      }
+      return ledgerResponse(
+        [{ turn_id: 'r3', turn_time: new Date(T0 + min(2)).toISOString(), amount: -1 }],
+        { sessionAmount: -3, hasMore: false },
+      );
+    },
+  });
+  try {
+    // Cap at 1 page -> truncated at pages=1.
+    const first = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 1 })).get('sess-cap');
+    assert.equal(first?.truncated, true);
+    assert.equal(first?.pages, 1);
+    assert.equal(fetches, 1);
+
+    // Same maxPages ceiling within TTL reuses cache (prevents TTL-bypass storms on >200-turn sessions).
+    const sameCap = (
+      await runtime.readBillingLedgers(['sess-cap'], { maxPages: 1, olderThanMs: T0 })
+    ).get('sess-cap');
+    assert.equal(sameCap?.pages, 1);
+    assert.equal(fetches, 1);
+
+    // Higher maxPages ceiling bypasses the shallow truncated cache and fetches deeper pages.
+    const deeper = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 2 })).get(
+      'sess-cap',
+    );
+    assert.equal(deeper?.truncated, true);
+    assert.equal(deeper?.pages, 2);
+    assert.equal(fetches, 3);
+
+    // Same 2-page ceiling reuses cache again; force bypasses it and reads all 3 pages at default cap.
+    await runtime.readBillingLedgers(['sess-cap'], { maxPages: 2 });
+    assert.equal(fetches, 3);
+
+    const full = (await runtime.readBillingLedgers(['sess-cap'], { force: true })).get('sess-cap');
+    assert.equal(full?.truncated, false);
+    assert.equal(full?.pages, 3);
+    assert.equal(full?.rows.length, 3);
+    assert.equal(fetches, 6);
+  } finally {
+    runtime.dispose();
   }
 });
 

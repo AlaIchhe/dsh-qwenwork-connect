@@ -2,8 +2,9 @@
  * QwenWork per-session credit ledger (web-parity account API on the site origin):
  * - GET {siteOrigin}/user/billings/sessions/{sessionUuid}?page_size&cursor
  *
- * Rows arrive newest-first with `turn_id` (matching the request's `x-mm-client-request-id`)
- * and `turn_time` timestamps.
+ * Rows arrive oldest-first (chronological), capped at 10 rows per page, with
+ * `turn_id` (matching the request's `x-mm-client-request-id`) and `turn_time`
+ * timestamps, and are sorted newest-first after pagination.
  * Amounts use the ledger sign convention (negative = spent).
  *
  * Verified live against qwenwork.cn only; qwenwork.ai shares the preset path but
@@ -52,7 +53,7 @@ export interface BillingLedger {
 export interface FetchLedgerOptions {
   readonly maxPages?: number;
   readonly pageDelayMs?: number;
-  /** Stop once a page contains a row older than this epoch-ms boundary. */
+  /** @deprecated Retained for caller compatibility; pagination walks oldest-first via cursor. */
   readonly olderThanMs?: number;
 }
 

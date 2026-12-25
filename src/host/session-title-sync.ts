@@ -20,12 +20,18 @@ import type {
   OptionalSessionQueryService,
   OptionalSessionsService,
   OptionalSessionTitleService,
+  SessionHeaderLike,
   SessionLike,
   SessionLikeEvent,
   SessionLogSnapshotLike,
 } from './dsh-services.js';
 
 type TitleSource = 'title' | 'descriptor';
+
+interface ColdSessionEntry {
+  readonly header: SessionHeaderLike;
+  readonly history: TurnHistory;
+}
 
 interface RawTitleState {
   title?: string;
@@ -213,8 +219,14 @@ export function installSessionTitleSync(
   // Session objects change on restore. Never reuse the previous object's live turn.
   const turns = new WeakMap<SessionLike, number | undefined>();
   const histories = new WeakMap<SessionLike, { seq: number; value: TurnHistory }>();
-  const coldHistories = new Map<string, TurnHistory>();
+  const coldSessions = new Map<string, ColdSessionEntry>();
+  const coldReads = new Map<string, Promise<ColdSessionEntry | undefined>>();
   let disposed = false;
+
+  const clearCold = (id: string) => {
+    coldSessions.delete(id);
+    coldReads.delete(id);
+  };
 
   const forget = (id: string) => {
     const root = bindings.get(id)?.rootId;
@@ -270,6 +282,47 @@ export function installSessionTitleSync(
     } catch (error) {
       options.logger?.debug?.('dsh-qwenwork-connect: 读取历史会话日志失败', error);
       return undefined;
+    }
+  };
+
+  /**
+   * Share one cold-session log read across `billingIds()` and `turnHistory()`,
+   * coalescing concurrent lookups so a cold session is replayed at most once.
+   */
+  const loadColdSession = async (sessionId: string): Promise<ColdSessionEntry | undefined> => {
+    const cached = coldSessions.get(sessionId);
+    if (cached !== undefined) {
+      coldSessions.delete(sessionId);
+      coldSessions.set(sessionId, cached);
+      return cached;
+    }
+    const inflight = coldReads.get(sessionId);
+    if (inflight !== undefined) return inflight;
+
+    let task: Promise<ColdSessionEntry | undefined> | undefined;
+    task = (async (): Promise<ColdSessionEntry | undefined> => {
+      const snapshot = await readStoredSession(sessionId);
+      if (disposed || snapshot === undefined) return undefined;
+      const from = snapshot.inheritedEventCount ?? 0;
+      const entry: ColdSessionEntry = {
+        header: snapshot.session,
+        history: readTurnHistory(snapshot.events.slice(from)),
+      };
+      // Only cache while this read is still current and the session has not become live.
+      if (!disposed && coldReads.get(sessionId) === task && getSession(sessionId) === undefined) {
+        coldSessions.delete(sessionId);
+        coldSessions.set(sessionId, entry);
+        if (coldSessions.size > 32) {
+          coldSessions.delete(coldSessions.keys().next().value as string);
+        }
+      }
+      return entry;
+    })();
+    coldReads.set(sessionId, task);
+    try {
+      return await task;
+    } finally {
+      if (coldReads.get(sessionId) === task) coldReads.delete(sessionId);
     }
   };
 
@@ -489,6 +542,7 @@ export function installSessionTitleSync(
     const record = eventRecord(event);
     const sessionId = eventSessionId(session);
     if (record === undefined || sessionId === undefined) return;
+    clearCold(sessionId);
     if (record.type === 'turn/start' || record.type === 'turn/end') {
       turns.set(session as SessionLike, turnNumber(record));
     } else if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
@@ -503,7 +557,7 @@ export function installSessionTitleSync(
     if (!id) return;
     turns.delete(session as SessionLike);
     rawTitles.delete(id);
-    coldHistories.delete(id);
+    clearCold(id);
     forget(id);
     for (const child of children.get(id) ?? []) forget(child);
   });
@@ -511,6 +565,7 @@ export function installSessionTitleSync(
   return {
     remember(siteId, sessionId, purpose, accountId) {
       if (disposed) return sessionId;
+      clearCold(sessionId);
       return attach(siteId, sessionId, purpose === 'auto-review', accountId);
     },
     async activeTurn(sessionId) {
@@ -539,23 +594,7 @@ export function installSessionTitleSync(
       if (!session) {
         // Historical sessions opened after a restart are not live in
         // ctx.sessions; read their canonical log through sessionQuery instead.
-        const cached = coldHistories.get(sessionId);
-        if (cached !== undefined) {
-          coldHistories.delete(sessionId);
-          coldHistories.set(sessionId, cached);
-          return cached;
-        }
-        const snapshot = await readStoredSession(sessionId);
-        if (disposed || snapshot === undefined) return undefined;
-        const from = snapshot.inheritedEventCount ?? 0;
-        const events = snapshot.events.slice(from);
-        const value = readTurnHistory(events);
-        if (disposed) return undefined;
-        coldHistories.set(sessionId, value);
-        if (coldHistories.size > 32) {
-          coldHistories.delete(coldHistories.keys().next().value as string);
-        }
-        return value;
+        return (await loadColdSession(sessionId))?.history;
       }
       const seq = typeof session.seq === 'number' ? session.seq : undefined;
       if (seq !== undefined) {
@@ -588,9 +627,9 @@ export function installSessionTitleSync(
       }
       let header = getSession(sessionId)?.header;
       if (self === undefined && header === undefined) {
-        const snapshot = await readStoredSession(sessionId);
+        const cold = await loadColdSession(sessionId);
         if (disposed) return { subtasks };
-        header = snapshot?.session;
+        header = cold?.header;
       }
       const root =
         self?.billingId ??
@@ -610,7 +649,8 @@ export function installSessionTitleSync(
       rawTitles.clear();
       bindings.clear();
       children.clear();
-      coldHistories.clear();
+      coldSessions.clear();
+      coldReads.clear();
     },
   };
 }

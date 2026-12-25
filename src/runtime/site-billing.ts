@@ -3,13 +3,18 @@
  * Recreated on identity change so rows never cross accounts.
  */
 
-import { type BillingLedger, fetchBillingLedger } from '../protocol/account/billing-api.js';
+import {
+  BILLING_MAX_PAGES,
+  type BillingLedger,
+  fetchBillingLedger,
+} from '../protocol/account/billing-api.js';
 import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
 import { BILLING_CACHE_TTL_MS } from '../shared/contracts.js';
 import type { SitePreset } from '../shared/sites.js';
 import type { SiteCredentials } from './site-credentials.js';
 
 export interface LedgerRead {
+  /** @deprecated Retained for caller compatibility; pagination walks oldest-first via cursor. */
   readonly olderThanMs?: number;
   readonly maxPages?: number;
   readonly force?: boolean;
@@ -22,12 +27,13 @@ interface Entry {
   controller?: AbortController;
 }
 
-function covers(ledger: BillingLedger, olderThanMs?: number): boolean {
-  if (olderThanMs === undefined) return true;
-  // The vendor returns ledger pages oldest-first. A truncated read has only
-  // the earliest pages, so it may be missing the requested newer turn; only a
-  // complete ledger can be trusted for a bounded lookup.
-  return !ledger.truncated;
+function covers(ledger: BillingLedger, maxPages?: number): boolean {
+  if (!ledger.truncated) return true;
+  // The vendor returns ledger pages oldest-first, so pagination only stops
+  // early when hitting `maxPages`. Re-fetching within TTL at the same or lower
+  // `maxPages` ceiling cannot retrieve newer pages, whereas a higher ceiling can.
+  const requested = Math.max(1, maxPages ?? BILLING_MAX_PAGES);
+  return requested <= ledger.pages;
 }
 
 export class SiteBilling {
@@ -58,7 +64,7 @@ export class SiteBilling {
     }
     const cached = entry.ledger;
     if (cached !== undefined && !read.force) {
-      if (Date.now() - entry.fetchedAt < this.ttlMs && covers(cached, read.olderThanMs)) {
+      if (Date.now() - entry.fetchedAt < this.ttlMs && covers(cached, read.maxPages)) {
         return cached;
       }
     }
