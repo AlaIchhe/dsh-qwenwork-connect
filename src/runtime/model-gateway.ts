@@ -171,6 +171,10 @@ export class ModelGateway {
     return this.sessionBroker.acquire(params);
   }
 
+  invalidateSession(sessionId: string | undefined, credentialId: string): void {
+    this.sessionBroker.invalidate(sessionId, credentialId);
+  }
+
   async ping(signal?: AbortSignal): Promise<PingResponse> {
     const { siteId, site, store } = this.credentials;
     const cred = await store.read(siteId).catch(() => undefined);

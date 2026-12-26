@@ -55,7 +55,7 @@ import { catalogForCard, disabledForSite, filterEnabledModels } from './model-pr
 import type { PerfSample } from './performance.js';
 import type { LedgerRead } from './site-billing.js';
 import { createSiteTransport, pingGatewayEndpoint, type SiteTransport } from './transport.js';
-import type { WebSearchOptions } from './web-search-executor.js';
+import { searchPreflight, type WebSearchOptions } from './web-search-executor.js';
 
 export type { OpenModelStreamOptions, OpenModelStreamResult, PerfSample, WebSearchOptions };
 export { AccountRuntime };
@@ -461,14 +461,20 @@ export class SiteRuntime {
   }
 
   async runWebSearch(params: WebSearchOptions, accountId?: string): Promise<WebSearchResponse> {
-    const runtime = await this.resolveAccountRuntime(accountId);
+    const deadline = Math.min(
+      params.deadline ?? Infinity,
+      performance.now() + this.config().webSearch.totalTimeoutMs,
+    );
+    const runtime = await searchPreflight(deadline, params.signal, () =>
+      this.resolveAccountRuntime(accountId),
+    );
     if (!runtime) {
       throw new QwenError(
         QwenErrorCode.CREDENTIALS_MISSING,
         `未找到 ${this.site.label} 登录凭据。`,
       );
     }
-    return runtime.runWebSearch(params);
+    return runtime.runWebSearch({ ...params, deadline });
   }
 
   async ping(signal?: AbortSignal, accountId?: string): Promise<PingResponse> {

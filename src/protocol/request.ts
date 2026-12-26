@@ -73,8 +73,20 @@ export async function requestJson(
   let response: Response;
   let text: string;
   try {
-    ({ response, text } = await requestText({ label, timeoutMs, signal, maxBytes }, (reqSignal) =>
-      (fetchImpl ?? globalThis.fetch)(url, { ...init, signal: reqSignal }),
+    ({ response, text } = await withRequestTimeout(
+      { label, timeoutMs, signal },
+      async (reqSignal) => {
+        const response = await (fetchImpl ?? globalThis.fetch)(url, { ...init, signal: reqSignal });
+        // Non-2xx bodies are diagnostic only. A reset or truncated body must not
+        // discard the HTTP status, Retry-After, or upstream correlation headers.
+        const text = await readResponseText(response, { signal: reqSignal, maxBytes }).catch(
+          (error) => {
+            if (response.ok || signal?.aborted) throw error;
+            return '';
+          },
+        );
+        return { response, text };
+      },
     ));
   } catch (error) {
     if (error instanceof QwenError) throw error;

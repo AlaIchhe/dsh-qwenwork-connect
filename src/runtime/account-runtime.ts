@@ -111,6 +111,8 @@ export class AccountRuntime {
       scheduler: this.scheduler,
       getConfig,
       acquireSession: (params) => this.gateway.acquireSession(params),
+      invalidateSession: (sessionId, credentialId) =>
+        this.gateway.invalidateSession(sessionId, credentialId),
       transport,
       getIdentitySignal: () => this.identityController.signal,
       requestTimeoutMs,

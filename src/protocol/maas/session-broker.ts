@@ -11,6 +11,7 @@ import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
 import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
 import { type FetchLike, requestJson, requestText } from '../request.js';
+import { waitFor } from '../wait-for.js';
 
 export const DESKTOP_SESSIONS_PATH = '/api/desktop-sessions';
 export const ACCESS_TOKEN_EXCHANGE_PATH = '/v1/access-tokens/exchange';
@@ -129,29 +130,6 @@ interface SessionFlight {
   readonly controller: AbortController;
   readonly promise: Promise<MaasSessionCredential>;
   waiters: number;
-}
-
-/** Stop waiting immediately, but keep observing the underlying task if it settles late. */
-function waitFor<T>(task: Promise<T>, signal?: AbortSignal, onAbort?: () => void): Promise<T> {
-  if (!signal) return task;
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => {
-      onAbort?.();
-      reject(signal.reason);
-    };
-    task.then(
-      (result) => {
-        signal.removeEventListener('abort', abort);
-        resolve(result);
-      },
-      (error) => {
-        signal.removeEventListener('abort', abort);
-        reject(error);
-      },
-    );
-    if (signal.aborted) abort();
-    else signal.addEventListener('abort', abort, { once: true });
-  });
 }
 
 class SessionCache {

@@ -10,6 +10,8 @@ export interface SchedulingPolicy {
 
 interface AcquireOptions {
   readonly signal?: AbortSignal;
+  /** Reserve capacity for asynchronous preparation; commit spacing with tryStart just before I/O. */
+  readonly deferStart?: boolean;
   /** Exclusive absolute deadline in performance.now() milliseconds. */
   readonly deadline?: number;
   /** Models sharing a bucket can have different, hot-reloaded intervals. */
@@ -17,6 +19,8 @@ interface AcquireOptions {
 }
 
 interface Permit {
+  /** Commit a deferred start, or return false if a peer imposed a new wait. */
+  tryStart(): boolean;
   release(): void;
 }
 
@@ -28,6 +32,7 @@ interface Waiter extends AcquireOptions {
 
 interface Bucket {
   active: number;
+  preparing: number;
   lastStartAt: number;
   blockedUntil: number;
   readonly queue: Set<Waiter>;
@@ -78,7 +83,13 @@ export class RequestScheduler {
   private stateFor(bucket: string): Bucket {
     let state = this.buckets.get(bucket);
     if (!state) {
-      state = { active: 0, lastStartAt: -Infinity, blockedUntil: 0, queue: new Set() };
+      state = {
+        active: 0,
+        preparing: 0,
+        lastStartAt: -Infinity,
+        blockedUntil: 0,
+        queue: new Set(),
+      };
       this.buckets.set(bucket, state);
     }
     return state;
@@ -137,13 +148,30 @@ export class RequestScheduler {
     this.buckets.clear();
   }
 
-  private grant(bucket: string, state: Bucket): Permit {
+  private grant(bucket: string, state: Bucket, waiter: Waiter): Permit {
     state.active++;
+    let preparing = waiter.deferStart === true;
+    if (preparing) state.preparing++;
     let released = false;
     return {
+      tryStart: () => {
+        if (this.disposed) throw this.disposed;
+        if (released || !preparing) return false;
+        const policy = this.policy(bucket);
+        const interval = waiter.minIntervalMs?.() ?? policy.minIntervalMs;
+        const now = this.clock.now();
+        if (!policy.disabled && now < Math.max(state.lastStartAt + interval, state.blockedUntil))
+          return false;
+        preparing = false;
+        state.preparing--;
+        if (!policy.disabled) state.lastStartAt = now;
+        this.drain(bucket, state);
+        return true;
+      },
       release: () => {
         if (released) return;
         released = true;
+        if (preparing) state.preparing--;
         state.active--;
         this.drain(bucket, state);
       },
@@ -161,6 +189,11 @@ export class RequestScheduler {
     let waiting = false;
     for (const waiter of state.queue) {
       const interval = waiter.minIntervalMs?.() ?? policy.minIntervalMs;
+      // With spacing enabled, keep the next start reserved for the FIFO head
+      // until it sends or gives up. Already dispatched HTTP calls may overlap.
+      const canPrepare =
+        state.active < policy.maxConcurrency &&
+        (policy.disabled || interval === 0 || state.preparing === 0);
       const readyAt = policy.disabled
         ? now
         : Math.max(now, state.lastStartAt + interval, state.blockedUntil);
@@ -168,15 +201,15 @@ export class RequestScheduler {
       if (readyAt >= deadline) {
         removeWaiter(state, waiter);
         waiter.reject(new ScheduleError('budget', readyAt - now));
-      } else if (!waiting && state.active < policy.maxConcurrency && readyAt <= now) {
+      } else if (!waiting && canPrepare && readyAt <= now) {
         removeWaiter(state, waiter);
-        if (!policy.disabled) state.lastStartAt = now;
-        waiter.resolve(this.grant(bucket, state));
+        if (!policy.disabled && !waiter.deferStart) state.lastStartAt = now;
+        waiter.resolve(this.grant(bucket, state, waiter));
       } else if (waiter === incoming && state.queue.size > (policy.maxQueue ?? Infinity)) {
         removeWaiter(state, waiter);
         waiter.reject(new ScheduleError('queue-full', readyAt - now));
       } else {
-        if (!waiting && state.active < policy.maxConcurrency) wakeAt = readyAt;
+        if (!waiting && canPrepare) wakeAt = readyAt;
         wakeAt = Math.min(wakeAt, deadline);
         waiting = true;
       }

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import test from 'node:test';
+import { readPluginConfig } from 'dsh-qwenwork-connect/core';
+import {
+  resolveModelMinIntervalMs,
+  resolveModelPacingTarget,
+} from '../src/runtime/scheduling/policies.ts';
 import {
   RequestScheduler,
   ScheduleError,
@@ -39,6 +44,24 @@ class Clock {
 
 const defaults: SchedulingPolicy = { maxConcurrency: 1, minIntervalMs: 0, cooldownBufferMs: 5 };
 
+test('legacy model pacing preserves case and prioritizes bucket overrides over model intervals', () => {
+  const { pacing } = readPluginConfig({
+    pacing: {
+      targetAliases: { 'Model-A': 'Shared', flash: 'shared' },
+      targetIntervalsMs: { Shared: 2000, shared: 1500, flash: 0 },
+    },
+  });
+  for (const [model, bucket, interval] of [
+    ['Model-A', 'Shared', 2000],
+    ['flash', 'shared', 1500],
+    ['model-a', 'model-a', 0],
+  ] as const) {
+    const target = resolveModelPacingTarget(model, pacing);
+    assert.equal(target.bucket, `model:${bucket}`);
+    assert.equal(resolveModelMinIntervalMs(target.modelKey, target.bucketKey, pacing), interval);
+  }
+});
+
 test('scheduler isolates buckets and accounts, preserves FIFO and releases permits once', async () => {
   const clock = new Clock();
   const a = new RequestScheduler(() => defaults, clock);
@@ -63,6 +86,38 @@ test('scheduler isolates buckets and accounts, preserves FIFO and releases permi
   (await pending[1]!).release();
   (await pending[2]!).release();
   assert.deepEqual(starts, [2, 3, 4]);
+});
+
+test('deferred permits charge only actual sends, release failed preparations and allow overlapping HTTP', async () => {
+  const clock = new Clock();
+  const scheduler = new RequestScheduler(
+    () => ({ ...defaults, minIntervalMs: 30, maxConcurrency: 2 }),
+    clock,
+  );
+  const reserve = () => scheduler.acquire('search', { deferStart: true });
+  const unused = await reserve();
+  const first = reserve();
+  const second = reserve();
+  clock.advance(100);
+  unused.release();
+  assert.equal(unused.tryStart(), false);
+  const a = await first;
+  assert.equal(a.tryStart(), true);
+  assert.equal(a.tryStart(), false);
+  assert.deepEqual([...clock.timers.values()], [130]);
+  clock.advance(30);
+  const b = await second;
+  scheduler.recordRateLimit('search', 100);
+  assert.equal(b.tryStart(), false);
+  b.release();
+  const next = reserve();
+  assert.deepEqual([...clock.timers.values()], [235]);
+  clock.advance(105);
+  const c = await next;
+  assert.equal(c.tryStart(), true);
+  c.release();
+  a.release();
+  assert.equal(clock.timers.size, 0);
 });
 
 test('scheduler shares a monotonic cooldown and enforces spacing after waking', async () => {

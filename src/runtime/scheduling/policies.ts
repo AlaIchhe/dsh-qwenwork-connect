@@ -8,10 +8,6 @@ import type { SchedulingPolicy } from './request-scheduler.js';
 export const WEB_SEARCH_BUCKET = 'tool:web-search';
 export const WEB_SEARCH_MAX_QUEUE = 32;
 
-export function normalizePacingTarget(name: string): string {
-  return name.trim().toLowerCase();
-}
-
 export interface ModelPacingTarget {
   readonly bucket: string;
   readonly modelKey: string;
@@ -22,9 +18,10 @@ export function resolveModelPacingTarget(
   model: string,
   pacing: ResolvedPluginConfig['pacing'],
 ): ModelPacingTarget {
-  const modelKey = normalizePacingTarget(model);
+  // Config keys and upstream model IDs are case-sensitive, as in the original pacer.
+  const modelKey = model;
   const alias = pacing.targetAliases[modelKey];
-  const bucketKey = alias !== undefined && alias !== '' ? normalizePacingTarget(alias) : modelKey;
+  const bucketKey = typeof alias === 'string' && alias !== '' ? alias : modelKey || 'default';
   return {
     bucket: `model:${bucketKey}`,
     modelKey,
@@ -37,11 +34,10 @@ export function resolveModelMinIntervalMs(
   bucketKey: string,
   pacing: ResolvedPluginConfig['pacing'],
 ): number {
-  return (
-    pacing.targetIntervalsMs[modelKey] ??
-    pacing.targetIntervalsMs[bucketKey] ??
-    pacing.minIntervalMs
-  );
+  const intervals = pacing.targetIntervalsMs;
+  if (typeof intervals[bucketKey] === 'number') return intervals[bucketKey];
+  if (typeof intervals[modelKey] === 'number') return intervals[modelKey];
+  return pacing.minIntervalMs;
 }
 
 export function createAccountSchedulingPolicy(

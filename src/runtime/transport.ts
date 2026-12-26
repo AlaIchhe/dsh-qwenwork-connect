@@ -18,6 +18,8 @@ export interface VpcTlsOptions {
 
 export interface SiteTransport {
   forEndpoint(endpoint: string): FetchLike;
+  /** Resolve asynchronous VPC TLS setup before committing a paced send. */
+  prepareEndpoint?(endpoint: string): Promise<FetchLike>;
   dispose(): void;
 }
 
@@ -80,10 +82,10 @@ export function createSiteTransport(
 
   const send = async (
     endpoint: string,
+    dispatcher: Agent | undefined,
     input: string | URL | Request,
     init?: RequestInit,
   ): Promise<Response> => {
-    const dispatcher = await resolveDispatcher(endpoint);
     try {
       const requestInit =
         dispatcher !== undefined ? ({ ...init, dispatcher } as RequestInit) : init;
@@ -103,7 +105,11 @@ export function createSiteTransport(
 
   return {
     forEndpoint(endpoint: string): FetchLike {
-      return (input, init) => send(endpoint, input, init);
+      return async (input, init) => send(endpoint, await resolveDispatcher(endpoint), input, init);
+    },
+    async prepareEndpoint(endpoint: string): Promise<FetchLike> {
+      const dispatcher = await resolveDispatcher(endpoint);
+      return (input, init) => send(endpoint, dispatcher, input, init);
     },
     dispose: disposeDispatcher,
   };

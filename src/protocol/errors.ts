@@ -311,7 +311,7 @@ const AUTH_PATTERN =
 const RATE_LIMIT_PATTERN =
   /requests_per_minute|requests_per_second|tokens_per_minute|tokens_per_second|per_minute|per_second|\brpm\b|\brps\b|\btpm\b|rpm_limit_exceeded|tpm_limit_exceeded|concurrent_limit_exceeded|rate_limit|too_many_requests|速率|每分钟|频繁/;
 const QUOTA_PATTERN =
-  /insufficient_quota|insufficient_balance|balance_insufficient|billing_error|monthly_limit_exceeded|please recharge|额度不足|余额不足|点数不足/;
+  /insufficient_quota|insufficient[\s_-]+(?:balance|credits?)|balance[\s_-]+(?:is\s+)?insufficient|billing[\s_-]+error|monthly_limit_exceeded|please recharge|额度不足|余额不足|点数不足/;
 const CONTENT_REFUSED_PATTERN =
   /content_filter|content_policy|prohibited_content|safety_violation|data_inspection_failed|inappropriate content/;
 const OVERLOADED_PATTERN =

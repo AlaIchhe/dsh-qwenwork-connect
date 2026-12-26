@@ -10,6 +10,7 @@ import {
   type WebSearchResponse,
   type WebSearchTimeRange,
 } from '../protocol/tools/web-search.js';
+import { waitFor } from '../protocol/wait-for.js';
 import type { ResolvedPluginConfig } from './config.js';
 import { WEB_SEARCH_BUCKET } from './scheduling/policies.js';
 import { type RequestScheduler, ScheduleError } from './scheduling/request-scheduler.js';
@@ -22,6 +23,8 @@ const HEADERLESS_BACKOFF_MAX_MS = 16_000;
 
 export interface WebSearchOptions {
   readonly query: string;
+  /** Absolute performance.now() deadline shared with account/credential lookup. */
+  readonly deadline?: number;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
   readonly sessionId?: string;
@@ -33,9 +36,9 @@ export interface WebSearchExecutorOptions {
   readonly getConfig: () => ResolvedPluginConfig;
   readonly acquireSession: (params: {
     readonly sessionId?: string;
-    readonly rejectedCredentialId?: string;
     readonly signal?: AbortSignal;
   }) => Promise<MaasSessionCredential>;
+  readonly invalidateSession: (sessionId: string | undefined, credentialId: string) => void;
   readonly transport: SiteTransport;
   readonly getIdentitySignal: () => AbortSignal;
   readonly requestTimeoutMs?: number;
@@ -44,14 +47,14 @@ export interface WebSearchExecutorOptions {
 }
 
 async function withBudgetSignal<T>(
-  baseSignal: AbortSignal,
+  baseSignal: AbortSignal | undefined,
   timeoutMs: number,
   run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  baseSignal.throwIfAborted();
+  baseSignal?.throwIfAborted();
   const controller = new AbortController();
-  const onBaseAbort = () => controller.abort(baseSignal.reason);
-  baseSignal.addEventListener('abort', onBaseAbort, { once: true });
+  const onBaseAbort = () => controller.abort(baseSignal?.reason);
+  baseSignal?.addEventListener('abort', onBaseAbort, { once: true });
   const timer = setTimeout(
     () => {
       controller.abort(
@@ -60,13 +63,34 @@ async function withBudgetSignal<T>(
     },
     Math.max(1, Math.ceil(timeoutMs)),
   );
-  timer.unref?.();
   try {
     return await run(controller.signal);
   } finally {
     clearTimeout(timer);
-    baseSignal.removeEventListener('abort', onBaseAbort);
+    baseSignal?.removeEventListener('abort', onBaseAbort);
   }
+}
+
+/** Vault reads have no signal parameter. Bound the wait, not the shared store operation. */
+export async function searchPreflight<T>(
+  deadline: number,
+  signal: AbortSignal | undefined,
+  resolve: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw budgetExceededError(undefined, undefined, undefined);
+  return withBudgetSignal(signal, remaining, async (stepSignal) => {
+    try {
+      const result = await waitFor(resolve(stepSignal), stepSignal);
+      if (performance.now() >= deadline) throw budgetExceededError(undefined, undefined, undefined);
+      return result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (stepSignal.aborted) throw budgetExceededError(undefined, undefined, error);
+      throw error;
+    }
+  });
 }
 
 function formatWaitSeconds(ms: number): string {
@@ -108,6 +132,7 @@ export class WebSearchExecutor {
   private readonly scheduler: RequestScheduler;
   private readonly getConfig: () => ResolvedPluginConfig;
   private readonly acquireSession: WebSearchExecutorOptions['acquireSession'];
+  private readonly invalidateSession: WebSearchExecutorOptions['invalidateSession'];
   private readonly transport: SiteTransport;
   private readonly getIdentitySignal: () => AbortSignal;
   private readonly requestTimeoutMs: number;
@@ -119,6 +144,7 @@ export class WebSearchExecutor {
     this.scheduler = options.scheduler;
     this.getConfig = options.getConfig;
     this.acquireSession = options.acquireSession;
+    this.invalidateSession = options.invalidateSession;
     this.transport = options.transport;
     this.getIdentitySignal = options.getIdentitySignal;
     this.requestTimeoutMs = options.requestTimeoutMs ?? WEB_SEARCH_SINGLE_ATTEMPT_TIMEOUT_MS;
@@ -140,22 +166,25 @@ export class WebSearchExecutor {
     const baseSignal = params.signal
       ? AbortSignal.any([params.signal, identitySignal])
       : identitySignal;
-    const deadline = this.now() + this.getConfig().webSearch.totalTimeoutMs;
+    const deadline = Math.min(
+      params.deadline ?? Infinity,
+      this.now() + this.getConfig().webSearch.totalTimeoutMs,
+    );
 
     let authRetried = false;
     let rateLimitRetries = 0;
     let totalAttempts = 0;
-    let rejectedCredentialId: string | undefined;
     let lastRateLimitError: QwenError | undefined;
 
     while (true) {
       this.throwIfCancelled(params.signal, identitySignal);
 
-      let permit: { release(): void };
+      let permit: Awaited<ReturnType<RequestScheduler['acquire']>>;
       try {
         permit = await this.scheduler.acquire(WEB_SEARCH_BUCKET, {
           signal: baseSignal,
           deadline,
+          deferStart: true,
         });
       } catch (error) {
         this.throwIfCancelled(params.signal, identitySignal);
@@ -195,21 +224,32 @@ export class WebSearchExecutor {
           throw budgetExceededError(undefined, lastRateLimitError, undefined);
         }
 
-        const maas = await withBudgetSignal(baseSignal, sessionRemaining, (stepSignal) =>
-          this.acquireSession({
-            sessionId: params.sessionId,
-            ...(rejectedCredentialId !== undefined ? { rejectedCredentialId } : {}),
-            signal: stepSignal,
-          }),
+        const { maas, fetchImpl } = await withBudgetSignal(
+          baseSignal,
+          sessionRemaining,
+          async (stepSignal) => {
+            const maas = await this.acquireSession({
+              sessionId: params.sessionId,
+              signal: stepSignal,
+            });
+            stepSignal.throwIfAborted();
+            const fetchImpl = this.transport.prepareEndpoint
+              ? await waitFor(this.transport.prepareEndpoint(maas.baseUrl), stepSignal)
+              : this.transport.forEndpoint(maas.baseUrl);
+            return { maas, fetchImpl };
+          },
         );
         currentCredentialId = maas.credentialId;
-        rejectedCredentialId = undefined;
 
         const sendRemaining = Math.floor(deadline - this.now());
         if (sendRemaining <= 0) {
           throw budgetExceededError(undefined, lastRateLimitError, undefined);
         }
 
+        // Rejoin admission on a conflict, without spending an HTTP attempt or
+        // holding capacity during cooldown. Reacquire T2 in case it was revoked.
+        this.throwIfCancelled(params.signal, identitySignal);
+        if (!permit.tryStart()) continue;
         searchPhase = true;
         totalAttempts += 1;
         const response = await withBudgetSignal(baseSignal, sendRemaining, (stepSignal) =>
@@ -218,7 +258,7 @@ export class WebSearchExecutor {
             maasBaseUrl: maas.baseUrl,
             accessToken: maas.accessToken,
             sessionId: maas.sessionId,
-            fetchImpl: this.transport.forEndpoint(maas.baseUrl),
+            fetchImpl,
             timeoutMs: Math.min(this.requestTimeoutMs, sendRemaining),
             signal: stepSignal,
           }),
@@ -229,10 +269,13 @@ export class WebSearchExecutor {
         this.throwIfCancelled(params.signal, identitySignal);
 
         if (searchPhase && isQwenError(error)) {
-          if (error.status === 401 && !authRetried && totalAttempts < MAX_TOTAL_SEARCH_ATTEMPTS) {
-            authRetried = true;
-            rejectedCredentialId = currentCredentialId;
-            retryAction = 'auth';
+          if (error.status === 401 && currentCredentialId !== undefined) {
+            // Invalidate before releasing the slot, even if this caller cannot retry.
+            this.invalidateSession(params.sessionId, currentCredentialId);
+            if (!authRetried && totalAttempts < MAX_TOTAL_SEARCH_ATTEMPTS) {
+              authRetried = true;
+              retryAction = 'auth';
+            }
           } else if (error.status === 429 && error.kind === 'rate-limit') {
             // Record shared cooldown BEFORE permit.release() runs in finally.
             if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { setImmediate as flush } from 'node:timers/promises';
+import { setTimeout as delay, setImmediate as flush } from 'node:timers/promises';
 import {
   createQwenWorkWebSearchProvider,
   DshCredentialStore,
@@ -44,11 +44,17 @@ interface Dispatch {
 async function fixture(
   t: test.TestContext,
   reply: (call: Dispatch, attempt: number) => Response | Promise<Response>,
-  options: { failFirstMint?: boolean; webSearch?: Record<string, number> } = {},
+  options: {
+    failFirstMint?: boolean;
+    webSearch?: Record<string, number>;
+    beforeRead?: () => Promise<void>;
+    beforeMint?: (session?: string) => Promise<void>;
+  } = {},
 ) {
   let record: { kind: string; payload?: unknown } | undefined;
   const store = new DshCredentialStore(() => ({
     async readRecord() {
+      await options.beforeRead?.();
       return record;
     },
     async modifyRecord(_key, mutate) {
@@ -93,8 +99,10 @@ async function fixture(
         assert.ok(account, 'unexpected mint credential');
         mints.push(account.id);
         if (options.failFirstMint && mints.length === 1) return limited('120');
+        const session = JSON.parse(String(init?.body)).session_id;
+        await options.beforeMint?.(session);
         return Response.json({
-          session_id: '11111111-1111-4111-8111-111111111111',
+          session_id: session ?? '11111111-1111-4111-8111-111111111111',
           access_token: `t2-${account.id}-${mints.length}`,
           base_url: 'https://maas.invalid',
           ttl_ms: 3_600_000,
@@ -120,6 +128,141 @@ async function fixture(
     provider.search({ query, llmProvider: 'qwenwork' }, signal);
   return { runtime, search, calls, mints };
 }
+
+test('slow T2 mint does not consume the minimum interval between actual HTTP sends', async (t) => {
+  for (const maxConcurrency of [1, 2]) {
+    const { search, calls } = await fixture(t, ok, {
+      webSearch: { minIntervalMs: 80, maxConcurrency },
+      beforeMint: () => delay(120),
+    });
+    const queries = ['one', 'two', 'three'];
+    await Promise.all(queries.map((q) => search(q)));
+    assert.deepEqual(
+      calls.map((c) => c.query),
+      queries,
+    );
+    for (let i = 1; i < calls.length; i++) {
+      assert.ok(calls[i]!.at - calls[i - 1]!.at >= 75, 'requests sent too close together');
+    }
+  }
+});
+
+test('a search preparing its T2 rechecks a new shared cooldown before sending', async (t) => {
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  const { runtime, calls } = await fixture(
+    t,
+    async () => {
+      await pending.promise;
+      return limited('120');
+    },
+    {
+      webSearch: { maxConcurrency: 2, maxRetries: 0 },
+      beforeMint: async (session) => {
+        if (!session) return;
+        pending.resolve();
+        await release.promise;
+      },
+    },
+  );
+  const account = (await runtime.captureActiveAccount())!;
+  const first = account.runWebSearch({ query: 'first' });
+  const second = account.runWebSearch({ query: 'second', sessionId: 'another-session' });
+  await assert.rejects(first, { status: 429 });
+  release.resolve();
+  await assert.rejects(second, { status: 429 });
+  assert.deepEqual(
+    calls.map((c) => c.query),
+    ['first'],
+  );
+});
+
+test('a rejected T2 is invalidated before the next queued search can reuse it', async (t) => {
+  const { search, calls, mints } = await fixture(t, (call) =>
+    call.auth === `Bearer t2-${A}-1` ? new Response(null, { status: 401 }) : ok(),
+  );
+  await Promise.all(Array.from({ length: 5 }, (_, i) => search(`q-${i}`)));
+  assert.deepEqual(mints, [A, A]);
+  assert.deepEqual(
+    calls.map((c) => c.auth),
+    [`Bearer t2-${A}-1`, ...Array(5).fill(`Bearer t2-${A}-2`)],
+  );
+});
+
+test('a message-only balance rejection neither retries nor blocks another search', async (t) => {
+  const { runtime, search, calls } = await fixture(t, (_, n) =>
+    n === 1
+      ? Response.json(
+          { error: { message: 'Insufficient Balance' } },
+          { status: 429, headers: { 'Retry-After': '0.01' } },
+        )
+      : ok(),
+  );
+  await assert.rejects(runtime.runWebSearch({ query: 'balance' }), {
+    kind: 'quota',
+    retryable: false,
+  });
+  await search('next');
+  assert.deepEqual(
+    calls.map((c) => c.query),
+    ['balance', 'next'],
+  );
+});
+
+test('a broken 429 body still blocks siblings using the received Retry-After header', async (t) => {
+  const { runtime, search, calls } = await fixture(
+    t,
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new Error('connection reset'));
+          },
+        }),
+        { status: 429, headers: { 'Retry-After': '120', 'x-request-id': 'test-id' } },
+      ),
+  );
+  await assert.rejects(runtime.runWebSearch({ query: 'broken' }), {
+    status: 429,
+    requestId: 'test-id',
+  });
+  await assert.rejects(search('sibling'), providerError);
+  assert.equal(calls.length, 1);
+});
+
+test('search budget and caller cancellation both interrupt stalled vault reads without late sends', async (t) => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+  let pause = false;
+  const { runtime, search, calls, mints } = await fixture(t, ok, {
+    webSearch: { totalTimeoutMs: 1000 },
+    beforeRead: async () => {
+      if (!pause) return;
+      started.resolve();
+      await gate.promise;
+    },
+  });
+  pause = true;
+  const controller = new AbortController();
+  const cancelled = search('abort', controller.signal);
+  await started.promise;
+  controller.abort();
+  await assert.rejects(cancelled, { code: 'WEB_ABORTED' });
+  const guard = AbortSignal.timeout(4000);
+  await Promise.all([
+    assert.rejects(search('budget', guard), { code: 'WEB_PROVIDER_ERROR', message: /预算/ }),
+    assert.rejects(runtime.runWebSearch({ query: 'core', signal: guard }), /预算/),
+  ]);
+  pause = false;
+  gate.resolve();
+  await flush();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(mints, []);
+  await search('fresh');
+  assert.equal(calls.length, 1);
+});
 
 test('search honors fractional Retry-After on 429 and reuses its T2', async (t) => {
   const { search, calls, mints } = await fixture(t, (_, n) => (n === 1 ? limited('0.05') : ok()));

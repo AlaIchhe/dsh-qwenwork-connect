@@ -7,6 +7,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { redactSecrets } from '../protocol/errors.js';
 import type { AccountRuntime } from '../runtime/account-runtime.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
+import { searchPreflight } from '../runtime/web-search-executor.js';
 import { type SiteId, siteIdOfProvider } from '../shared/sites.js';
 import type {
   HostContext,
@@ -26,9 +27,12 @@ interface ResolvedSearchTarget {
 
 async function resolveTargetForSite(
   runtime: SiteRuntime,
+  signal?: AbortSignal,
 ): Promise<ResolvedSearchTarget | undefined> {
+  signal?.throwIfAborted();
   if (typeof runtime.captureActiveAccount === 'function') {
     const account = await runtime.captureActiveAccount();
+    signal?.throwIfAborted();
     if (account !== undefined && (await account.hasCredential())) {
       return { runtime, account };
     }
@@ -40,17 +44,19 @@ async function resolveTargetForSite(
 async function resolveSearchTarget(
   runtimes: ReadonlyMap<SiteId, SiteRuntime>,
   llmProvider: string | undefined,
+  signal?: AbortSignal,
 ): Promise<ResolvedSearchTarget | undefined> {
   const preferredSite = siteIdOfProvider(llmProvider);
   if (preferredSite !== undefined) {
     const preferred = runtimes.get(preferredSite);
     if (preferred !== undefined) {
-      const target = await resolveTargetForSite(preferred);
+      const target = await resolveTargetForSite(preferred, signal);
       if (target !== undefined) return target;
     }
   }
   for (const runtime of runtimes.values()) {
-    const target = await resolveTargetForSite(runtime);
+    if (runtime.siteId === preferredSite) continue;
+    const target = await resolveTargetForSite(runtime, signal);
     if (target !== undefined) return target;
   }
   return undefined;
@@ -76,26 +82,27 @@ export function createQwenWorkWebSearchProvider(
       request: OptionalWebSearchRequest,
       signal?: AbortSignal,
     ): Promise<OptionalWebSearchResult> {
-      if (signal?.aborted) {
-        throw new HarnessError('QwenWork web search aborted', 'WEB_ABORTED', {
-          cause: signal.reason,
-        });
-      }
-      const target = await resolveSearchTarget(runtimes, request.llmProvider);
-      if (signal?.aborted) {
-        throw new HarnessError('QwenWork web search aborted', 'WEB_ABORTED', {
-          cause: signal.reason,
-        });
-      }
-      if (target === undefined) {
-        throw new HarnessError(
-          'QwenWork Web Search 需要先登录任一千问办公站点（国内版或国际版）。',
-          'WEB_PROVIDER_CREDENTIAL_MISSING',
-        );
-      }
       try {
+        signal?.throwIfAborted();
+        // Both sites share the plugin's webSearch configuration. Start the clock
+        // before the first vault read and never restart it during site fallback.
+        const first = runtimes.values().next().value;
+        const deadline = first && performance.now() + first.config().webSearch.totalTimeoutMs;
+        const target =
+          deadline === undefined
+            ? undefined
+            : await searchPreflight(deadline, signal, (stepSignal) =>
+                resolveSearchTarget(runtimes, request.llmProvider, stepSignal),
+              );
+        if (target === undefined) {
+          throw new HarnessError(
+            'QwenWork Web Search 需要先登录任一千问办公站点（国内版或国际版）。',
+            'WEB_PROVIDER_CREDENTIAL_MISSING',
+          );
+        }
         const response = await (target.account ?? target.runtime).runWebSearch({
           query: request.query,
+          deadline,
           ...(request.maxResults !== undefined ? { maxResults: request.maxResults } : {}),
           signal,
         });

@@ -241,7 +241,10 @@ test('VPC transport shares one undici Agent across multiple VPC hosts without th
     request('https://gateway.vpc.qwenwork.cn'),
     request('https://maas.vpc.qwenwork.cn'),
   ]);
-  await request('https://gateway.vpc.qwenwork.cn');
+  const prepared = await transport.prepareEndpoint!('https://maas.vpc.qwenwork.cn');
+  const sending = prepared('https://maas.vpc.qwenwork.cn', {});
+  assert.equal(seen.length, 5, 'prepared transport must invoke fetch without another async gap');
+  await sending;
 
   tls = {};
   await request('https://gateway.vpc.qwenwork.cn');
