@@ -135,6 +135,9 @@ export function apply(ctx: HostContext, config?: unknown): void {
       // all volatile refs before notifying this fiber; keep the same adapter.
       ctx.on('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
         if (paths.some(([key]) => key === 'retry')) releaseAdapter.replace(providers);
+        if (paths.some(([key]) => key === 'pacing' || key === 'webSearch')) {
+          for (const runtime of runtimes.values()) runtime.reconfigureScheduling();
+        }
       });
       ctx.effect(
         () => () => {

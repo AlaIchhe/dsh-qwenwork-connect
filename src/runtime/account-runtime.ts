@@ -29,14 +29,16 @@ import {
   ModelGateway,
   type OpenModelStreamOptions,
   type OpenModelStreamResult,
-  type WebSearchOptions,
 } from './model-gateway.js';
 import { type PerfSample, SitePerformance } from './performance.js';
+import { createAccountSchedulingPolicy } from './scheduling/policies.js';
+import { RequestScheduler } from './scheduling/request-scheduler.js';
 import { SiteAccount } from './site-account.js';
 import { type LedgerRead, SiteBilling } from './site-billing.js';
 import { SiteCatalog } from './site-catalog.js';
 import { SiteCredentials } from './site-credentials.js';
 import type { SiteTransport } from './transport.js';
+import { WebSearchExecutor, type WebSearchOptions } from './web-search-executor.js';
 
 const MAX_SESSION_TITLE_CODE_POINTS = 50;
 const MAX_SESSION_TITLE_ROWS = 512;
@@ -69,12 +71,15 @@ export class AccountRuntime {
   readonly site: SitePreset;
   readonly accountId: string;
   readonly credentials: SiteCredentials;
+  readonly scheduler: RequestScheduler;
   readonly gateway: ModelGateway;
+  readonly webSearch: WebSearchExecutor;
   readonly catalog: SiteCatalog;
   readonly performance = new SitePerformance();
   account: SiteAccount;
   billing: SiteBilling;
 
+  private identityController = new AbortController();
   private titleController = new AbortController();
   private titleOwner?: string;
   private readonly sessionTitleSynced = new Map<string, string>();
@@ -87,6 +92,7 @@ export class AccountRuntime {
       accountId,
       store,
       transport,
+      getConfig,
       requestTimeoutMs,
       logger,
       onCatalogChanged,
@@ -96,9 +102,18 @@ export class AccountRuntime {
     this.site = siteOf(siteId);
     this.accountId = accountId;
     this.credentials = new SiteCredentials(siteId, store, transport, requestTimeoutMs, logger);
+    this.scheduler = new RequestScheduler(createAccountSchedulingPolicy(getConfig));
     this.gateway = new ModelGateway(this.credentials, transport, requestTimeoutMs, () => {
       const epoch = getSiteEpoch();
       return (scope, credential) => this.observeTitleOwner(epoch, scope, credential);
+    });
+    this.webSearch = new WebSearchExecutor({
+      scheduler: this.scheduler,
+      getConfig,
+      acquireSession: (params) => this.gateway.acquireSession(params),
+      transport,
+      getIdentitySignal: () => this.identityController.signal,
+      requestTimeoutMs,
     });
     this.catalog = new SiteCatalog(
       this.credentials,
@@ -144,7 +159,11 @@ export class AccountRuntime {
   }
 
   runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {
-    return this.gateway.runWebSearch(params);
+    return this.webSearch.execute(params);
+  }
+
+  reconfigureScheduling(): void {
+    this.scheduler.reconfigure();
   }
 
   async ping(signal?: AbortSignal): Promise<PingResponse> {
@@ -337,6 +356,8 @@ export class AccountRuntime {
   }
 
   resetIdentity(): void {
+    this.identityController.abort(new DOMException('Account identity reset', 'AbortError'));
+    this.identityController = new AbortController();
     this.invalidateCaches();
     this.catalog.reset();
   }
@@ -344,6 +365,8 @@ export class AccountRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.identityController.abort(new DOMException('Account runtime disposed', 'AbortError'));
+    this.scheduler.dispose();
     this.catalog.dispose();
     this.account.dispose();
     this.billing.dispose();

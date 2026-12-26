@@ -50,17 +50,14 @@ import type { LoggerLike } from '../shared/logger.js';
 import { type SiteId, type SitePreset, siteOf } from '../shared/sites.js';
 import { AccountRuntime } from './account-runtime.js';
 import { type ResolvedPluginConfig, readPluginConfig, settingsSnapshotOf } from './config.js';
-import type {
-  OpenModelStreamOptions,
-  OpenModelStreamResult,
-  WebSearchOptions,
-} from './model-gateway.js';
+import type { OpenModelStreamOptions, OpenModelStreamResult } from './model-gateway.js';
 import { catalogForCard, disabledForSite, filterEnabledModels } from './model-preferences.js';
 import type { PerfSample } from './performance.js';
 import type { LedgerRead } from './site-billing.js';
 import { createSiteTransport, pingGatewayEndpoint, type SiteTransport } from './transport.js';
+import type { WebSearchOptions } from './web-search-executor.js';
 
-export type { OpenModelStreamOptions, OpenModelStreamResult, PerfSample };
+export type { OpenModelStreamOptions, OpenModelStreamResult, PerfSample, WebSearchOptions };
 export { AccountRuntime };
 
 export interface SiteRuntimeOptions {
@@ -239,6 +236,12 @@ export class SiteRuntime {
   pacingScopeKey(accountId?: string | null): string {
     const resolved = accountId ?? this.currentActiveAccountId;
     return resolved ? `${this.siteId}:${resolved}` : this.siteId;
+  }
+
+  reconfigureScheduling(): void {
+    for (const runtime of this.accountRuntimes.values()) {
+      runtime.reconfigureScheduling();
+    }
   }
 
   private activeRuntimeSync(): AccountRuntime | undefined {

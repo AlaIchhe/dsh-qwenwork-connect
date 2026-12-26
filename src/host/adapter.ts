@@ -34,6 +34,12 @@ import {
   deterministicWindowRequestId,
 } from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
+import {
+  createAccountSchedulingPolicy,
+  resolveModelMinIntervalMs,
+  resolveModelPacingTarget,
+} from '../runtime/scheduling/policies.js';
+import { RequestScheduler } from '../runtime/scheduling/request-scheduler.js';
 import type { AccountRuntime, SiteRuntime } from '../runtime/site-runtime.js';
 import {
   describeModel,
@@ -59,7 +65,6 @@ import {
   serializeRequestMessages,
   serializeToolSchemas,
 } from './image-pipeline.js';
-import { RequestPacer } from './pacing.js';
 import {
   assembleStream,
   toLlmIdentity,
@@ -141,7 +146,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly tracer?: DebugTracer;
   private readonly onSessionUsed: QwenWorkAdapterOptions['onSessionUsed'];
   private readonly getActiveTurn: QwenWorkAdapterOptions['getActiveTurn'];
-  private readonly pacer = new RequestPacer();
+  private readonly fallbackSchedulers = new Map<string, RequestScheduler>();
   private cachedRetryPolicy?: { readonly maxDelayMs: number; readonly policy: ResolvedRetryPolicy };
 
   constructor(options: QwenWorkAdapterOptions) {
@@ -253,6 +258,15 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private async *streamDirect(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const ctx = await this.resolveCallContext(options.provider, options.model, options.signal);
     yield* this.streamWithContext(options, ctx);
+  }
+
+  private fallbackScheduler(scope: string, runtime: SiteRuntime): RequestScheduler {
+    let scheduler = this.fallbackSchedulers.get(scope);
+    if (scheduler === undefined) {
+      scheduler = new RequestScheduler(createAccountSchedulingPolicy(() => runtime.config()));
+      this.fallbackSchedulers.set(scope, scheduler);
+    }
+    return scheduler;
   }
 
   private runtimeForProvider(provider: string): SiteRuntime {
@@ -416,13 +430,19 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       toolCount: tools.length,
     });
 
+    const scheduler = account?.scheduler ?? this.fallbackScheduler(pacingScope, runtime);
+
     try {
-      await this.pacer.wait(
-        pacingScope,
-        effectiveModel,
-        () => runtime.config().pacing,
-        options.signal,
-      );
+      const pacingTarget = resolveModelPacingTarget(effectiveModel, runtime.config().pacing);
+      const permit = await scheduler.acquire(pacingTarget.bucket, {
+        signal: options.signal,
+        minIntervalMs: () => {
+          const livePacing = runtime.config().pacing;
+          const liveTarget = resolveModelPacingTarget(effectiveModel, livePacing);
+          return resolveModelMinIntervalMs(liveTarget.modelKey, liveTarget.bucketKey, livePacing);
+        },
+      });
+      permit.release();
       checkAbort(options.signal);
       if (account?.isDisposed) throw missingCredential(runtime);
       const billingSessionId = hasExplicitSession
@@ -513,8 +533,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         const parsed = parseUpstreamErrorText(text);
         const retryAfterMs = parseRetryAfterHeader(response.headers.get('retry-after'));
         const failure = classifyUpstreamFailure({
-          status: response.status,
           ...parsed,
+          status: response.status,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         });
         throw upstreamLlmError(failure, upstreamIdentity);
@@ -556,11 +576,12 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       yield finish;
     } catch (error) {
       if (error instanceof LlmError && error.code === 'RATE_LIMIT') {
-        this.pacer.recordRateLimit(
-          pacingScope,
-          effectiveModel,
+        const livePacing = runtime.config().pacing;
+        const liveTarget = resolveModelPacingTarget(effectiveModel, livePacing);
+        scheduler.recordRateLimit(
+          liveTarget.bucket,
           error.failure?.providerRetryAfterMs,
-          () => runtime.config().pacing,
+          resolveModelMinIntervalMs(liveTarget.modelKey, liveTarget.bucketKey, livePacing),
         );
       }
       this.tracer?.record('stream-error', {
@@ -572,6 +593,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       const identity = toLlmIdentity(upstreamIdentity);
       if (options.signal?.aborted) {
         throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: error, ...identity });
+      }
+      if (account?.isDisposed) {
+        throw missingCredential(runtime);
       }
       if (error instanceof LlmError) {
         const failure = { ...identity, ...error.failure };

@@ -9,16 +9,11 @@ import {
   type DriverStreamEvent,
   driverForProtocol,
 } from '../protocol/drivers/index.js';
-import { isQwenError, QwenErrorCode, redactSecrets } from '../protocol/errors.js';
+import { redactSecrets } from '../protocol/errors.js';
 import { buildMaasRequestHeaders } from '../protocol/headers.js';
 import { pickResponseIdentity } from '../protocol/http.js';
 import { MaasSessionBroker, type MaasSessionCredential } from '../protocol/maas/session-broker.js';
 import { withRequestTimeout } from '../protocol/request-timeout.js';
-import {
-  runMaasWebSearch,
-  type WebSearchResponse,
-  type WebSearchTimeRange,
-} from '../protocol/tools/web-search.js';
 import type { ApiProtocol } from '../shared/catalog.js';
 import type { PingResponse } from '../shared/contracts.js';
 import type { SiteCredentials } from './site-credentials.js';
@@ -59,21 +54,13 @@ export interface OpenModelStreamResult {
   readonly events: AsyncIterable<DriverStreamEvent>;
 }
 
-export interface WebSearchOptions {
-  readonly query: string;
-  readonly maxResults?: number;
-  readonly timeRange?: WebSearchTimeRange;
-  readonly sessionId?: string;
-  readonly signal?: AbortSignal;
-}
-
 export class ModelGateway {
   private readonly sessionBroker: MaasSessionBroker;
 
   constructor(
     private readonly credentials: SiteCredentials,
     private readonly transport: SiteTransport,
-    private readonly requestTimeoutMs?: number,
+    requestTimeoutMs?: number,
     captureIdentity?: () => (scope: string, credential: StoredCredential) => void,
   ) {
     this.sessionBroker = new MaasSessionBroker({
@@ -176,32 +163,12 @@ export class ModelGateway {
     };
   }
 
-  async runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {
-    const { sessionId, signal } = params;
-    const run = (maas: MaasSessionCredential) =>
-      runMaasWebSearch({
-        ...params,
-        maasBaseUrl: maas.baseUrl,
-        accessToken: maas.accessToken,
-        sessionId: maas.sessionId,
-        fetchImpl: this.transport.forEndpoint(maas.baseUrl),
-        timeoutMs: this.requestTimeoutMs,
-      });
-
-    const first = await this.sessionBroker.acquire({ sessionId, signal });
-    try {
-      return await run(first);
-    } catch (error) {
-      if (!isQwenError(error) || error.code !== QwenErrorCode.API_UNAUTHORIZED) throw error;
-      signal?.throwIfAborted();
-      return run(
-        await this.sessionBroker.acquire({
-          sessionId,
-          signal,
-          rejectedCredentialId: first.credentialId,
-        }),
-      );
-    }
+  acquireSession(params?: {
+    readonly sessionId?: string;
+    readonly rejectedCredentialId?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<MaasSessionCredential> {
+    return this.sessionBroker.acquire(params);
   }
 
   async ping(signal?: AbortSignal): Promise<PingResponse> {
