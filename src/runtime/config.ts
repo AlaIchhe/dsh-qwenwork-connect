@@ -30,6 +30,12 @@ export const DEFAULT_IMAGE_PIXEL_BUDGET = 4_194_304; // 2048 x 2048
 export const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 export const DEFAULT_PACING_MIN_INTERVAL_MS = 0;
 export const DEFAULT_PACING_COOLDOWN_BUFFER_MS = 500;
+const DEFAULT_WEB_SEARCH = {
+  maxConcurrency: 1,
+  minIntervalMs: 0,
+  maxRetries: 1,
+  totalTimeoutMs: 25_000,
+} as const;
 export const DEFAULT_BILLING_MERGE_WINDOW_MIN = 15;
 
 export const SETTINGS_BOUNDS = Object.freeze({
@@ -52,6 +58,11 @@ export const SETTINGS_BOUNDS = Object.freeze({
   maxRetryMaxDelayMs: 600_000,
   maxPacingIntervalMs: 60_000,
   maxPacingBufferMs: 60_000,
+  maxWebSearchConcurrency: 8,
+  maxWebSearchIntervalMs: 60_000,
+  maxWebSearchRetries: 1,
+  minWebSearchTimeoutMs: 1_000,
+  maxWebSearchTimeoutMs: 120_000,
   maxPathLength: 1024,
   minBillingMergeMinutes: 1,
   maxBillingMergeMinutes: 24 * 60,
@@ -93,6 +104,12 @@ export interface ResolvedPluginConfig {
     readonly targetIntervalsMs: Readonly<Record<string, number>>;
     readonly targetAliases: Readonly<Record<string, string>>;
   };
+  readonly webSearch: {
+    readonly maxConcurrency: number;
+    readonly minIntervalMs: number;
+    readonly maxRetries: number;
+    readonly totalTimeoutMs: number;
+  };
   readonly debugTrace: {
     readonly enabled: boolean;
     readonly logPath: string;
@@ -107,7 +124,7 @@ export interface ResolvedPluginConfig {
 
 type SettingsGroup = Exclude<
   keyof ResolvedPluginConfig,
-  'enabledSites' | 'disabledModels' | 'retry' | 'pacing'
+  'enabledSites' | 'disabledModels' | 'retry' | 'pacing' | 'webSearch'
 >;
 
 interface IntFieldSpec {
@@ -457,6 +474,7 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
 
   const rawRetry = asPlainRecord(rec.retry);
   const rawPacing = asPlainRecord(rec.pacing);
+  const rawSearch = asPlainRecord(rec.webSearch);
 
   return {
     enabledSites,
@@ -493,6 +511,32 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
         SETTINGS_BOUNDS.maxPacingIntervalMs,
       ),
       targetAliases: cleanStringRecord(rawPacing.targetAliases),
+    },
+    webSearch: {
+      maxConcurrency: clampInt(
+        rawSearch.maxConcurrency,
+        DEFAULT_WEB_SEARCH.maxConcurrency,
+        1,
+        SETTINGS_BOUNDS.maxWebSearchConcurrency,
+      ),
+      minIntervalMs: clampInt(
+        rawSearch.minIntervalMs,
+        DEFAULT_WEB_SEARCH.minIntervalMs,
+        0,
+        SETTINGS_BOUNDS.maxWebSearchIntervalMs,
+      ),
+      maxRetries: clampInt(
+        rawSearch.maxRetries,
+        DEFAULT_WEB_SEARCH.maxRetries,
+        0,
+        SETTINGS_BOUNDS.maxWebSearchRetries,
+      ),
+      totalTimeoutMs: clampInt(
+        rawSearch.totalTimeoutMs,
+        DEFAULT_WEB_SEARCH.totalTimeoutMs,
+        SETTINGS_BOUNDS.minWebSearchTimeoutMs,
+        SETTINGS_BOUNDS.maxWebSearchTimeoutMs,
+      ),
     },
     debugTrace: groups.debugTrace as ResolvedPluginConfig['debugTrace'],
     billing: groups.billing as ResolvedPluginConfig['billing'],

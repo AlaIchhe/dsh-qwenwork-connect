@@ -120,9 +120,7 @@ export const Config = z.object({
     })
     .default(defaults.retry)
     .volatile()
-    .description(
-      '上游限流/错误重试的单次最长等待（毫秒，默认 60000，用于承接超过 10s 的 Retry-After）',
-    ),
+    .description('模型请求重试的单次最长等待（毫秒，默认 60000，不影响联网搜索）'),
   pacing: z
     .object({
       enabled: z.boolean().default(defaults.pacing.enabled),
@@ -140,7 +138,19 @@ export const Config = z.object({
     })
     .volatile()
     .description(
-      '按上游配额桶进行客户端请求节流与 429 冷却（默认仅在 429 后冷却，可按模型设置最小间隔与别名归并）',
+      '按模型设置请求间隔、别名与 429 冷却。enabled 仅控制模型；联网搜索沿用 cooldownBufferMs。',
+    ),
+  webSearch: z
+    .object({
+      maxConcurrency: z.number().default(defaults.webSearch.maxConcurrency),
+      minIntervalMs: z.number().default(defaults.webSearch.minIntervalMs),
+      maxRetries: z.number().default(defaults.webSearch.maxRetries),
+      totalTimeoutMs: z.number().default(defaults.webSearch.totalTimeoutMs),
+    })
+    .default(defaults.webSearch)
+    .volatile()
+    .description(
+      '每账号联网搜索并发上限、最小发送间隔（毫秒）、429 重试次数及单条查询总预算（毫秒）',
     ),
   debugTrace: z
     .object({
