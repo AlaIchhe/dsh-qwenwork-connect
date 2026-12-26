@@ -83,7 +83,9 @@ const {
   DATA_POLICY_PATH,
   IDENTITIES_PATH,
   IDENTITIES_SWITCH_PATH,
+  LOGIN_CANCEL_PATH,
   LOGIN_PAT_PATH,
+  LOGIN_START_PATH,
   MODELS_TOGGLE_PATH,
   PING_PATH,
   SETTINGS_PATH,
@@ -948,9 +950,9 @@ test('PluginCard applies model switches optimistically and rolls back when savin
   assert.match(container.textContent ?? '', /Failed to save the model switch: nope/);
 
   // Model toggle error notice offers a one-click retry action
-  const retryButton = Array.from(container.querySelectorAll('.dp2-notice button')).find(
-    (b) => b.textContent?.trim() === 'Retry',
-  ) as HTMLButtonElement | undefined;
+  const retryButton = Array.from(
+    container.querySelectorAll('.dp2-notice .dp2-notice-actions button'),
+  ).find((b) => b.textContent?.trim() === 'Retry') as HTMLButtonElement | undefined;
   assert.ok(retryButton, 'expected Retry button inside model toggle error notice');
   await act(async () => {
     retryButton.click();
@@ -980,6 +982,10 @@ test('QuotaBar renders QuotaProgressBar and SegmentedQuotaBar for wallet buckets
 
   assert.ok(container.querySelector('[role="progressbar"]'), 'expected QuotaProgressBar');
   assert.ok(container.querySelector('.dp2-segmented-quota'), 'expected SegmentedQuotaBar');
+  assert.ok(
+    container.querySelector('.dp2-text[data-size="xs"][data-tone="muted"]'),
+    'expected QuotaBar reset time rendered via dsh-provider-ui Text primitive',
+  );
   assert.match(container.textContent ?? '', /75% remaining/);
   assert.match(container.textContent ?? '', /Daily/);
   assert.match(container.textContent ?? '', /Monthly/);
@@ -1656,4 +1662,61 @@ test('PluginCard binds identity and privacy actions to the displayed account acr
   const toggle = container.querySelector('button[aria-label="Share conversations"]');
   assert.equal(toggle?.getAttribute('aria-checked'), 'false');
   assert.equal(toggle?.hasAttribute('disabled'), false);
+});
+
+test('dsh-provider-ui 1.5.0 contract: flex Row inputs, Notice.action slot, Text primitives, and TurnUsageLine user-select', async (t) => {
+  const { container, root } = setupDom(t);
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    const u = String(url);
+    if (u.startsWith(LOGIN_START_PATH)) {
+      return Response.json({ url: 'https://auth.example.test/authorize' });
+    }
+    if (u.startsWith(LOGIN_CANCEL_PATH)) {
+      return Response.json({ ok: true });
+    }
+    return Response.json({ siteId: 'cn', status: 'signed-out' });
+  });
+  t.mock.method(globalThis.window, 'open', () => null);
+
+  await act(async () => {
+    root.render(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(PluginCard, {
+          t: translateEn,
+          initialState: { siteId: 'cn', status: 'signed-out' },
+        }),
+      ),
+    );
+  });
+
+  // SecretInput is a direct child of Row (flex control-box, no redundant wrapper div).
+  assert.ok(
+    container.querySelector('.dp2-row > .dp2-secret-input'),
+    'expected SecretInput as direct flex child of Row',
+  );
+
+  // Browser login pending notice places Cancel button inside native Notice.action slot.
+  const signInButton = Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent?.trim() === 'Sign in',
+  );
+  assert.ok(signInButton, 'expected Sign in button');
+  await act(async () => {
+    signInButton.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const cancelInActions = Array.from(
+    container.querySelectorAll('.dp2-notice .dp2-notice-actions button'),
+  ).find((b) => b.textContent?.trim() === 'Cancel sign-in') as HTMLButtonElement | undefined;
+  assert.ok(cancelInActions, 'expected Cancel sign-in button inside native .dp2-notice-actions');
+  await act(async () => {
+    cancelInActions.click();
+  });
+
+  // Mounted stylesheet from dsh-provider-ui@1.5.0 keeps TurnUsageLine text selectable under DSH 0.4.0-alpha.2.
+  const styles = Array.from(container.ownerDocument.querySelectorAll('style'))
+    .map((el) => el.textContent ?? '')
+    .join('\n');
+  assert.match(styles, /\.dp2-turn-usage[^{]*\{[^}]*user-select:\s*text/);
 });

@@ -1,5 +1,5 @@
 /**
- * DSH Client plugin entry point (dsh-provider-ui v1.3).
+ * DSH Client plugin entry point (dsh-provider-ui v1.5).
  */
 
 import {

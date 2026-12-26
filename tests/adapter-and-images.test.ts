@@ -6,6 +6,7 @@ import {
   LlmError,
   LlmRuntime,
   type ReasoningEffortId,
+  requestImageHandleText,
   type StreamChunk,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm';
@@ -767,6 +768,135 @@ test('DSH 0.4.0-alpha.1 contract: propagates requestId/traceId on finish and fai
     );
   } finally {
     release();
+    runtime.dispose();
+  }
+});
+
+test('DSH 0.4.0-alpha.2 contract: preserves ImageAttachmentRef coordinateSpace in pricing and serialized requests', async () => {
+  const cred = normalizeCredential(
+    {
+      token: fakeJwt({ user_id: 'u-042', exp: Math.floor(Date.now() / 1000) + 7200 }),
+      refreshToken: 'rt-042',
+      loginDeviceId: 'dev-042',
+    },
+    'cn',
+  );
+
+  const attachment = {
+    attachmentId: 'img-coord-1' as AttachmentId,
+    mediaType: 'image/png' as const,
+    bytes: 2048,
+    width: 960,
+    height: 540,
+    coordinateSpace: { width: 1920, height: 1080 },
+    name: 'screen.png',
+  };
+  const expectedHandle = requestImageHandleText(attachment, { width: 960, height: 540 });
+  assert.match(expectedHandle, /1920/);
+  assert.match(expectedHandle, /1080/);
+
+  interface CapturedMessagesBody {
+    messages?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
+  }
+  let capturedBody: CapturedMessagesBody | undefined;
+
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(cred),
+    rawConfig: {},
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/desktop/chat-modes')) {
+        return new Response(JSON.stringify(CATALOG_RESPONSE), { status: 200 });
+      }
+      if (u.endsWith('/api/desktop-sessions')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { session_id?: string };
+        return new Response(
+          JSON.stringify({
+            access_token: 't2-042',
+            base_url: 'https://api9.qwenwork.cn',
+            session_id: body.session_id ?? 'sess-042',
+            ttl_ms: 3_600_000,
+            expires_at_ms: Date.now() + 3_600_000,
+          }),
+          { status: 201 },
+        );
+      }
+      if (u === 'https://api9.qwenwork.cn/v1/messages') {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as CapturedMessagesBody;
+        const sse = [
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+
+  const attachments = {
+    async readImageRequest() {
+      return {
+        variantId: 'var-coord-1' as never,
+        attachmentId: attachment.attachmentId,
+        attachment,
+        mediaType: 'image/png' as const,
+        data: new Uint8Array([137, 80, 78, 71]),
+        bytes: 4,
+        width: 960,
+        height: 540,
+        depth: 'uchar' as const,
+        space: 'srgb' as const,
+        hasAlpha: false,
+      };
+    },
+    imageHostPath: () => undefined,
+    fileHostPath: () => undefined,
+  };
+
+  const adapter = new QwenWorkLlmAdapter({
+    runtimes: new Map([['cn', runtime]]),
+    getAttachments: () => attachments,
+  });
+
+  try {
+    await adapter.listModels('qwenwork');
+    const pricing = adapter.imageRequestPricing('qwenwork', 'qwen4-max');
+    assert.ok(pricing, 'expected imageRequestPricing for VL model');
+    const priced = pricing.priceImages([{ type: 'image', attachment }]);
+    assert.equal(priced[0]?.text, expectedHandle);
+
+    for await (const _ of adapter.stream({
+      provider: 'qwenwork',
+      model: 'qwen4-max',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', attachment },
+            { type: 'text', text: 'click the button' },
+          ],
+        },
+      ],
+    })) {
+      // consume
+    }
+
+    const sent = capturedBody as CapturedMessagesBody | undefined;
+    const userTexts = (sent?.messages?.[0]?.content ?? [])
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text ?? '');
+    assert.ok(
+      userTexts.includes(expectedHandle),
+      `expected serialized handle text with coordinateSpace, got ${JSON.stringify(userTexts)}`,
+    );
+  } finally {
     runtime.dispose();
   }
 });

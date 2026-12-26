@@ -1,4 +1,4 @@
-import { Button, Notice, Row, SettingsGroup, SettingsRow, Tag } from 'dsh-provider-ui';
+import { Button, Notice, Row, SettingsGroup, SettingsRow, Tag, Text } from 'dsh-provider-ui';
 import { useEffect, useState } from 'react';
 import {
   IDENTITIES_PATH,
@@ -10,7 +10,6 @@ import type { SiteId } from '../../shared/sites.js';
 import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
-import { Caption } from './Layout.js';
 
 function identityKey(item: IdentityItem): string {
   return `${item.target}:${item.userId}:${item.teamId ?? ''}`;
@@ -108,7 +107,9 @@ export function IdentitiesSection(props: {
         }
       />
       {identities?.length === 0 ? (
-        <Caption style={{ paddingTop: 6 }}>{t('identitiesEmpty')}</Caption>
+        <Text as="div" size="xs" tone="muted" style={{ paddingTop: 6 }}>
+          {t('identitiesEmpty')}
+        </Text>
       ) : null}
       {identities?.map((item) => {
         const key = identityKey(item);

@@ -3,6 +3,7 @@ import {
   type DshComposerSlotProps,
   resolveQuotaTone,
   Stack,
+  Text,
 } from 'dsh-provider-ui';
 import { useState } from 'react';
 import type { SiteStatusResponse } from '../../shared/contracts.js';
@@ -11,7 +12,6 @@ import { quotaView } from '../display.js';
 import { useAbortableActions } from '../hooks.js';
 import { formatNumber, getClientTranslator, siteLabel, type TranslateFn } from '../i18n.js';
 import { fetchSiteStatus, useSiteStatus } from '../store.js';
-import { Caption } from './Layout.js';
 import { QuotaBar } from './QuotaBar.js';
 
 interface ModelSelectionProjection {
@@ -115,8 +115,14 @@ export function ComposerCredits(props: ComposerCreditsProps) {
         <QuotaBar status={state} t={t} />
       ) : (
         <Stack gap="4px">
-          <Caption>{value}</Caption>
-          {state?.error?.message ? <Caption>{state.error.message}</Caption> : null}
+          <Text as="div" size="xs" tone="muted">
+            {value}
+          </Text>
+          {state?.error?.message ? (
+            <Text as="div" size="xs" tone="muted">
+              {state.error.message}
+            </Text>
+          ) : null}
         </Stack>
       )}
     </ComposerQuotaPill>

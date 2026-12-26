@@ -4,10 +4,10 @@ import {
   resolveQuotaTone,
   SegmentedQuotaBar,
   Stack,
+  Text,
 } from 'dsh-provider-ui';
 import { type QuotaDisplayLike, quotaView } from '../display.js';
 import { formatNumber, type TranslateFn } from '../i18n.js';
-import { Caption } from './Layout.js';
 
 function formatResetTime(raw: string): string {
   const date = new Date(raw);
@@ -89,7 +89,9 @@ export function QuotaBar(props: { readonly status: QuotaDisplayLike; readonly t:
         <SegmentedQuotaBar label={t('walletsHeading')} segments={walletSegments} showLegend />
       ) : null}
       {nextResetAt ? (
-        <Caption>{t('nextResetAt', { time: formatResetTime(nextResetAt) })}</Caption>
+        <Text as="div" size="xs" tone="muted">
+          {t('nextResetAt', { time: formatResetTime(nextResetAt) })}
+        </Text>
       ) : null}
     </Stack>
   );

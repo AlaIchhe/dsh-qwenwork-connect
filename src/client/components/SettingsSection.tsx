@@ -91,6 +91,7 @@ export function useGlobalSettings(
   return useOptimisticSettings<UiSettings>({
     source,
     revision,
+    rejectedMessage: t('settingsSaveFailed'),
     onCommit: async (patch) => {
       const body = await requestJson<SettingsResponse>(SETTINGS_PATH, { body: patch });
       if (!body.settings) throw new Error(t('requestFailed'));
@@ -137,6 +138,7 @@ export function SettingsSection(props: {
   const policy = useOptimisticSettings<{ mode: DataPolicyMode }>({
     source: policySource,
     revision: policyRevision,
+    rejectedMessage: t('privacySaveFailed'),
     onCommit: async (patch) => {
       if (!patch.mode) return true;
       const body = await requestJson<DataPolicyResponse>(DATA_POLICY_PATH, {

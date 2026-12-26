@@ -4,11 +4,11 @@ import {
   type DshSettingsSectionProps,
   Notice,
   type OptimisticSettingsState,
-  Row,
   SegmentedControl,
   SettingsPage,
   SettingsTabs,
   Stack,
+  Text,
   useOptimisticSettings,
 } from 'dsh-provider-ui';
 import { useCallback, useMemo, useRef, useState } from 'react';
@@ -26,7 +26,6 @@ import { errorMessage, requestJson } from '../request.js';
 import { fetchSiteStatus, patchSiteStatus, useSiteStatus } from '../store.js';
 import { AccountSection } from './AccountSection.js';
 import { IdentitiesSection } from './IdentitiesSection.js';
-import { Caption } from './Layout.js';
 import { ModelsSection } from './ModelsSection.js';
 import { SettingsSection, type UiSettings, useGlobalSettings } from './SettingsSection.js';
 
@@ -186,6 +185,7 @@ function SitePanel(props: {
   const modelToggles = useOptimisticSettings<Record<string, boolean>>({
     source: modelSource,
     revision: modelRev,
+    rejectedMessage: t('toggleFailed'),
     onCommit: async (patch) => {
       for (const [modelId, enabled] of Object.entries(patch)) {
         if (typeof enabled !== 'boolean') continue;
@@ -286,9 +286,11 @@ function SitePanel(props: {
   const modelsContent = (
     <Stack gap="10px">
       {failedToggle ? (
-        <Notice kind="error" dismissible onDismiss={() => modelToggles.clearError()}>
-          <Row between wrap gap="8px">
-            <span>{`${t('toggleFailed')}: ${errorMessage(failedToggle[1])}`}</span>
+        <Notice
+          kind="error"
+          dismissible
+          onDismiss={() => modelToggles.clearError()}
+          action={
             <Button
               size="sm"
               variant="subtle"
@@ -298,7 +300,9 @@ function SitePanel(props: {
             >
               {t('retry')}
             </Button>
-          </Row>
+          }
+        >
+          {`${t('toggleFailed')}: ${errorMessage(failedToggle[1])}`}
         </Notice>
       ) : null}
       {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
@@ -317,7 +321,9 @@ function SitePanel(props: {
 
   const advancedContent =
     state === null ? (
-      <Caption>{t('loading')}</Caption>
+      <Text as="div" size="xs" tone="muted">
+        {t('loading')}
+      </Text>
     ) : state.settings ? (
       <SettingsSection
         key={accountId}

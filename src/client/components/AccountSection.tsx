@@ -10,6 +10,7 @@ import {
   Stack,
   StatusDot,
   Tag,
+  Text,
   TextInput,
 } from 'dsh-provider-ui';
 import { useEffect, useMemo, useState } from 'react';
@@ -31,7 +32,6 @@ import { useAbortableActions } from '../hooks.js';
 import type { TranslateFn } from '../i18n.js';
 import { pollLogin } from '../login-poll.js';
 import { errorMessage, requestJson } from '../request.js';
-import { Caption } from './Layout.js';
 import { QuotaBar } from './QuotaBar.js';
 
 interface LocalLoginState {
@@ -357,15 +357,13 @@ export function AccountSection(props: {
                 title={t('patLogin')}
                 control={
                   <Row gap="8px" wrap>
-                    <div style={{ flex: '1 1 200px', minWidth: 0 }}>
-                      <SecretInput
-                        value={patInput}
-                        hideOnBlur
-                        disabled={patBusy || loginBusy || authPending}
-                        placeholder={t('patPlaceholder')}
-                        onChange={(e) => setPatInput(e.target.value)}
-                      />
-                    </div>
+                    <SecretInput
+                      value={patInput}
+                      hideOnBlur
+                      disabled={patBusy || loginBusy || authPending}
+                      placeholder={t('patPlaceholder')}
+                      onChange={(e) => setPatInput(e.target.value)}
+                    />
                     <Button
                       variant="subtle"
                       loading={patBusy}
@@ -386,21 +384,9 @@ export function AccountSection(props: {
         {hasNotices ? (
           <Stack gap="8px" style={{ margin: '8px 0 12px' }}>
             {authPending ? (
-              <Notice kind="info">
-                <Row between wrap gap="8px">
-                  <span>
-                    {t('loginWaiting')}{' '}
-                    {login?.url ? (
-                      <a
-                        href={login.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        style={{ color: 'var(--dpui-accent)' }}
-                      >
-                        {t('openAuthPage')}
-                      </a>
-                    ) : null}
-                  </span>
+              <Notice
+                kind="info"
+                action={
                   <Button
                     size="sm"
                     variant="subtle"
@@ -410,7 +396,19 @@ export function AccountSection(props: {
                   >
                     {t('cancelLogin')}
                   </Button>
-                </Row>
+                }
+              >
+                {t('loginWaiting')}{' '}
+                {login?.url ? (
+                  <a
+                    href={login.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: 'var(--dpui-accent)' }}
+                  >
+                    {t('openAuthPage')}
+                  </a>
+                ) : null}
               </Notice>
             ) : null}
             {login?.phase === 'failed' && login.error ? (
@@ -435,16 +433,14 @@ export function AccountSection(props: {
       <SettingsGroup title={t('accountsHeading')}>
         <Stack gap="10px">
           <Row gap="8px" wrap>
-            <div style={{ flex: '1 1 180px', minWidth: 0 }}>
-              <TextInput
-                type="text"
-                aria-label={t('accountAliasPlaceholder')}
-                placeholder={t('accountAliasPlaceholder')}
-                value={aliasInput}
-                disabled={loginBusy || patBusy || authPending}
-                onChange={(e) => setAliasInput(e.target.value)}
-              />
-            </div>
+            <TextInput
+              type="text"
+              aria-label={t('accountAliasPlaceholder')}
+              placeholder={t('accountAliasPlaceholder')}
+              value={aliasInput}
+              disabled={loginBusy || patBusy || authPending}
+              onChange={(e) => setAliasInput(e.target.value)}
+            />
             <Button
               size="sm"
               variant="primary"
@@ -478,16 +474,17 @@ export function AccountSection(props: {
           {showPatAdd ? (
             <Card aria-label={t('addAccountPatTitle')}>
               <Stack gap="8px">
-                <Caption>{t('addAccountPatTitle')}</Caption>
+                <Text as="div" size="xs" tone="muted">
+                  {t('addAccountPatTitle')}
+                </Text>
                 <Row gap="8px" wrap>
-                  <div style={{ flex: '1 1 200px', minWidth: 0 }}>
-                    <SecretInput
-                      value={patInput}
-                      disabled={patBusy || loginBusy || authPending}
-                      placeholder={t('patPlaceholder')}
-                      onChange={(e) => setPatInput(e.target.value)}
-                    />
-                  </div>
+                  <SecretInput
+                    value={patInput}
+                    hideOnBlur
+                    disabled={patBusy || loginBusy || authPending}
+                    placeholder={t('patPlaceholder')}
+                    onChange={(e) => setPatInput(e.target.value)}
+                  />
                   <Button
                     size="sm"
                     variant="primary"
@@ -516,21 +513,9 @@ export function AccountSection(props: {
           ) : null}
 
           {authPending ? (
-            <Notice kind="info">
-              <Row between wrap gap="8px">
-                <span>
-                  {t('loginWaiting')}{' '}
-                  {login?.url ? (
-                    <a
-                      href={login.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: 'var(--dpui-accent)' }}
-                    >
-                      {t('openAuthPage')}
-                    </a>
-                  ) : null}
-                </span>
+            <Notice
+              kind="info"
+              action={
                 <Button
                   size="sm"
                   variant="subtle"
@@ -540,7 +525,19 @@ export function AccountSection(props: {
                 >
                   {t('cancelLogin')}
                 </Button>
-              </Row>
+              }
+            >
+              {t('loginWaiting')}{' '}
+              {login?.url ? (
+                <a
+                  href={login.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ color: 'var(--dpui-accent)' }}
+                >
+                  {t('openAuthPage')}
+                </a>
+              ) : null}
             </Notice>
           ) : null}
 
@@ -582,7 +579,11 @@ export function AccountSection(props: {
                           {account.active ? <Tag tone="ok">{t('accountActiveTag')}</Tag> : null}
                           {account.tierName ? <Tag tone="brand">{account.tierName}</Tag> : null}
                         </Row>
-                        {subtitle ? <Caption>{subtitle}</Caption> : null}
+                        {subtitle ? (
+                          <Text as="div" size="xs" tone="muted">
+                            {subtitle}
+                          </Text>
+                        ) : null}
                       </Stack>
 
                       <Row gap="6px" wrap>
@@ -641,16 +642,14 @@ export function AccountSection(props: {
 
                     {isRenaming ? (
                       <Row gap="8px" wrap>
-                        <div style={{ flex: '1 1 180px', minWidth: 0 }}>
-                          <TextInput
-                            type="text"
-                            aria-label={t('accountRename')}
-                            placeholder={t('accountAliasPlaceholder')}
-                            value={renameDraft}
-                            disabled={renameBusy}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                          />
-                        </div>
+                        <TextInput
+                          type="text"
+                          aria-label={t('accountRename')}
+                          placeholder={t('accountAliasPlaceholder')}
+                          value={renameDraft}
+                          disabled={renameBusy}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                        />
                         <Button
                           size="sm"
                           variant="primary"
