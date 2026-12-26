@@ -55,7 +55,7 @@ flowchart LR
 
 适配器先根据提供方和模型 ID 定位目录条目，解析上下文窗口与推理选项，再由[消息与图片处理模块](../src/host/image-pipeline.ts)整理历史消息、工具调用、视觉图片以及 DSH `FileBlock` 文件附件句柄。普通对话使用所选模型；仅当 DSH 请求生成会话标题且目录提供有效的 `subtask_routing.title_generation` 时，才改用该子任务指定的模型和协议。
 
-[请求节流器](../src/host/pacing.ts)在发往上游前按「站点 + 目标桶」检查配置的最小间隔与 429 冷却窗口（仅冻结被限流的桶，不拖累同站点其它模型），`providerRetryPolicy()` 默认将重试等待上限放宽至 60 秒以承接超过 DSH 默认 10 秒上限的 `Retry-After`。
+[请求调度器](../src/runtime/scheduling/request-scheduler.ts)按「站点 + 账号 + 桶」统一管理模型请求（`model:<bucket>`）与联网搜索（`tool:web-search`）的并发、最小发送间隔与 429 冷却窗口（仅冻结被限流的桶，不拖累同账号其它桶），`providerRetryPolicy()` 默认将模型重试等待上限放宽至 60 秒以承接超过 DSH 默认 10 秒上限的 `Retry-After`。
 
 [驱动注册表](../src/protocol/drivers/index.ts)根据解析后的协议选择实现。每个驱动负责请求编码和流式事件解析，并保留下一轮工具调用可能需要的协议状态。
 

@@ -2,6 +2,32 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v3.7.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.6.0...v3.7.0)
+
+### 联网搜索并发调度与有界 429 恢复（[#34](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/34)）
+
+- **统一按账号请求调度与搜索队列**：
+  - 新增独立于 DSH 的 FIFO [请求调度器](src/runtime/scheduling/request-scheduler.ts)与按账号隔离的 [联网搜索执行器](src/runtime/web-search-executor.ts)，联网搜索固定归入 `tool:web-search` 桶（默认并发 `1`、排队上限 `32`），与模型 `model:<bucket>` 桶完全隔离；原模型节流同步迁移至同一套每账号调度器，并保留既有模型别名大小写与桶间隔优先级。
+  - 暴露独立的实时热更新配置组 `webSearch`（`maxConcurrency`、`minIntervalMs`、`maxRetries`、`totalTimeoutMs`），不依赖 `pacing.enabled` 开关，仅共享 `pacing.cooldownBufferMs` 冷却缓冲；不硬编码未经验证的固定 RPM 限制。
+  - 调度分为容量预留与发包前原子复检两阶段，将 T2 凭据签发与 VPC TLS 连接准备移至发包间隔计时之外，确保慢签发或并发冷却不会破坏最小发送间隔或穿透共享冷却。
+- **有界 429 冷却、401 立即失效与全链路预算**：
+  - 搜索阶段收到真实速率限制 429 时，在释放并发许可前记录共享冷却（遵循 `Retry-After` 小数/整数秒及冷却缓冲，无提示时采用约 2 秒起步的带抖动退避），最多重试 1 次；收到 401 时立即定向作废被拒绝的 T2 凭据，避免排队搜索重复复用旧令牌，403 与余额/配额不足不触发重签或搜索重试。
+  - 统一上游失败元数据分类（`classifyUpstreamKind` / `parseHttpFailure`），在截断脱敏前基于完整响应体区分限流与自然语言余额不足（如 `Insufficient Balance`），响应体异常断流时仍保留 HTTP 状态、`Retry-After` 与请求标识。
+  - 从宿主 `WebSearchProvider` 与 `SiteRuntime.runWebSearch` 入口起计算绝对截止时间，覆盖账号解析、凭据读取、排队、T2 签发、VPC 准备、HTTP 请求与退避重试全阶段；隔离 `MaasSessionBroker` 单调用方取消，防止误伤共享签发或脏写缓存。
+
+### 适配 `dsh-provider-ui@1.5.0` 与 DSH `v0.4.0-alpha.2`
+
+- **DSH `v0.4.0-alpha.2` 契约对齐（向后兼容 `0.3.x` / `0.4.0-alpha.1`）**：
+  - `devDependencies` 升级对齐 DSH `0.4.0-alpha.2`（及 `cordis@4.2.2-alpha.4`、`cordis-plugin-loader@1.2.2-alpha.4`、`schemastery@3.20.2-alpha.4`），核对 `v0.4.0-alpha.1/2` 升级指南确认零破坏项，并补充 `@deepseek-ai/dsh-attachment` 新增 `ImageAttachmentRef.coordinateSpace` 在定价与上游序列化请求中完整透传的契约测试。
+- **客户端升级至 `dsh-provider-ui@^1.5.0`**：
+  - 移除自建 `Layout.tsx` 中的 `Caption`，全面改用公开的 `Text` 原语；模型开关报错与浏览器登录等待提示改用 `Notice` 原生 `action` 槽位；
+  - 移除账号与重命名表单 `<Row>` 中 4 处冗余输入框包装 `<div>`，直接复用新版零优先级弹性控制盒与统一高度令牌，并为「PAT 添加」输入框补齐失焦自动隐藏（`hideOnBlur`）；
+  - 为设置与模型开关的 `useOptimisticSettings` 补齐 `rejectedMessage` 本地化文案，并引入新版 `TurnUsageLine` 的 `user-select: text` 样式以兼容 DSH `0.4.0-alpha.2` `TurnTailNodeView`。
+
+### 工程与测试
+
+- 补充请求调度器、搜索并发串行/冷却/401 失效/预检超时、错误分类、VPC 准备、`coordinateSpace` 透传以及 `dsh-provider-ui@1.5.0` 契约等测试（209/209 通过），并更新配置与架构文档。
+
 ## [v3.6.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.5.1...v3.6.0)
 
 ### 界面交互与 `dsh-provider-ui@1.3.0` 适配
