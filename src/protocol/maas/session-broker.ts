@@ -125,17 +125,53 @@ interface CachedSession {
   readonly retryAfter?: number;
 }
 
+interface SessionFlight {
+  readonly controller: AbortController;
+  readonly promise: Promise<MaasSessionCredential>;
+  waiters: number;
+}
+
+/** Stop waiting immediately, but keep observing the underlying task if it settles late. */
+function waitFor<T>(task: Promise<T>, signal?: AbortSignal, onAbort?: () => void): Promise<T> {
+  if (!signal) return task;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      onAbort?.();
+      reject(signal.reason);
+    };
+    task.then(
+      (result) => {
+        signal.removeEventListener('abort', abort);
+        resolve(result);
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
 class SessionCache {
   readonly entries = new Map<string, CachedSession>();
-  readonly inflight = new Map<string, Promise<MaasSessionCredential>>();
+  readonly inflight = new Map<string, SessionFlight>();
   lastKnownBaseUrl?: string;
   private identityScope?: string;
+  private latestLookup = 0;
 
-  ensureIdentityScope(scope: string): void {
-    if (this.identityScope === scope) return;
-    this.entries.clear();
-    this.inflight.clear();
-    this.identityScope = scope;
+  forIdentity(scope: string, lookup: number): SessionCache {
+    if (this.identityScope !== scope) {
+      // A delayed host lookup must not switch the active cache back to an older identity.
+      if (lookup < this.latestLookup) return new SessionCache();
+      this.entries.clear();
+      this.inflight.clear();
+      this.lastKnownBaseUrl = undefined;
+      this.identityScope = scope;
+    }
+    this.latestLookup = Math.max(this.latestLookup, lookup);
+    return this;
   }
 
   invalidate(scope: string, credentialId?: string): void {
@@ -156,6 +192,7 @@ export class MaasSessionBroker {
   private readonly now: () => number;
 
   private cache = new SessionCache();
+  private lookupSequence = 0;
 
   constructor(options: MaasSessionBrokerOptions) {
     this.siteId = options.siteId;
@@ -176,10 +213,14 @@ export class MaasSessionBroker {
       readonly signal?: AbortSignal;
     } = {},
   ): Promise<MaasSessionCredential> {
+    const { signal } = params;
+    signal?.throwIfAborted();
     // Capture before the first await: clear() detaches even a pending host lookup.
-    const cache = this.cache;
-    const host = await this.getHostToken();
-    cache.ensureIdentityScope(host.identityScopeKey);
+    const initialCache = this.cache;
+    const lookup = ++this.lookupSequence;
+    const host = await waitFor(this.getHostToken(), signal);
+    signal?.throwIfAborted();
+    const cache = initialCache.forIdentity(host.identityScopeKey, lookup);
 
     const scope = normalizeSessionKey(params.sessionId);
     if (params.rejectedCredentialId !== undefined) {
@@ -191,28 +232,39 @@ export class MaasSessionBroker {
       return cached.credential;
     }
 
-    const pending = cache.inflight.get(scope);
-    if (pending !== undefined) {
-      return pending;
+    let pending = cache.inflight.get(scope);
+    if (!pending) {
+      const controller = new AbortController();
+      const promise = this.resolveFresh(
+        params.sessionId,
+        cached?.credential,
+        host,
+        controller.signal,
+      )
+        .then((next) => {
+          if (cache.inflight.get(scope)?.controller === controller) {
+            cache.entries.set(scope, next);
+            cache.lastKnownBaseUrl = next.credential.baseUrl;
+          }
+          return next.credential;
+        })
+        .finally(() => {
+          if (cache.inflight.get(scope)?.controller === controller) cache.inflight.delete(scope);
+        });
+      pending = { controller, promise, waiters: 0 };
+      cache.inflight.set(scope, pending);
     }
 
-    const run = this.resolveFresh(params.sessionId, cached?.credential, host, params.signal)
-      .then((next) => {
-        // An identity switch may have replaced this flight, even for the same key.
-        if (cache.inflight.get(scope) === run) {
-          cache.entries.set(scope, next);
-          cache.lastKnownBaseUrl = next.credential.baseUrl;
-        }
-        return next.credential;
-      })
-      .finally(() => {
-        if (cache.inflight.get(scope) === run) {
-          cache.inflight.delete(scope);
-        }
-      });
-
-    cache.inflight.set(scope, run);
-    return run;
+    // The transport belongs to the flight, never to its first caller. Unsignalled
+    // callers also count: they remain interested until the shared task settles.
+    const flight = pending;
+    flight.waiters++;
+    return waitFor(flight.promise, signal, () => {
+      if (--flight.waiters !== 0) return;
+      // Detach synchronously so new callers cannot join a doomed flight.
+      if (cache.inflight.get(scope) === flight) cache.inflight.delete(scope);
+      flight.controller.abort(signal?.reason);
+    });
   }
 
   invalidate(sessionId: string | undefined, credentialId?: string): void {
@@ -242,6 +294,7 @@ export class MaasSessionBroker {
   ): Promise<CachedSession> {
     if (existing !== undefined && !this.isExpired(existing) && existing.ttlMs > 0) {
       const exchanged = await this.exchange(existing, signal);
+      signal?.throwIfAborted();
       if (exchanged.status === 'success') {
         return { credential: exchanged.credential };
       }

@@ -54,12 +54,14 @@ export async function runMaasWebSearch(options: {
   const maxResults = Math.max(1, Math.min(50, Math.floor(options.maxResults ?? 5)));
   const count = Math.min(50, Math.max(10, Math.ceil(maxResults / 10) * 10));
 
+  const baseUrl = options.maasBaseUrl.replace(/\/+$/, '');
   const { data: parsed } = await requestJson({
     label: 'web-search',
     operation: 'QwenWork Web Search',
-    url: `${options.maasBaseUrl}${MAAS_WEB_SEARCH_PATH}`,
+    url: `${baseUrl}${MAAS_WEB_SEARCH_PATH}`,
     init: {
       method: 'POST',
+      redirect: 'error',
       headers: buildMaasRequestHeaders({
         token: options.accessToken,
         sessionId: options.sessionId,

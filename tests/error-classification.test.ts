@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyUpstreamFailure,
+  classifyUpstreamKind,
+  parseHttpFailure,
   parseRetryAfterHeader,
   parseUpstreamErrorText,
   redactSecrets,
@@ -110,9 +112,34 @@ test('parseRetryAfterHeader only returns positive delays so DSH LlmError validat
   assert.equal(parseRetryAfterHeader('0'), undefined);
   assert.equal(parseRetryAfterHeader('0.0'), undefined);
   assert.equal(parseRetryAfterHeader('-5'), undefined);
+  assert.equal(parseRetryAfterHeader('-2099'), undefined);
+  assert.equal(parseRetryAfterHeader('not-a-date'), undefined);
   assert.equal(parseRetryAfterHeader('5'), 5_000);
+  assert.equal(parseRetryAfterHeader('0.05'), 50);
   assert.equal(parseRetryAfterHeader('1.5'), 1_500);
   assert.equal(parseRetryAfterHeader(new Date(Date.now() - 60_000).toUTCString()), undefined);
   const futureMs = parseRetryAfterHeader(new Date(Date.now() + 10_000).toUTCString());
   assert.ok(typeof futureMs === 'number' && futureMs > 0 && futureMs <= 11_000);
+});
+
+test('classifyUpstreamKind and parseHttpFailure separate 401/403, keep HTTP status authoritative, and inspect full body before truncation', () => {
+  assert.equal(classifyUpstreamKind({ status: 401, message: 'unauthorized' }), 'auth');
+  assert.equal(classifyUpstreamKind({ status: 403, message: 'forbidden' }), 'forbidden');
+
+  // Numeric code inside JSON must not override the real HTTP 429 status.
+  const bodyCodeOverride = parseHttpFailure(
+    JSON.stringify({ error: { code: 500, message: 'please slow down' } }),
+    429,
+  );
+  assert.equal(bodyCodeOverride.kind, 'rate-limit');
+
+  // Rate-limit / balance indicators appearing past the 200-char diagnostic truncation limit must still classify accurately.
+  const longPrefix = 'x'.repeat(260);
+  const longBalance = parseHttpFailure(
+    JSON.stringify({ error: { message: `${longPrefix} 余额不足 Bearer secret_token_123456789` } }),
+    429,
+  );
+  assert.equal(longBalance.kind, 'quota');
+  assert.doesNotMatch(longBalance.message, /secret_token_123456789/);
+  assert.ok(longBalance.message.length <= 201);
 });

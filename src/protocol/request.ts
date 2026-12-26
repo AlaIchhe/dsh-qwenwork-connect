@@ -2,8 +2,15 @@
  * Unified bounded HTTP text/JSON request helpers with consistent QwenError mapping.
  */
 
-import { QwenError, QwenErrorCode, type QwenErrorCodeValue, redactSecrets } from './errors.js';
-import { readResponseText } from './http.js';
+import {
+  parseHttpFailure,
+  parseRetryAfterHeader,
+  QwenError,
+  QwenErrorCode,
+  type QwenErrorCodeValue,
+  redactSecrets,
+} from './errors.js';
+import { pickResponseIdentity, readResponseText } from './http.js';
 import { type RequestDeadline, withRequestTimeout } from './request-timeout.js';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -79,7 +86,16 @@ export async function requestJson(
 
   if (!response.ok) {
     const status = response.status;
-    const snippet = redactSecrets(text, 200);
+    const { kind, message: snippet } = parseHttpFailure(text, status);
+    const retryAfterMs = parseRetryAfterHeader(response.headers.get('retry-after'));
+    const { requestId, traceId } = pickResponseIdentity(response.headers);
+    const meta = {
+      status,
+      kind,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...(requestId !== undefined ? { requestId } : {}),
+      ...(traceId !== undefined ? { traceId } : {}),
+    };
     if (clientErrorCode !== undefined) {
       const matched =
         clientErrorStatuses !== undefined
@@ -87,20 +103,20 @@ export async function requestJson(
           : status >= 400 && status < 500;
       if (matched) {
         throw new QwenError(clientErrorCode, `${operation}失败（HTTP ${status}）：${snippet}`, {
-          status,
+          ...meta,
           retryable: false,
         });
       }
     } else if (status === 401 || status === 403) {
       throw new QwenError(unauthorizedCode, `${operation}鉴权失败（HTTP ${status}）：${snippet}`, {
-        status,
+        ...meta,
         retryable: false,
       });
     }
 
     throw new QwenError(httpErrorCode, `${operation}失败（HTTP ${status}）：${snippet}`, {
-      status,
-      retryable: status >= 500 || status === 429,
+      ...meta,
+      retryable: status >= 500 || (status === 429 && kind === 'rate-limit'),
     });
   }
 

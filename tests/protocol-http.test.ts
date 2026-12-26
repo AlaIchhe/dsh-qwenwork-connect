@@ -106,7 +106,9 @@ test('search preserves Unicode boundaries, request-size rounding and optional re
       query: ` ${query}extra`,
       timeRange,
       maxResults: 11,
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        assert.equal(String(url), 'https://offline.invalid/v1/tools/web-search');
+        assert.equal(init?.redirect, 'error');
         assert.deepEqual(JSON.parse(String(init?.body)), {
           query,
           count: 20,
@@ -124,4 +126,69 @@ test('search preserves Unicode boundaries, request-size rounding and optional re
       { title: 'https://example.invalid', url: 'https://example.invalid', rank: 0 },
     ]);
   }
+});
+
+test('search HTTP failures preserve kind, Retry-After, request/trace IDs and non-retryable balance 429 without expanding toJSON', async () => {
+  await assert.rejects(
+    runMaasWebSearch({
+      maasBaseUrl: 'https://offline.invalid///',
+      accessToken: 'fixture',
+      sessionId: 'test',
+      query: 'rate',
+      fetchImpl: async (url) => {
+        assert.equal(String(url), 'https://offline.invalid/v1/tools/web-search');
+        return Response.json(
+          { error: { code: 'quota_exceeded', message: 'requests_per_minute quota exceeded' } },
+          {
+            status: 429,
+            headers: {
+              'Retry-After': '1.5',
+              'x-request-id': 'req-123',
+              'x-trace-id': 'trace-456',
+            },
+          },
+        );
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof QwenError);
+      assert.equal(err.code, QwenErrorCode.API_ERROR);
+      assert.equal(err.status, 429);
+      assert.equal(err.kind, 'rate-limit');
+      assert.equal(err.retryable, true);
+      assert.equal(err.retryAfterMs, 1_500);
+      assert.equal(err.requestId, 'req-123');
+      assert.equal(err.traceId, 'trace-456');
+      assert.deepEqual(Object.keys(err.toJSON()).sort(), [
+        'code',
+        'message',
+        'recovery',
+        'retryable',
+      ]);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    runMaasWebSearch({
+      maasBaseUrl: 'https://offline.invalid',
+      accessToken: 'fixture',
+      sessionId: 'test',
+      query: 'balance',
+      fetchImpl: async () =>
+        Response.json(
+          { error: { code: 'insufficient_balance', message: '余额不足' } },
+          { status: 429, headers: { 'Retry-After': '30' } },
+        ),
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof QwenError);
+      assert.equal(err.code, QwenErrorCode.API_ERROR);
+      assert.equal(err.status, 429);
+      assert.equal(err.kind, 'quota');
+      assert.equal(err.retryable, false);
+      assert.equal(err.retryAfterMs, 30_000);
+      return true;
+    },
+  );
 });
