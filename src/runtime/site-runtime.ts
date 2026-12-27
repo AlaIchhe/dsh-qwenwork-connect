@@ -53,7 +53,7 @@ import { type ResolvedPluginConfig, readPluginConfig, settingsSnapshotOf } from 
 import type { OpenModelStreamOptions, OpenModelStreamResult } from './model-gateway.js';
 import { catalogForCard, disabledForSite, filterEnabledModels } from './model-preferences.js';
 import type { PerfSample } from './performance.js';
-import type { LedgerRead } from './site-billing.js';
+import type { LedgerRead, LedgerReadResult } from './site-billing.js';
 import { createSiteTransport, pingGatewayEndpoint, type SiteTransport } from './transport.js';
 import { searchPreflight, type WebSearchOptions } from './web-search-executor.js';
 
@@ -1088,9 +1088,9 @@ export class SiteRuntime {
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
     accountId?: string,
-  ): Promise<Map<string, BillingLedger | undefined>> {
+  ): Promise<LedgerReadResult> {
     const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) return new Map();
+    if (!runtime) return { ledgers: new Map(), failures: new Map() };
     return runtime.readBillingLedgers(billingSessionIds, read);
   }
 

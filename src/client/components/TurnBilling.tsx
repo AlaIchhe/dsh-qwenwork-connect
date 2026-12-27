@@ -80,6 +80,7 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   if (data.mergeMode !== 'turn') parts.push(t('billingTurnWindowHint'));
   if (data.settling) parts.push(t('billingTurnSettling'));
   if (data.subtaskCount > 0) parts.push(t('billingTurnSubtasks', { count: data.subtaskCount }));
+  if (data.incomplete) parts.push(t('billingTurnIncomplete'));
   if (data.error !== undefined && !(data.match === 'none' && data.session.rows === 0)) {
     parts.push(data.error.message);
   }
@@ -128,7 +129,10 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
 
   if (data.error?.code === 'NOT_BILLED') return null;
 
-  const unavailable = data.match === 'none' && data.session.rows === 0;
+  // `incomplete` marks a turn whose ledger coverage has a gap: the amounts may be unknown
+  // or only a partial sum, so they must not render as settled values.
+  const unavailable =
+    (data.match === 'none' && data.session.rows === 0) || data.incomplete === true;
   const unattributed = data.match === 'none' && data.session.rows > 0;
   const estimated = data.match !== 'exact' && data.match !== 'span';
   const hint = tooltipOf(data, t);
@@ -136,9 +140,10 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
     {
       id: 'requests',
       label: `${t('billingTurnRequests')}:`,
-      value: unattributed
-        ? '--'
-        : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
+      value:
+        unavailable || unattributed
+          ? '--'
+          : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
     },
     {
       id: 'credits',

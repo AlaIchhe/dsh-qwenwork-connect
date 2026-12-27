@@ -20,6 +20,12 @@ export interface LedgerRead {
   readonly force?: boolean;
 }
 
+/** Result of reading root + subtask ledgers; failed ids may carry a cached fallback. */
+export interface LedgerReadResult {
+  readonly ledgers: Map<string, BillingLedger | undefined>;
+  readonly failures: ReadonlyMap<string, unknown>;
+}
+
 interface Entry {
   fetchedAt: number;
   ledger?: BillingLedger;
@@ -110,21 +116,29 @@ export class SiteBilling {
     return result;
   }
 
-  /** Read root + subtask ledgers in parallel; each failure falls back to its cached snapshot. */
+  /**
+   * Read root + subtask ledgers in parallel; each failure falls back to its cached snapshot.
+   *
+   * A cached snapshot is indistinguishable from a live read by value alone, so failed ids
+   * are returned in `failures`: callers must not treat a fallback as proof that this turn's
+   * ledger was read.
+   */
   async ledgers(
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
-  ): Promise<Map<string, BillingLedger | undefined>> {
+  ): Promise<LedgerReadResult> {
     const unique = [...new Set(billingSessionIds.filter(Boolean))];
+    const failures = new Map<string, unknown>();
     const entries = await Promise.all(
       unique.map(async (id): Promise<[string, BillingLedger | undefined]> => {
         try {
           return [id, await this.ledger(id, read)];
-        } catch {
+        } catch (error) {
+          failures.set(id, error);
           return [id, this.last(id)];
         }
       }),
     );
-    return new Map(entries);
+    return { ledgers: new Map(entries), failures };
   }
 }

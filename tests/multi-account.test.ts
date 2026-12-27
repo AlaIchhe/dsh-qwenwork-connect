@@ -782,6 +782,144 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(partial.accountId, 'acc-bbbb2222');
     assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
     assert.equal(partial.error?.retryable, true);
+    assert.equal(partial.incomplete, true);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('readTurnBilling marks an unproven zero as incomplete instead of a confirmed 0.00', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-gap-a',
+    name: 'Alice',
+    email: 'gap-a@example.com',
+    tokenTag: 'gap-a',
+  });
+  const credB = makeCredential({
+    userId: 'u-gap-b',
+    name: 'Bob',
+    email: 'gap-b@example.com',
+    tokenTag: 'gap-b',
+  });
+  await store.writeVault('cn', {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId: 'cn',
+    activeAccountId: 'acc-bbbb2222',
+    accounts: [
+      { id: 'acc-aaaa1111', alias: '归属账号A', createdAt: 1, credential: credA },
+      { id: 'acc-bbbb2222', alias: '其他账号B', createdAt: 2, credential: credB },
+    ],
+  });
+
+  const sessionId = 'session-partial-gap';
+  const t1 = Date.parse('2026-12-27T09:00:00Z');
+  let deniedA = false;
+  let deniedSubtaskA = false;
+  const gapSubtaskId = '11111111-2222-4333-8444-555555555555';
+  const subtasks: string[] = [];
+  const emptyLedger = { code: 0, data: { session_amount: 0, items: [], has_more: false } };
+  const warnings: unknown[] = [];
+
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    if (u.includes('/user/billings/sessions/')) {
+      if (auth.includes(credA.token) && deniedSubtaskA && u.includes(gapSubtaskId)) {
+        return new Response(null, { status: 503 });
+      }
+      // A owns the spend, yet its billing read is denied (the upstream behaviour in #35).
+      if (auth.includes(credA.token) && deniedA) {
+        return new Response(JSON.stringify({ code: 'forbidden', msg: 'Access denied' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      // B answers 200 with a ledger it owns nothing of.
+      return Response.json(emptyLedger);
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
+  const deps = {
+    runtimes: new Map<SiteId, SiteRuntime>([['cn', runtime]]),
+    turnHistory: async () => ({
+      turnCount: 1,
+      spans: [{ turn: 1, startedAt: t1, endedAt: t1 + 10_000 }],
+      turnSites: new Map([[1, ['cn' as const]]]),
+    }),
+    billingIds: () => ({ siteId: 'cn' as const, root: sessionId, subtasks }),
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+  };
+
+  try {
+    // Every account readable and empty: a zero the plugin may state as 0.00.
+    const confirmed = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(confirmed.incomplete, undefined);
+    assert.equal(confirmed.error, undefined);
+    assert.equal(confirmed.credits, 0);
+
+    // A now fails while B's empty ledger still looks successful. The cached fallback must
+    // not read as a fresh hit, so this turn's zero becomes unproven.
+    deniedA = true;
+    const cached = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(cached.incomplete, true);
+    assert.equal(cached.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(cached.error?.retryable, true);
+    assert.ok(
+      warnings.some((entry) => String((entry as unknown[])[0]).includes('账单实时读取失败')),
+      'a swallowed billing read must leave a log line',
+    );
+    assert.ok(
+      warnings.some((entry) => String((entry as unknown[])[0]).includes('已回退到缓存快照')),
+      'falling back to a cached snapshot must be logged',
+    );
+
+    // The same gap with no cached snapshot behind it: exactly what #35 reported.
+    warnings.length = 0;
+    runtime.invalidateCaches();
+    const cold = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
+    assert.equal(cold.incomplete, true);
+    assert.equal(cold.credits, 0);
+    assert.equal(cold.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.ok(
+      warnings.some((entry) => String((entry as unknown[])[0]).includes('没有可用的缓存快照')),
+      'a failure without a cached snapshot must say so in the log',
+    );
+
+    // Root reads succeed live, but A's subtask ledger fails: still incomplete.
+    deniedA = false;
+    deniedSubtaskA = true;
+    subtasks.push(gapSubtaskId);
+    warnings.length = 0;
+    runtime.invalidateCaches();
+    const subtaskGap = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(subtaskGap.incomplete, true);
+    assert.equal(subtaskGap.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.ok(
+      warnings.some((entry) => {
+        const meta = (entry as unknown[])[1] as { billingSessionId?: string } | undefined;
+        return meta?.billingSessionId === gapSubtaskId;
+      }),
+      'subtask ledger failure must be logged with its billing session id',
+    );
   } finally {
     runtime.dispose();
   }

@@ -2,6 +2,14 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [未发布]
+
+### 修复：多账号下「账单读取失败」被空账本掩盖为 `0 次 · 0.00`（[#35](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/35)）
+
+- **区分「已确认消费」与「本轮未确认」**：`TurnBillingResponse` 新增可选 `incomplete`（`src/shared/contracts.ts`）。本轮任一账号的根账本或子任务账本未能实时读到（含回退到缓存快照）时返回 `incomplete: true`，即使其他账号有匹配账单也不作为确认值；客户端把 `请求`、`积分`、`会话累计` 显示为 `--` 与「积分暂不可读」，不再呈现确定的 `0 次 · 0.00` 或部分和；`match` 归因语义不变，仍带 `LEDGER_UNAVAILABLE` 与 `retryable` 以沿用自动重试。
+- **修掉双层静默吞错**：`SiteBilling.ledgers` 改为返回 `LedgerReadResult`（`{ ledgers, failures }`，`src/runtime/site-billing.ts`），失败的账单会话与原因随 `AccountRuntime` / `SiteRuntime` 一路回传给 `readTurnBilling`；缓存快照不再被当作一次成功的实时读取，缺口还会写成含站点、账号与账单会话标识的告警日志，区分「已回退到缓存快照」与「没有可用的缓存快照」。
+- **多账号择优把覆盖完整性计入**：候选账号组合的排序键同时看归因质量与账本是否全部实时读到，实时覆盖完整的组合优先，避免为拿到 `exact` 而选中缺账号的部分和。
+
 ## [v3.7.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.6.0...v3.7.0)
 
 ### 联网搜索并发调度与有界 429 恢复（[#34](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/34)）

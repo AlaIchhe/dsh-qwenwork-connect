@@ -308,19 +308,36 @@ export async function readTurnBilling(
       : [boundAccount ?? runtime.activeAccountId?.() ?? undefined];
     const snapshots = await Promise.all(
       accountIds.map(async (accountId) => {
-        const ledgers = await runtime
+        const result = await runtime
           .readBillingLedgers([root, ...subtaskIds], read, accountId)
           .catch((error) => {
             deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
-            return new Map<string, BillingLedger | undefined>();
+            return {
+              ledgers: new Map<string, BillingLedger | undefined>(),
+              failures: new Map<string, unknown>([[root, error]]),
+            };
           });
-        const get = (id: string) => ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId);
-        return {
-          accountId,
-          self: get(root),
-          subtasks: subtaskIds.map(get),
-          fetched: ledgers.get(root) !== undefined,
-        };
+        for (const [id, error] of result.failures) {
+          const fellBack = result.ledgers.get(id) !== undefined;
+          deps.logger?.warn?.(
+            fellBack
+              ? 'dsh-qwenwork-connect: 账单实时读取失败，已回退到缓存快照'
+              : 'dsh-qwenwork-connect: 账单实时读取失败，且没有可用的缓存快照',
+            { siteId, accountId, billingSessionId: id, fallback: fellBack },
+            error,
+          );
+        }
+        const get = (id: string) =>
+          result.ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId);
+        const self = get(root);
+        const subtasks = subtaskIds.map(get);
+        const complete =
+          !result.failures.has(root) &&
+          self !== undefined &&
+          subtaskIds.every(
+            (id, index) => !result.failures.has(id) && subtasks[index] !== undefined,
+          );
+        return { accountId, self, subtasks, complete };
       }),
     );
     const self = mergeLedgers(snapshots.map((s) => s.self));
@@ -342,8 +359,10 @@ export async function readTurnBilling(
       turnCount: history?.turnCount,
       ...turnKeys(siteId, root, subtaskIds, params, history, spans, mergeMode),
     });
+    const complete = snapshots.every((s) => s.complete);
     const rank =
-      attribution.match === 'exact' ? 3 : rows.length ? 2 : attribution.sessionRows ? 1 : 0;
+      (attribution.match === 'exact' ? 3 : rows.length ? 2 : attribution.sessionRows ? 1 : 0) * 2 +
+      (complete ? 1 : 0);
     if (rank <= bestRank) continue;
     bestRank = rank;
     const matched = new Set(rows);
@@ -355,10 +374,10 @@ export async function readTurnBilling(
       .map((s) => s.accountId && (runtime.accountLabel?.(s.accountId) ?? s.accountId))
       .filter(Boolean)
       .join(' + ');
-    // Do not present a partial sum as final if an account could not be read.
-    const failed = snapshots.some(
-      (s) => !s.fetched || s.subtasks.some((ledger) => ledger === undefined),
-    );
+    // Any account ledger that was not read live (including a cached fallback) may hide
+    // spend or inflate totals, so this turn is unconfirmed even when some rows matched.
+    const failed = !complete;
+    const incomplete = failed;
     best = {
       ok: true,
       siteId,
@@ -368,6 +387,7 @@ export async function readTurnBilling(
       turn: params.turn,
       mergeMode,
       match: attribution.match,
+      ...(incomplete ? { incomplete: true } : {}),
       credits: attribution.credits,
       transactions: attribution.transactions,
       subtaskCount: subtasks.length,
@@ -384,7 +404,7 @@ export async function readTurnBilling(
           }
         : {}),
     };
-    if (attribution.match === 'exact') break;
+    if (attribution.match === 'exact' && complete) break;
   }
   return best ?? failure('SITE_UNAVAILABLE', { siteId: preferred });
 }

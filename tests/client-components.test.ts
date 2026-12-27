@@ -1222,7 +1222,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
   });
   const requested: string[] = [];
   let perTurnEnabled = false;
-  let billingReply: Record<string, unknown> = {
+  const baseBillingReply: Record<string, unknown> = {
     ok: true,
     siteId: 'cn',
     sessionId: 's-1',
@@ -1236,6 +1236,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
     session: { credits: 0, rows: 0 },
     fetchedAt: Date.now(),
   };
+  let billingReply: Record<string, unknown> = { ...baseBillingReply };
   globalThis.fetch = (async (url: string | URL | Request) => {
     const target = String(url);
     requested.push(target);
@@ -1281,65 +1282,85 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
     root = createRoot(host as unknown as Element);
     perTurnEnabled = true;
     await readBillingPerTurn(true);
-    const cases: Array<{ sessionId: string; reply: Record<string, unknown>; expectText: RegExp }> =
-      [
-        {
+    const cases: Array<{
+      sessionId: string;
+      reply: Record<string, unknown>;
+      expectText: RegExp;
+      expectTitle?: RegExp;
+    }> = [
+      {
+        sessionId: 's-free',
+        reply: {
+          ...baseBillingReply,
           sessionId: 's-free',
-          reply: {
-            ...billingReply,
-            sessionId: 's-free',
-            match: 'span',
-            credits: 0,
-            transactions: 0,
-            session: { credits: 0, rows: 0 },
-          },
-          expectText: /Requests:\s*0.*Credits:\s*0\.00.*Session total:\s*0\.00/,
+          match: 'span',
+          credits: 0,
+          transactions: 0,
+          session: { credits: 0, rows: 0 },
         },
-        {
+        expectText: /Requests:\s*0.*Credits:\s*0\.00.*Session total:\s*0\.00/,
+      },
+      {
+        sessionId: 's-exact',
+        reply: {
+          ...baseBillingReply,
           sessionId: 's-exact',
-          reply: {
-            ...billingReply,
-            sessionId: 's-exact',
-            match: 'exact',
-            credits: 5.94,
-            transactions: 31,
-            session: { credits: 10.09, rows: 2 },
-          },
-          expectText: /Requests:\s*31.*Credits:\s*5\.94(?!~).*Session total:\s*10\.09/,
+          match: 'exact',
+          credits: 5.94,
+          transactions: 31,
+          session: { credits: 10.09, rows: 2 },
         },
-        {
+        expectText: /Requests:\s*31.*Credits:\s*5\.94(?!~).*Session total:\s*10\.09/,
+      },
+      {
+        sessionId: 's-paid',
+        reply: {
+          ...baseBillingReply,
           sessionId: 's-paid',
-          reply: {
-            ...billingReply,
-            sessionId: 's-paid',
-            match: 'span',
-            credits: 5.94,
-            transactions: 31,
-            session: { credits: 10.09, rows: 2 },
-          },
-          expectText: /Requests:\s*31.*Credits:\s*5\.94.*Session total:\s*10\.09/,
+          match: 'span',
+          credits: 5.94,
+          transactions: 31,
+          session: { credits: 10.09, rows: 2 },
         },
-        {
+        expectText: /Requests:\s*31.*Credits:\s*5\.94.*Session total:\s*10\.09/,
+      },
+      {
+        sessionId: 's-unattr',
+        reply: {
+          ...baseBillingReply,
           sessionId: 's-unattr',
-          reply: {
-            ...billingReply,
-            sessionId: 's-unattr',
-            match: 'none',
-            session: { credits: 5, rows: 1 },
-          },
-          expectText: /Requests:\s*--.*Credits:\s*--.*Session total:\s*5\.00/,
+          match: 'none',
+          session: { credits: 5, rows: 1 },
         },
-        {
+        expectText: /Requests:\s*--.*Credits:\s*--.*Session total:\s*5\.00/,
+      },
+      {
+        // Gap-ridden ledger with partial rows: never render the partial sum as settled.
+        sessionId: 's-incomplete',
+        reply: {
+          ...baseBillingReply,
+          sessionId: 's-incomplete',
+          match: 'exact',
+          incomplete: true,
+          credits: 2.5,
+          transactions: 3,
+          session: { credits: 5, rows: 1 },
+          error: { code: 'LEDGER_UNAVAILABLE', message: 'ledger read failed', retryable: true },
+        },
+        expectText: /Requests:\s*--.*Credits:\s*Credits unavailable.*Session total:\s*--/,
+        expectTitle: /could not be read.*ledger read failed/,
+      },
+      {
+        sessionId: 's-unavail',
+        reply: {
+          ...baseBillingReply,
           sessionId: 's-unavail',
-          reply: {
-            ...billingReply,
-            sessionId: 's-unavail',
-            match: 'none',
-            session: { credits: 0, rows: 0 },
-          },
-          expectText: /Credits unavailable.*Session total:\s*--/,
+          match: 'none',
+          session: { credits: 0, rows: 0 },
         },
-      ];
+        expectText: /Credits unavailable.*Session total:\s*--/,
+      },
+    ];
     for (const c of cases) {
       billingReply = c.reply;
       await act(async () => {
@@ -1356,7 +1377,15 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
       });
       assert.match(host.textContent ?? '', c.expectText);
       assert.match(host.textContent ?? '', /^QwenWork/);
+      if (c.expectTitle !== undefined) {
+        assert.match(
+          host.querySelector('.dp2-turn-usage')?.getAttribute('title') ?? '',
+          c.expectTitle,
+        );
+      }
     }
+    // Later blocks read the last response fixture from the shared mutable variable.
+    billingReply = { ...baseBillingReply, sessionId: 's-unavail', match: 'none' };
 
     // Non-QwenWork turn (`routes` present without QwenWork provider) renders null with zero requests.
     const beforeThirdParty = requested.filter((u) => u.startsWith(BILLING_TURN_PATH)).length;

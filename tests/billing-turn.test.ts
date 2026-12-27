@@ -693,7 +693,9 @@ test('SiteBilling reuses same-ceiling truncated cache within TTL but digs deeper
   });
   try {
     // Cap at 1 page -> truncated at pages=1.
-    const first = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 1 })).get('sess-cap');
+    const first = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 1 })).ledgers.get(
+      'sess-cap',
+    );
     assert.equal(first?.truncated, true);
     assert.equal(first?.pages, 1);
     assert.equal(fetches, 1);
@@ -701,12 +703,12 @@ test('SiteBilling reuses same-ceiling truncated cache within TTL but digs deeper
     // Same maxPages ceiling within TTL reuses cache (prevents TTL-bypass storms on >200-turn sessions).
     const sameCap = (
       await runtime.readBillingLedgers(['sess-cap'], { maxPages: 1, olderThanMs: T0 })
-    ).get('sess-cap');
+    ).ledgers.get('sess-cap');
     assert.equal(sameCap?.pages, 1);
     assert.equal(fetches, 1);
 
     // Higher maxPages ceiling bypasses the shallow truncated cache and fetches deeper pages.
-    const deeper = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 2 })).get(
+    const deeper = (await runtime.readBillingLedgers(['sess-cap'], { maxPages: 2 })).ledgers.get(
       'sess-cap',
     );
     assert.equal(deeper?.truncated, true);
@@ -717,7 +719,9 @@ test('SiteBilling reuses same-ceiling truncated cache within TTL but digs deeper
     await runtime.readBillingLedgers(['sess-cap'], { maxPages: 2 });
     assert.equal(fetches, 3);
 
-    const full = (await runtime.readBillingLedgers(['sess-cap'], { force: true })).get('sess-cap');
+    const full = (await runtime.readBillingLedgers(['sess-cap'], { force: true })).ledgers.get(
+      'sess-cap',
+    );
     assert.equal(full?.truncated, false);
     assert.equal(full?.pages, 3);
     assert.equal(full?.rows.length, 3);
