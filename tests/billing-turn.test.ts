@@ -9,12 +9,69 @@ import {
   normalizeDesktopSessionUuid,
   siteOf,
 } from 'dsh-qwenwork-connect/core';
+import { checkTurnCredit } from '../scripts/check-turn-credit.ts';
 import type { HostContext, SessionLike } from '../src/host/dsh-services.ts';
 import { installSessionTitleSync } from '../src/host/session-title-sync.ts';
 import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
 const T0 = Date.parse('2026-12-20T14:40:00.000+08:00');
 const min = (n: number) => n * 60_000;
+
+test('historical credit diagnostic only reads the requested CN identity and redacts results', async () => {
+  const session = '11111111-2222-4333-8444-555555555555';
+  const turn = '22222222-2222-4333-8444-555555555555';
+  const env = {
+    QWENWORK_BILLING_SESSION: session,
+    QWENWORK_BILLING_TURN: turn,
+    QWENWORK_BILLING_TOKEN: 'test-only',
+  };
+  let calls = 0;
+  const run = async (
+    status: number,
+    amount: unknown,
+    expected: string,
+    id = turn,
+    mode = 'standard',
+  ) => {
+    const before = calls;
+    const result = await checkTurnCredit(
+      { ...env, QWENWORK_BILLING_MODE: mode },
+      async (url, init) => {
+        calls++;
+        assert.equal(
+          String(url),
+          `https://qwenwork.cn/user/billings/sessions/${session}/turns/${turn}/details`,
+        );
+        assert.equal(init?.method, 'GET');
+        assert.equal(init?.redirect, 'error');
+        const headers = new Headers(init?.headers);
+        assert.equal(headers.get('authorization'), 'Bearer test-only');
+        assert.equal(headers.get('x-qwenwork-app-mode'), mode);
+        assert.equal(headers.has('x-mule-language'), false);
+        assert.equal(headers.has('x-client-source'), false);
+        return Response.json(
+          { code: 'ok', data: { session_id: session, turn_id: id, transaction_amount: amount } },
+          { status },
+        );
+      },
+    );
+    assert.equal(calls, before + 1);
+    assert.deepEqual(result, { mode, status, state: expected });
+  };
+  await run(200, '-0.0025', 'ready');
+  await run(200, 0, 'pending', turn, 'general');
+  await run(200, '-2', 'identity-mismatch', session);
+  await run(200, '1e5', 'invalid-amount');
+  await run(403, null, 'denied');
+  await run(404, null, 'pending');
+  await run(429, null, 'unavailable');
+  assert.deepEqual(
+    await checkTurnCredit({}, async () => {
+      throw Error('unexpected fetch');
+    }),
+    { state: 'invalid-input' },
+  );
+});
 
 function credFor(siteId: 'cn' | 'intl') {
   return normalizeCredential(
@@ -332,6 +389,70 @@ test('attributeTurn clamps trailing slack, folds subtasks, supports free turns a
     siteTurns: [2, 3],
   });
   assert.equal(nonQwInMixed.match, 'none');
+});
+
+test('complete span beats a partial exact match, but an empty site cannot mask known charges', async () => {
+  const sessionId = 'cross-site-coverage';
+  const subtask = '11111111-2222-4333-8444-555555555555';
+  let empty = false;
+  const runtimeFor = (siteId: 'cn' | 'intl') =>
+    new SiteRuntime({
+      siteId,
+      store: createMemoryStore(credFor(siteId)),
+      rawConfig: {},
+      fetchImpl: async (url) => {
+        if (String(url).includes(subtask))
+          return siteId === 'cn' ? new Response(null, { status: 503 }) : ledgerResponse([]);
+        if (siteId === 'intl' && empty) return ledgerResponse([]);
+        const amount = siteId === 'cn' ? -1 : -2;
+        return ledgerResponse(
+          [
+            {
+              turn_id:
+                siteId === 'cn'
+                  ? deterministicTurnRequestId('cn', sessionId, sessionId, 1)
+                  : 'historical',
+              turn_time: new Date(T0 + 500).toISOString(),
+              amount,
+            },
+          ],
+          { sessionAmount: amount },
+        );
+      },
+    });
+  const cn = runtimeFor('cn');
+  const intl = runtimeFor('intl');
+  const read = () =>
+    readTurnBilling(
+      {
+        runtimes: new Map([
+          ['cn', cn],
+          ['intl', intl],
+        ]),
+        billingIds: () => ({ root: sessionId, subtasks: [subtask] }),
+        turnHistory: async () => ({
+          turnCount: 1,
+          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10000 }],
+        }),
+      },
+      { sessionId, turn: 1, force: true },
+    );
+  try {
+    const complete = await read();
+    assert.equal(complete.siteId, 'intl');
+    assert.equal(complete.match, 'span');
+    assert.equal(complete.credits, 2);
+    assert.equal(complete.incomplete, undefined);
+    empty = true;
+    const partial = await read();
+    assert.equal(partial.siteId, 'cn');
+    assert.equal(partial.match, 'exact');
+    assert.equal(partial.credits, 1);
+    assert.equal(partial.incomplete, true);
+  } finally {
+    cn.dispose();
+    intl.dispose();
+  }
 });
 
 test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-out intl overwrite it', async () => {

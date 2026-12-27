@@ -10,6 +10,7 @@
 
 import type { BillingLedger, BillingLedgerRow } from '../protocol/account/billing-api.js';
 import { deterministicTurnRequestId } from '../protocol/maas/session-broker.js';
+import { ledgerFailure } from '../runtime/site-billing.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import {
   BILLING_SETTLE_WINDOW_MS,
@@ -204,7 +205,8 @@ const ERROR_TEXT = {
   SITE_UNAVAILABLE: '该站点的运行时不可用。',
   SESSION_INVALID: '缺少有效的会话或轮次参数。',
   NOT_BILLED: '该会话还没有计费记录。',
-  LEDGER_UNAVAILABLE: '账单读取失败，稍后自动重试。',
+  LEDGER_UNAVAILABLE: '部分或全部账单读取失败。',
+  LEDGER_DENIED: '账单访问被拒绝，请确认账号身份和权限后手动刷新。',
 } as const;
 
 // Combine only snapshots for the same site and billing session. A turn ID is
@@ -308,32 +310,40 @@ export async function readTurnBilling(
       : [boundAccount ?? runtime.activeAccountId?.() ?? undefined];
     const snapshots = await Promise.all(
       accountIds.map(async (accountId) => {
-        const ledgers = await runtime
-          .readBillingLedgers([root, ...subtaskIds], read, accountId)
+        const { ledgers, failures } = await runtime
+          .readBillingLedgersDetailed([root, ...subtaskIds], read, accountId)
           .catch((error) => {
-            deps.logger?.warn?.('dsh-qwenwork-connect: 读取会话账单失败', error);
-            return new Map<string, BillingLedger | undefined>();
+            return {
+              ledgers: new Map<string, BillingLedger | undefined>(),
+              failures: new Map([[root, ledgerFailure(error)]]),
+            };
           });
-        const get = (id: string) => ledgers.get(id) ?? runtime.cachedBillingLedger(id, accountId);
+        for (const [id, gap] of failures) {
+          deps.logger?.warn?.('dsh-qwenwork-connect: 账单实时读取失败', {
+            siteId,
+            scope: id === root ? 'root' : 'subtask',
+            status: gap.status,
+            fallback: ledgers.get(id) !== undefined,
+            retryable: gap.retryable,
+          });
+        }
         return {
           accountId,
-          self: get(root),
-          subtasks: subtaskIds.map(get),
-          fetched:
+          self: ledgers.get(root),
+          subtasks: subtaskIds.map((id) => ledgers.get(id)),
+          failures: [...failures.values()],
+          complete:
+            !failures.size &&
             ledgers.get(root) !== undefined &&
             subtaskIds.every((id) => ledgers.get(id) !== undefined),
         };
       }),
     );
     const self = mergeLedgers(snapshots.map((s) => s.self));
-    if (!self) {
-      best ??= failure('LEDGER_UNAVAILABLE', {
-        siteId,
-        mergeMode,
-        subtaskCount: subtaskIds.length,
-      });
-      continue;
-    }
+    const gaps = snapshots.flatMap((s) => s.failures);
+    const denied = gaps.some((gap) => gap.denied);
+    const retryable = gaps.some((gap) => gap.retryable);
+    const errorCode = denied ? 'LEDGER_DENIED' : 'LEDGER_UNAVAILABLE';
     const subtasks = subtaskIds.map((_, i) => mergeLedgers(snapshots.map((s) => s.subtasks[i])));
     const { attribution, rows } = attributeWithRows({
       turn: params.turn,
@@ -344,8 +354,12 @@ export async function readTurnBilling(
       turnCount: history?.turnCount,
       ...turnKeys(siteId, root, subtaskIds, params, history, spans, mergeMode),
     });
+    const complete = snapshots.every((s) => s.complete);
+    // Prefer complete matches, but never let an empty ledger outrank actual charges.
     const rank =
-      attribution.match === 'exact' ? 3 : rows.length ? 2 : attribution.sessionRows ? 1 : 0;
+      (rows.length ? 4 : 0) +
+      (complete ? 2 : 0) +
+      (rows.length ? Number(attribution.match === 'exact') : Number(attribution.sessionRows > 0));
     if (rank <= bestRank) continue;
     bestRank = rank;
     const matched = new Set(rows);
@@ -358,7 +372,6 @@ export async function readTurnBilling(
       .filter(Boolean)
       .join(' + ');
     // Do not present a partial sum as final if an account could not be read.
-    const failed = snapshots.some((s) => !s.fetched);
     best = {
       ok: true,
       siteId,
@@ -367,24 +380,25 @@ export async function readTurnBilling(
       sessionId: params.sessionId,
       turn: params.turn,
       mergeMode,
-      match: failed && rows.length === 0 ? 'none' : attribution.match,
+      match: !complete && rows.length === 0 ? 'none' : attribution.match,
       credits: attribution.credits,
       transactions: attribution.transactions,
       subtaskCount: subtasks.length,
-      settling: attribution.settling,
+      settling: complete && attribution.settling,
       session: { credits: attribution.sessionCredits, rows: attribution.sessionRows },
       fetchedAt: Date.now(),
-      ...(failed
+      ...(!complete
         ? {
+            incomplete: true,
             error: {
-              code: 'LEDGER_UNAVAILABLE',
-              message: ERROR_TEXT.LEDGER_UNAVAILABLE,
-              retryable: true,
+              code: errorCode,
+              message: ERROR_TEXT[errorCode],
+              retryable,
             },
           }
         : {}),
     };
-    if (attribution.match === 'exact') break;
+    if (attribution.match === 'exact' && complete) break;
   }
   return best ?? failure('SITE_UNAVAILABLE', { siteId: preferred });
 }

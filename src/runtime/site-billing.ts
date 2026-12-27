@@ -8,6 +8,7 @@ import {
   type BillingLedger,
   fetchBillingLedger,
 } from '../protocol/account/billing-api.js';
+import { QwenError, QwenErrorCode } from '../protocol/errors.js';
 import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
 import { BILLING_CACHE_TTL_MS } from '../shared/contracts.js';
 import type { SitePreset } from '../shared/sites.js';
@@ -20,11 +21,33 @@ export interface LedgerRead {
   readonly force?: boolean;
 }
 
+/** Keep upstream text, tokens and request URLs out of diagnostics. */
+export function ledgerFailure(error: unknown) {
+  const cause = error instanceof QwenError ? error : undefined;
+  const status = cause?.status;
+  const denied = status === 401 || status === 403 || cause?.code === QwenErrorCode.API_UNAUTHORIZED;
+  const retryable =
+    !denied &&
+    (status === 408 ||
+      status === 429 ||
+      (status !== undefined && status >= 500) ||
+      (cause?.retryable ?? true));
+  return { status, denied, retryable };
+}
+
+export type LedgerFailure = ReturnType<typeof ledgerFailure>;
+
+export interface LedgerReadResult {
+  readonly ledgers: Map<string, BillingLedger | undefined>;
+  readonly failures: ReadonlyMap<string, LedgerFailure>;
+}
+
 interface Entry {
   fetchedAt: number;
   ledger?: BillingLedger;
   pending?: Promise<BillingLedger>;
   controller?: AbortController;
+  blocked?: { until: number; error: QwenError };
 }
 
 function covers(ledger: BillingLedger, maxPages?: number): boolean {
@@ -62,14 +85,21 @@ export class SiteBilling {
       entry = { fetchedAt: 0 };
       this.entries.set(billingSessionId, entry);
     }
+    if (entry.pending) return entry.pending;
+    if (
+      entry.blocked &&
+      entry.blocked.until > Date.now() &&
+      (!read.force || entry.blocked.error.status === 429)
+    ) {
+      throw entry.blocked.error;
+    }
     const cached = entry.ledger;
     if (cached !== undefined && !read.force) {
       if (Date.now() - entry.fetchedAt < this.ttlMs && covers(cached, read.maxPages)) {
         return cached;
       }
     }
-    if (entry.pending) return entry.pending;
-
+    entry.blocked = undefined;
     const controller = new AbortController();
     const onAbort = () => controller.abort(this.scope.signal.reason);
     this.scope.signal.addEventListener('abort', onAbort, { once: true });
@@ -94,37 +124,64 @@ export class SiteBilling {
       );
       return { ...result, billingSessionId };
     })();
-    const pending = task.finally(() => {
-      this.scope.signal.removeEventListener('abort', onAbort);
-      if (entry.pending === pending) {
-        entry.pending = undefined;
-        entry.controller = undefined;
-      }
-    });
+    const pending = task
+      .catch((error: unknown) => {
+        // A failed forced refresh must invalidate even an otherwise fresh TTL hit.
+        entry.fetchedAt = 0;
+        const failure = ledgerFailure(error);
+        if (!failure.retryable) entry.ledger = undefined;
+        if (error instanceof QwenError && (failure.denied || failure.status === 429)) {
+          entry.blocked = {
+            until: Date.now() + Math.max(30_000, error.retryAfterMs ?? 0),
+            error: new QwenError(error.code, 'Billing temporarily blocked', {
+              status: error.status,
+              retryable: failure.retryable,
+            }),
+          };
+        }
+        throw error;
+      })
+      .finally(() => {
+        this.scope.signal.removeEventListener('abort', onAbort);
+        if (entry.pending === pending) {
+          entry.pending = undefined;
+          entry.controller = undefined;
+        }
+      });
     entry.pending = pending;
     const result = await pending;
     if (!controller.signal.aborted) {
+      entry.blocked = undefined;
       entry.ledger = result;
       entry.fetchedAt = Date.now();
     }
     return result;
   }
 
-  /** Keep failures distinct from cache hits; the caller can still recover the last snapshot. */
   async ledgers(
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
   ): Promise<Map<string, BillingLedger | undefined>> {
+    return (await this.ledgersDetailed(billingSessionIds, read)).ledgers;
+  }
+
+  async ledgersDetailed(
+    billingSessionIds: readonly string[],
+    read: LedgerRead = {},
+  ): Promise<LedgerReadResult> {
     const unique = [...new Set(billingSessionIds.filter(Boolean))];
+    const failures = new Map<string, LedgerFailure>();
     const entries = await Promise.all(
       unique.map(async (id): Promise<[string, BillingLedger | undefined]> => {
         try {
           return [id, await this.ledger(id, read)];
-        } catch {
-          return [id, undefined];
+        } catch (error) {
+          const failure = ledgerFailure(error);
+          failures.set(id, failure);
+          return [id, failure.retryable ? this.last(id) : undefined];
         }
       }),
     );
-    return new Map(entries);
+    return { ledgers: new Map(entries), failures };
   }
 }

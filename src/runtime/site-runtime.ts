@@ -53,7 +53,7 @@ import { type ResolvedPluginConfig, readPluginConfig, settingsSnapshotOf } from 
 import type { OpenModelStreamOptions, OpenModelStreamResult } from './model-gateway.js';
 import { catalogForCard, disabledForSite, filterEnabledModels } from './model-preferences.js';
 import type { PerfSample } from './performance.js';
-import type { LedgerRead } from './site-billing.js';
+import type { LedgerRead, LedgerReadResult } from './site-billing.js';
 import { createSiteTransport, pingGatewayEndpoint, type SiteTransport } from './transport.js';
 import { searchPreflight, type WebSearchOptions } from './web-search-executor.js';
 
@@ -1089,9 +1089,23 @@ export class SiteRuntime {
     read: LedgerRead = {},
     accountId?: string,
   ): Promise<Map<string, BillingLedger | undefined>> {
+    return (await this.readBillingLedgersDetailed(billingSessionIds, read, accountId)).ledgers;
+  }
+
+  async readBillingLedgersDetailed(
+    billingSessionIds: readonly string[],
+    read: LedgerRead = {},
+    accountId?: string,
+  ): Promise<LedgerReadResult> {
     const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) return new Map();
-    return runtime.readBillingLedgers(billingSessionIds, read);
+    if (!runtime) {
+      const missing = { status: undefined, denied: false, retryable: false };
+      return {
+        ledgers: new Map(),
+        failures: new Map(billingSessionIds.map((id) => [id, missing])),
+      };
+    }
+    return runtime.readBillingLedgersDetailed(billingSessionIds, read);
   }
 
   cachedBillingLedger(billingSessionId: string, accountId?: string): BillingLedger | undefined {

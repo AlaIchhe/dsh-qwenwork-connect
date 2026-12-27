@@ -275,6 +275,12 @@ export interface TurnBillingResponse {
   readonly turn: number;
   readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
   readonly match: TurnBillingMatch;
+  /**
+   * `true` when any account's root or subtask ledger could not be read live (including a
+   * fallback to a cached snapshot). The returned amounts may then be unknown or only a
+   * partial sum, so the client must not present them as confirmed values.
+   */
+  readonly incomplete?: boolean;
   /** Net credits consumed by this turn (positive = spent). */
   readonly credits: number;
   readonly transactions: number;

@@ -34,7 +34,7 @@ import { type PerfSample, SitePerformance } from './performance.js';
 import { createAccountSchedulingPolicy } from './scheduling/policies.js';
 import { RequestScheduler } from './scheduling/request-scheduler.js';
 import { SiteAccount } from './site-account.js';
-import { type LedgerRead, SiteBilling } from './site-billing.js';
+import { type LedgerRead, type LedgerReadResult, SiteBilling } from './site-billing.js';
 import { SiteCatalog } from './site-catalog.js';
 import { SiteCredentials } from './site-credentials.js';
 import type { SiteTransport } from './transport.js';
@@ -202,6 +202,13 @@ export class AccountRuntime {
     read: LedgerRead = {},
   ): Promise<Map<string, BillingLedger | undefined>> {
     return this.billing.ledgers(billingSessionIds, read);
+  }
+
+  readBillingLedgersDetailed(
+    billingSessionIds: readonly string[],
+    read: LedgerRead = {},
+  ): Promise<LedgerReadResult> {
+    return this.billing.ledgersDetailed(billingSessionIds, read);
   }
 
   cachedBillingLedger(billingSessionId: string): BillingLedger | undefined {

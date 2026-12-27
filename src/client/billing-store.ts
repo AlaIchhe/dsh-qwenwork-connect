@@ -141,7 +141,7 @@ export function fetchTurnBilling(
       };
       const next: TurnBillingResponse =
         entry !== undefined
-          ? { ...entry.data, error: errorPayload }
+          ? { ...entry.data, incomplete: true, error: errorPayload }
           : {
               ok: true,
               siteId: params.siteId ?? 'cn',
@@ -191,7 +191,7 @@ export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
       if (cancelled || activeKey.current !== key) return;
       setData(result);
       setLoading(false);
-      const retryable = result.settling || result.error?.retryable === true;
+      const retryable = result.error?.retryable ?? result.settling;
       if (!frontier || !retryable || tries >= MAX_SETTLE_TRIES) return;
       if (Date.now() - mountedAt > BILLING_SETTLE_WINDOW_MS) return;
       tries += 1;

@@ -689,19 +689,11 @@ test('readTurnBilling attributes historical turns across accounts on the same si
   const t2 = Date.parse('2026-12-24T10:05:00Z');
   let sharedTurn = false;
   let unavailableA = false;
-  let empty = false;
 
   const fetchImpl: typeof fetch = async (url, init) => {
     const u = String(url);
     const auth = new Headers(init?.headers).get('authorization') ?? '';
     if (u.includes('/user/billings/sessions/')) {
-      if (empty) {
-        if (unavailableA && auth.includes(credA.token)) return new Response(null, { status: 403 });
-        return Response.json({
-          code: 'ok',
-          data: { session_amount: 0, items: [], has_more: false },
-        });
-      }
       if (auth.includes(credA.token)) {
         if (unavailableA) return new Response(null, { status: 503 });
         return Response.json({
@@ -784,38 +776,207 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(combined.error, undefined);
 
     unavailableA = true;
+    const stale = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2, force: true });
+    assert.equal(stale.credits, 16.75);
+    assert.equal(stale.incomplete, true);
+    assert.equal(stale.error?.retryable, true);
+    assert.equal(
+      (await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 })).incomplete,
+      true,
+    );
     runtime.invalidateCaches();
     const partial = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 });
     assert.equal(partial.credits, 4.25);
     assert.equal(partial.accountId, 'acc-bbbb2222');
     assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
     assert.equal(partial.error?.retryable, true);
-
-    const refresh = () => readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
-    const historical = await refresh();
+    assert.equal(partial.incomplete, true);
+    const historical = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
     assert.equal(historical.match, 'none');
     assert.deepEqual(historical.session, { credits: 4.25, rows: 1 });
-    assert.equal(historical.error?.code, 'LEDGER_UNAVAILABLE');
+  } finally {
+    runtime.dispose();
+  }
+});
 
-    empty = true;
+test('readTurnBilling marks an unproven zero as incomplete instead of a confirmed 0.00', async () => {
+  const dsh = createFakeDshCredentials();
+  const store = new DshCredentialStore(() => dsh.service);
+  const credA = makeCredential({
+    userId: 'u-gap-a',
+    name: 'Alice',
+    email: 'gap-a@example.com',
+    tokenTag: 'gap-a',
+  });
+  const credB = makeCredential({
+    userId: 'u-gap-b',
+    name: 'Bob',
+    email: 'gap-b@example.com',
+    tokenTag: 'gap-b',
+  });
+  await store.writeVault('cn', {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId: 'cn',
+    activeAccountId: 'acc-bbbb2222',
+    accounts: [
+      { id: 'acc-aaaa1111', alias: '归属账号A', createdAt: 1, credential: credA },
+      { id: 'acc-bbbb2222', alias: '其他账号B', createdAt: 2, credential: credB },
+    ],
+  });
+
+  const sessionId = 'session-partial-gap';
+  const t1 = Date.parse('2026-12-27T09:00:00Z');
+  let failureStatus = 0;
+  let failedRequests = 0;
+  let deniedSubtaskA = false;
+  const gapSubtaskId = '11111111-2222-4333-8444-555555555555';
+  const subtasks: string[] = [];
+  const emptyLedger = { code: 0, data: { session_amount: 0, items: [], has_more: false } };
+  const warnings: unknown[] = [];
+
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    if (u.includes('/user/billings/sessions/')) {
+      if (auth.includes(credA.token) && deniedSubtaskA && u.includes(gapSubtaskId)) {
+        return new Response(null, { status: 503 });
+      }
+      // A owns the spend, yet its billing read is denied (the upstream behaviour in #35).
+      if (auth.includes(credA.token) && failureStatus) {
+        failedRequests++;
+        return new Response(JSON.stringify({ code: 'forbidden', msg: 'Access denied' }), {
+          status: failureStatus,
+          headers: { 'content-type': 'application/json', 'retry-after': '60' },
+        });
+      }
+      // B answers 200 with a ledger it owns nothing of.
+      return Response.json(emptyLedger);
+    }
+    return Response.json({ code: 0, data: {} });
+  };
+
+  const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
+  const deps = {
+    runtimes: new Map<SiteId, SiteRuntime>([['cn', runtime]]),
+    turnHistory: async () => ({
+      turnCount: 1,
+      spans: [{ turn: 1, startedAt: t1, endedAt: t1 + 10_000 }],
+      turnSites: new Map([[1, ['cn' as const]]]),
+    }),
+    billingIds: () => ({ siteId: 'cn' as const, root: sessionId, subtasks }),
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+  };
+
+  try {
+    // Every account readable and empty: a zero the plugin may state as 0.00.
+    const confirmed = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(confirmed.incomplete, undefined);
+    assert.equal(confirmed.error, undefined);
+    assert.equal(confirmed.credits, 0);
+
+    // A now fails while B's empty ledger still looks successful. The cached fallback must
+    // not read as a fresh hit, so this turn's zero becomes unproven.
+    failureStatus = 503;
+    const cached = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(cached.incomplete, true);
+    assert.equal(cached.match, 'none');
+    assert.equal(cached.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(cached.error?.retryable, true);
+    assert.ok(
+      warnings.some((entry) => String((entry as unknown[])[0]).includes('账单实时读取失败')),
+      'a swallowed billing read must leave a log line',
+    );
+    assert.ok(
+      warnings.some((entry) => ((entry as unknown[])[1] as { fallback: boolean }).fallback),
+      'falling back to a cached snapshot must be logged',
+    );
+
+    // A denied refresh invalidates the prior snapshot and stops automatic retries.
+    for (const status of [401, 403]) {
+      failureStatus = status;
+      const denied = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
+      assert.equal(denied.error?.code, 'LEDGER_DENIED');
+      assert.equal(denied.error?.retryable, false);
+      assert.equal(denied.settling, false);
+      assert.equal(denied.match, 'none');
+      assert.equal(runtime.cachedBillingLedger(sessionId, 'acc-aaaa1111'), undefined);
+      const previous = failedRequests;
+      await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1 });
+      assert.equal(failedRequests, previous);
+    }
+    // The same gap with no cached snapshot behind it: exactly what #35 reported.
+    warnings.length = 0;
     runtime.invalidateCaches();
-    const denied = await refresh();
-    assert.equal(denied.match, 'none');
-    assert.equal(denied.session.rows, 0);
-    assert.equal(denied.error?.code, 'LEDGER_UNAVAILABLE');
-    assert.equal(denied.error.retryable, true);
+    const cold = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
+    assert.equal(cold.incomplete, true);
+    assert.equal(cold.credits, 0);
+    assert.equal(cold.error?.code, 'LEDGER_DENIED');
+    assert.deepEqual(warnings, [
+      [
+        'dsh-qwenwork-connect: 账单实时读取失败',
+        { siteId: 'cn', scope: 'root', status: 403, fallback: false, retryable: false },
+      ],
+    ]);
+    failureStatus = 0;
+    const recovered = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(recovered.incomplete, undefined);
+    assert.equal(recovered.match, 'span');
+    failureStatus = 429;
+    const limited = await runtime.readBillingLedgersDetailed(
+      [sessionId],
+      { force: true },
+      'acc-aaaa1111',
+    );
+    assert.equal(limited.failures.get(sessionId)?.retryable, true);
+    const before = failedRequests;
+    await runtime.readBillingLedgers([sessionId], { force: true }, 'acc-aaaa1111');
+    assert.equal(failedRequests, before);
 
-    unavailableA = false;
-    const free = await refresh();
-    assert.equal(free.match, 'span');
-    assert.equal(free.credits, 0);
-    assert.equal(free.error, undefined);
-
-    // An empty snapshot cached before settlement must not mask a later 403.
-    unavailableA = true;
-    const stale = await refresh();
-    assert.equal(stale.match, 'none');
-    assert.equal(stale.error?.code, 'LEDGER_UNAVAILABLE');
+    // Root reads succeed live, but A's subtask ledger fails: still incomplete.
+    failureStatus = 0;
+    deniedSubtaskA = true;
+    subtasks.push(gapSubtaskId);
+    warnings.length = 0;
+    runtime.invalidateCaches();
+    const subtaskGap = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(subtaskGap.incomplete, true);
+    assert.equal(subtaskGap.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.ok(
+      warnings.some((entry) => {
+        const meta = (entry as unknown[])[1] as { scope?: string } | undefined;
+        return meta?.scope === 'subtask';
+      }),
+      'subtask ledger failure must be identifiable without exposing session IDs',
+    );
+    assert.doesNotMatch(
+      JSON.stringify(warnings),
+      /session-partial-gap|11111111-2222|acc-aaaa1111|Access denied/,
+    );
   } finally {
     runtime.dispose();
   }

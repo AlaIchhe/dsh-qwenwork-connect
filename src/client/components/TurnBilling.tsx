@@ -84,6 +84,7 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   if (data.mergeMode !== 'turn') parts.push(t('billingTurnWindowHint'));
   if (data.settling) parts.push(t('billingTurnSettling'));
   if (data.subtaskCount > 0) parts.push(t('billingTurnSubtasks', { count: data.subtaskCount }));
+  if (data.incomplete) parts.push(t('billingTurnIncomplete'));
   if (data.error !== undefined && !(data.match === 'none' && data.session.rows === 0)) {
     parts.push(data.error.message);
   }
@@ -132,7 +133,10 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
 
   if (data.error?.code === 'NOT_BILLED') return null;
 
-  const incomplete = data.error?.code === 'LEDGER_UNAVAILABLE';
+  const incomplete =
+    data.incomplete ||
+    data.error?.code === 'LEDGER_UNAVAILABLE' ||
+    data.error?.code === 'LEDGER_DENIED';
   const unknown =
     data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
   const unavailable = unknown && data.session.rows === 0;
