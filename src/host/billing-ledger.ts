@@ -319,7 +319,9 @@ export async function readTurnBilling(
           accountId,
           self: get(root),
           subtasks: subtaskIds.map(get),
-          fetched: ledgers.get(root) !== undefined,
+          fetched:
+            ledgers.get(root) !== undefined &&
+            subtaskIds.every((id) => ledgers.get(id) !== undefined),
         };
       }),
     );
@@ -356,9 +358,7 @@ export async function readTurnBilling(
       .filter(Boolean)
       .join(' + ');
     // Do not present a partial sum as final if an account could not be read.
-    const failed = snapshots.some(
-      (s) => !s.fetched || s.subtasks.some((ledger) => ledger === undefined),
-    );
+    const failed = snapshots.some((s) => !s.fetched);
     best = {
       ok: true,
       siteId,
@@ -367,7 +367,7 @@ export async function readTurnBilling(
       sessionId: params.sessionId,
       turn: params.turn,
       mergeMode,
-      match: attribution.match,
+      match: failed && rows.length === 0 ? 'none' : attribution.match,
       credits: attribution.credits,
       transactions: attribution.transactions,
       subtaskCount: subtasks.length,

@@ -110,7 +110,7 @@ export class SiteBilling {
     return result;
   }
 
-  /** Read root + subtask ledgers in parallel; each failure falls back to its cached snapshot. */
+  /** Keep failures distinct from cache hits; the caller can still recover the last snapshot. */
   async ledgers(
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
@@ -121,7 +121,7 @@ export class SiteBilling {
         try {
           return [id, await this.ledger(id, read)];
         } catch {
-          return [id, this.last(id)];
+          return [id, undefined];
         }
       }),
     );

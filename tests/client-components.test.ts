@@ -1296,6 +1296,28 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
           expectText: /Requests:\s*0.*Credits:\s*0\.00.*Session total:\s*0\.00/,
         },
         {
+          sessionId: 's-tiny',
+          reply: {
+            ...billingReply,
+            sessionId: 's-tiny',
+            match: 'exact',
+            credits: 0.0025,
+            transactions: 1,
+            session: { credits: 0.0075, rows: 2 },
+          },
+          expectText: /Requests:\s*1.*Credits:\s*0\.0025.*Session total:\s*0\.0075/,
+        },
+        {
+          sessionId: 's-denied',
+          reply: {
+            ...billingReply,
+            sessionId: 's-denied',
+            match: 'span',
+            error: { code: 'LEDGER_UNAVAILABLE', message: 'denied', retryable: true },
+          },
+          expectText: /Requests:\s*--.*Credits unavailable.*Session total:\s*--/,
+        },
+        {
           sessionId: 's-exact',
           reply: {
             ...billingReply,
@@ -1337,7 +1359,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
             match: 'none',
             session: { credits: 0, rows: 0 },
           },
-          expectText: /Credits unavailable.*Session total:\s*--/,
+          expectText: /Requests:\s*--.*Credits unavailable.*Session total:\s*--/,
         },
       ];
     for (const c of cases) {
@@ -1445,6 +1467,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
       await new Promise((r) => setTimeout(r, 0));
     });
     assert.match(host.textContent ?? '', /^QwenWork \(\.ai\)/);
+    assert.match(host.textContent ?? '', /2\.50.*Incomplete ledger/);
     assert.match(
       host.querySelector('.dp2-turn-usage')?.getAttribute('title') ?? '',
       /upstream hiccup/,

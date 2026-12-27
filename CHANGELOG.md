@@ -2,6 +2,11 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## 未发布
+
+- 修复多账号或子任务读账失败时，空账本或旧缓存掩盖失败、误显示零消费的问题。保留可读金额并标注账单不完整；不足 0.01 的非零积分不再显示为 0.00（[#35](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/35)）。
+- 按 DSH 0.4 升级指南迁移停滞续写消息的类型声明，不改变运行时行为（[#36](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/36)）。
+
 ## [v3.7.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.6.0...v3.7.0)
 
 ### 联网搜索并发调度与有界 429 恢复（[#34](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/34)）

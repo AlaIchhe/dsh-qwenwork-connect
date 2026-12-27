@@ -689,11 +689,19 @@ test('readTurnBilling attributes historical turns across accounts on the same si
   const t2 = Date.parse('2026-12-24T10:05:00Z');
   let sharedTurn = false;
   let unavailableA = false;
+  let empty = false;
 
   const fetchImpl: typeof fetch = async (url, init) => {
     const u = String(url);
     const auth = new Headers(init?.headers).get('authorization') ?? '';
     if (u.includes('/user/billings/sessions/')) {
+      if (empty) {
+        if (unavailableA && auth.includes(credA.token)) return new Response(null, { status: 403 });
+        return Response.json({
+          code: 'ok',
+          data: { session_amount: 0, items: [], has_more: false },
+        });
+      }
       if (auth.includes(credA.token)) {
         if (unavailableA) return new Response(null, { status: 503 });
         return Response.json({
@@ -782,6 +790,32 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(partial.accountId, 'acc-bbbb2222');
     assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
     assert.equal(partial.error?.retryable, true);
+
+    const refresh = () => readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
+    const historical = await refresh();
+    assert.equal(historical.match, 'none');
+    assert.deepEqual(historical.session, { credits: 4.25, rows: 1 });
+    assert.equal(historical.error?.code, 'LEDGER_UNAVAILABLE');
+
+    empty = true;
+    runtime.invalidateCaches();
+    const denied = await refresh();
+    assert.equal(denied.match, 'none');
+    assert.equal(denied.session.rows, 0);
+    assert.equal(denied.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(denied.error.retryable, true);
+
+    unavailableA = false;
+    const free = await refresh();
+    assert.equal(free.match, 'span');
+    assert.equal(free.credits, 0);
+    assert.equal(free.error, undefined);
+
+    // An empty snapshot cached before settlement must not mask a later 403.
+    unavailableA = true;
+    const stale = await refresh();
+    assert.equal(stale.match, 'none');
+    assert.equal(stale.error?.code, 'LEDGER_UNAVAILABLE');
   } finally {
     runtime.dispose();
   }

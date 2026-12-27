@@ -38,8 +38,12 @@ const RIGHT_ALIGN_STYLE = {
 } as const;
 
 function formatCredits(value: number): string {
-  const rounded = Math.abs(value) < 0.005 ? 0 : value;
-  return rounded.toFixed(Math.abs(rounded) >= 100 ? 0 : 2);
+  const magnitude = Math.abs(value);
+  if (magnitude > 0 && magnitude < 0.01) {
+    if (magnitude < 0.0001) return value < 0 ? '> -0.0001' : '< 0.0001';
+    return value.toFixed(4);
+  }
+  return value.toFixed(magnitude >= 100 ? 0 : 2);
 }
 
 function eventTime(event: TurnBoundaryLike | undefined): number | undefined {
@@ -128,27 +132,27 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
 
   if (data.error?.code === 'NOT_BILLED') return null;
 
-  const unavailable = data.match === 'none' && data.session.rows === 0;
-  const unattributed = data.match === 'none' && data.session.rows > 0;
+  const incomplete = data.error?.code === 'LEDGER_UNAVAILABLE';
+  const unknown =
+    data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
+  const unavailable = unknown && data.session.rows === 0;
   const estimated = data.match !== 'exact' && data.match !== 'span';
   const hint = tooltipOf(data, t);
   const items: TurnUsageMetric[] = [
     {
       id: 'requests',
       label: `${t('billingTurnRequests')}:`,
-      value: unattributed
-        ? '--'
-        : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
+      value: unknown ? '--' : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
     },
     {
       id: 'credits',
       label: `${t('credits')}:`,
       value: unavailable
         ? t('billingTurnUnavailable')
-        : unattributed
+        : unknown
           ? '--'
           : formatCredits(data.credits),
-      approximate: !unavailable && !unattributed && estimated,
+      approximate: !unknown && estimated,
       ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
     },
     {
@@ -157,6 +161,10 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       value: unavailable ? '--' : formatCredits(data.session.credits),
     },
   ];
+
+  if (incomplete && !unavailable) {
+    items.push({ id: 'partial', value: t('billingTurnIncomplete'), tone: 'warn' });
+  }
 
   return (
     <div style={RIGHT_ALIGN_STYLE}>
