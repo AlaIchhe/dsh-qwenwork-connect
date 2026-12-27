@@ -1,5 +1,5 @@
 /**
- * DSH Client plugin entry point (dsh-provider-ui v1.5).
+ * DSH Client plugin entry point.
  */
 
 import {
@@ -17,8 +17,8 @@ import { TurnBillingBadge } from './components/TurnBilling.js';
 import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from './i18n.js';
 
 interface ClientContext extends DshClientContext {
-  readonly effect?: (callback: () => (() => void) | undefined) => () => void;
-  readonly get?: (name: string) => unknown;
+  effect(callback: () => (() => void) | undefined): () => void;
+  get(name: 'pluginNavigation'): DshPluginNavigationService | undefined;
   readonly locale: {
     register(namespace: string, bundles: Record<string, Record<string, string>>): () => void;
     bind(namespace: string): TranslateFn;
@@ -47,61 +47,55 @@ export const name = PLUGIN_PACKAGE_NAME;
 export const inject = ['slots', 'locale'] as const;
 
 export function apply(ctx: ClientContext): void {
-  try {
-    const namespace = 'settings.qwenwork';
-    ctx.effect?.(() => ctx.locale.register(namespace, { zh, en }));
-    const t = ctx.locale.bind(namespace);
-    ctx.effect?.(() => {
-      setClientTranslator(t);
-      return () => setClientTranslator(null);
-    });
+  const namespace = 'settings.qwenwork';
+  ctx.effect(() => ctx.locale.register(namespace, { zh, en }));
+  const t = ctx.locale.bind(namespace);
+  ctx.effect(() => {
+    setClientTranslator(t);
+    return () => setClientTranslator(null);
+  });
 
-    const disposeSettings = registerProviderSettings(
-      ctx,
-      {
-        id: 'qwenwork',
-        order: 44,
-        label: () => t('title'),
-        icon: QwenWorkSectionIcon,
-        bundleKey: PLUGIN_PACKAGE_NAME,
-        messages: () => buildUiMessages(t),
+  const disposeSettings = registerProviderSettings(
+    ctx,
+    {
+      id: 'qwenwork',
+      order: 44,
+      label: () => t('title'),
+      icon: QwenWorkSectionIcon,
+      bundleKey: PLUGIN_PACKAGE_NAME,
+      messages: () => buildUiMessages(t),
+    },
+    PluginCard,
+  );
+
+  const disposeComposer = registerComposerQuotaSlot(
+    ctx,
+    {
+      id: 'dsh-qwenwork-connect-composer-credits',
+      order: 1004,
+      messages: () => buildUiMessages(t),
+      inject: () => {
+        const nav = ctx.get('pluginNavigation');
+        return nav ? { onOpenSettings: () => nav.openBundle(PLUGIN_PACKAGE_NAME) } : {};
       },
-      PluginCard,
-    );
+    },
+    ComposerCredits,
+  );
 
-    const disposeComposer = registerComposerQuotaSlot(
-      ctx,
-      {
-        id: 'dsh-qwenwork-connect-composer-credits',
-        order: 1004,
-        messages: () => buildUiMessages(t),
-        inject: () => {
-          const nav = ctx.get?.('pluginNavigation') as DshPluginNavigationService | undefined;
-          return typeof nav?.openBundle === 'function'
-            ? { onOpenSettings: () => nav.openBundle(PLUGIN_PACKAGE_NAME) }
-            : {};
-        },
-      },
-      ComposerCredits,
-    );
+  const disposeTurnTail = registerTurnTailSlot(
+    ctx,
+    {
+      id: 'dsh-qwenwork-connect-turn-credits',
+      order: 40,
+      label: () => t('billingTurnTitle'),
+      messages: () => buildUiMessages(t),
+    },
+    TurnBillingBadge,
+  );
 
-    const disposeTurnTail = registerTurnTailSlot(
-      ctx,
-      {
-        id: 'dsh-qwenwork-connect-turn-credits',
-        order: 40,
-        label: () => t('billingTurnTitle'),
-        messages: () => buildUiMessages(t),
-      },
-      TurnBillingBadge,
-    );
-
-    ctx.effect?.(() => () => {
-      disposeTurnTail();
-      disposeComposer();
-      disposeSettings();
-    });
-  } catch (error) {
-    console.error('[dsh-qwenwork-connect] client plugin failed to load:', error);
-  }
+  ctx.effect(() => () => {
+    disposeTurnTail();
+    disposeComposer();
+    disposeSettings();
+  });
 }

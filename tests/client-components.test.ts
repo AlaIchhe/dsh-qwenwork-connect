@@ -704,7 +704,7 @@ test('ComposerCredits hides for unrelated providers and renders formatted balanc
   });
   assert.match(container.textContent ?? '', /China \(\.cn\)/);
   assert.match(container.textContent ?? '', /1,500/);
-  // dsh-provider-ui@1.1.2 renders an inline mini progress bar derived from `percent` inside the pill.
+  // dsh-provider-ui renders an inline mini progress bar derived from `percent` inside the pill.
   const miniBars = container.querySelectorAll('.dp2-quota-pill-bars .dp2-quota-mini-bar');
   assert.equal(miniBars.length, 1);
   const miniFill = miniBars[0]?.querySelector('.dp2-quota-mini-fill');
@@ -822,7 +822,7 @@ test('ModelsSection adapts to ModelList, prevents disabling the last enabled mod
   // Protocol wire format tags and internal chat-modes-v2 hints are omitted from user-facing model rows.
   assert.doesNotMatch(container.textContent ?? '', /Anthropic|OpenAI|chat-modes-v2/);
   assert.match(container.textContent ?? '', /1M · Vision/);
-  // dsh-provider-ui 1.1.1 no longer renders raw model ids under display names.
+  // dsh-provider-ui does not render raw model ids under display names.
   assert.equal(container.querySelector('.dp2-model-row-id'), null);
   assert.doesNotMatch(container.textContent ?? '', /qwen4-max/);
 
@@ -1221,6 +1221,14 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
     IS_REACT_ACT_ENVIRONMENT: true,
   });
   const requested: string[] = [];
+  const turnWithoutUsage = {
+    turn: 1,
+    status: 'closed',
+    steps: [],
+    data: { get: () => undefined },
+    start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
+    end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+  };
   let perTurnEnabled = false;
   const baseBillingReply: Record<string, unknown> = {
     ok: true,
@@ -1264,7 +1272,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
       root.render(
         React.createElement(TurnBillingBadge, {
           sessionId: 's-disabled',
-          turn: { turn: 1, start: { time: 1_700_000_000_000 }, end: { time: 1_700_000_005_000 } },
+          turn: turnWithoutUsage,
           t: translateEn,
         }),
       );
@@ -1401,7 +1409,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         root.render(
           React.createElement(TurnBillingBadge, {
             sessionId: c.sessionId,
-            turn: { turn: 1, start: { time: 1_700_000_000_000 }, end: { time: 1_700_000_005_000 } },
+            turn: turnWithoutUsage,
             t: translateEn,
           }),
         );
@@ -1428,9 +1436,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         React.createElement(TurnBillingBadge, {
           sessionId: 's-antigravity',
           turn: {
-            turn: 1,
-            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
-            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+            ...turnWithoutUsage,
             data: {
               get: (key: string) =>
                 key === 'turn-tail'
@@ -1461,9 +1467,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         React.createElement(TurnBillingBadge, {
           sessionId: 's-not-billed',
           turn: {
-            turn: 1,
-            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
-            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+            ...turnWithoutUsage,
           },
           t: translateEn,
         }),
@@ -1490,9 +1494,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         React.createElement(TurnBillingBadge, {
           sessionId: 's-cached-err',
           turn: {
-            turn: 1,
-            start: { seq: 0, type: 'turn/start', time: 1_700_000_000_000 },
-            end: { seq: 1, type: 'turn/end', time: 1_700_000_005_000 },
+            ...turnWithoutUsage,
             data: {
               get: (key: string) =>
                 key === 'turn-tail'
@@ -1727,7 +1729,7 @@ test('PluginCard binds identity and privacy actions to the displayed account acr
   assert.equal(toggle?.hasAttribute('disabled'), false);
 });
 
-test('dsh-provider-ui 1.5.0 contract: flex Row inputs, Notice.action slot, Text primitives, and TurnUsageLine user-select', async (t) => {
+test('dsh-provider-ui 2 contract: flex Row inputs, Notice.action slot, Text primitives, and TurnUsageLine user-select', async (t) => {
   const { container, root } = setupDom(t);
   t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
     const u = String(url);
@@ -1777,7 +1779,7 @@ test('dsh-provider-ui 1.5.0 contract: flex Row inputs, Notice.action slot, Text 
     cancelInActions.click();
   });
 
-  // Mounted stylesheet from dsh-provider-ui@1.5.0 keeps TurnUsageLine text selectable under DSH 0.4.0-alpha.2.
+  // Mounted stylesheet from dsh-provider-ui 2 keeps TurnUsageLine text selectable under DSH RC1.
   const styles = Array.from(container.ownerDocument.querySelectorAll('style'))
     .map((el) => el.textContent ?? '')
     .join('\n');

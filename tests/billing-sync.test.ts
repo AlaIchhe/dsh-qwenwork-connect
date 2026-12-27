@@ -485,7 +485,7 @@ test('adapter bills subagents by parent + title while prompt caches keep their r
   const child = (id: string, parentSession: string, label: string) => ({
     id,
     header: { id, origin: 'subagent', parentSession },
-    snapshotEvents: () => [{ type: 'subagent/descriptor', data: { label } }],
+    readEvents: async () => [{ type: 'subagent/descriptor', data: { label } }],
   });
   const sessions: Record<string, unknown> = {
     root,
@@ -659,12 +659,12 @@ test('old title events after logout cannot send fallback text to a replacement a
     notify(session, { type: 'session/title', data: { title, source: { kind: 'fallback' } } });
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   try {
-    sync.remember('cn', 's');
+    await sync.remember('cn', 's');
     rename('first message');
     await flush();
     assert.deepEqual(writes, []);
     enabled = true;
-    sync.remember('cn', 's');
+    await sync.remember('cn', 's');
     await flush();
     await runtime.logout();
     const old = credential();
@@ -672,7 +672,7 @@ test('old title events after logout cannot send fallback text to a replacement a
     rename('private rename');
     await flush();
     assert.deepEqual(writes, ['first message']);
-    sync.remember('cn', 's');
+    await sync.remember('cn', 's');
     await flush();
     assert.deepEqual(writes, ['first message', 'private rename']);
   } finally {
@@ -681,7 +681,7 @@ test('old title events after logout cannot send fallback text to a replacement a
   }
 });
 
-test('session title sync follows title events for the active site', () => {
+test('session title sync follows title events for the active site', async () => {
   const listeners = new Map<string, (session: unknown, event: unknown) => void>();
   const title = { value: '初始标题' };
   const synced: Array<[string, string]> = [];
@@ -708,7 +708,7 @@ test('session title sync follows title events for the active site', () => {
     runtimes: new Map([['cn', runtime as never]]),
   });
 
-  handle.remember('cn', 's-1');
+  await handle.remember('cn', 's-1');
   assert.deepEqual(synced, [['s-1', '初始标题']]);
 
   title.value = '新标题';

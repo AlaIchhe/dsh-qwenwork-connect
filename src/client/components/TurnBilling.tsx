@@ -17,17 +17,7 @@ import { type SiteId, siteIdOfProvider } from '../../shared/sites.js';
 import { useBillingPerTurn, useTurnBilling } from '../billing-store.js';
 import { formatNumber, getClientTranslator, type TranslateFn } from '../i18n.js';
 
-export type TurnBoundaryLike = DshLocationBoundaryEvent & { readonly time?: number };
-
-export interface TurnLocationLike {
-  readonly turn: number;
-  readonly start?: TurnBoundaryLike;
-  readonly end?: TurnBoundaryLike;
-  readonly data?: { get(key: string): unknown };
-}
-
-export type TurnBillingBadgeProps = Omit<Partial<DshTurnTailSlotProps>, 'turn'> & {
-  readonly turn?: TurnLocationLike;
+export type TurnBillingBadgeProps = DshTurnTailSlotProps & {
   readonly t?: TranslateFn;
 };
 
@@ -46,8 +36,9 @@ function formatCredits(value: number): string {
   return value.toFixed(magnitude >= 100 ? 0 : 2);
 }
 
-function eventTime(event: TurnBoundaryLike | undefined): number | undefined {
-  return typeof event?.time === 'number' && Number.isFinite(event.time) ? event.time : undefined;
+function eventTime(event: DshLocationBoundaryEvent | undefined): number | undefined {
+  if (!event || !('time' in event)) return undefined;
+  return typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined;
 }
 
 type TurnRouteInfo =
@@ -55,8 +46,8 @@ type TurnRouteInfo =
   | { readonly kind: 'qwenwork'; readonly siteId: SiteId }
   | { readonly kind: 'unknown' };
 
-function routeOf(turn: TurnLocationLike | undefined): TurnRouteInfo {
-  const tail = turn ? readTurnTailData(turn as DshTurnLocation) : undefined;
+function routeOf(turn: DshTurnLocation): TurnRouteInfo {
+  const tail = readTurnTailData(turn);
   const routes = tail?.tokenUsage?.routes;
   if (!Array.isArray(routes) || routes.length === 0) return { kind: 'unknown' };
   for (const route of routes) {
@@ -93,10 +84,10 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
 
 export function TurnBillingBadge(props: TurnBillingBadgeProps) {
   const t = props.t ?? getClientTranslator();
-  const sessionId = props.sessionId ?? '';
-  const turn = props.turn?.turn ?? 0;
-  const startedAt = eventTime(props.turn?.start);
-  const endedAt = eventTime(props.turn?.end);
+  const { sessionId } = props;
+  const { turn } = props.turn;
+  const startedAt = eventTime(props.turn.start);
+  const endedAt = eventTime(props.turn.end);
   const route = routeOf(props.turn);
   const siteId = route.kind === 'qwenwork' ? route.siteId : undefined;
   const perTurn = useBillingPerTurn();

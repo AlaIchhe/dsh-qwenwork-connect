@@ -602,7 +602,7 @@ test('QwenWorkLlmAdapter exposes LlmModelInfo.badge, imageRequestPricing, and se
   }
 });
 
-test('DSH 0.4.0-alpha.1 contract: propagates requestId/traceId on finish and failures, and integrates with LlmRuntime fitOutputCap', async (t) => {
+test('DSH RC1 contract: propagates requestId/traceId on finish and failures, and integrates with LlmRuntime fitOutputCap', async (t) => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u-04', exp: Math.floor(Date.now() / 1000) + 7200 }),
@@ -772,7 +772,7 @@ test('DSH 0.4.0-alpha.1 contract: propagates requestId/traceId on finish and fai
   }
 });
 
-test('DSH 0.4.0-alpha.2 contract: preserves ImageAttachmentRef coordinateSpace in pricing and serialized requests', async () => {
+test('DSH RC1 contract: preserves ImageAttachmentRef coordinateSpace in pricing and serialized requests', async () => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u-042', exp: Math.floor(Date.now() / 1000) + 7200 }),

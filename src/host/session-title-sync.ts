@@ -36,7 +36,7 @@ interface ColdSessionEntry {
 interface RawTitleState {
   title?: string;
   source?: TitleSource;
-  hydration?: 'pending' | 'done';
+  hydration?: Promise<void>;
 }
 
 interface BillingBinding {
@@ -57,7 +57,12 @@ type Attribution =
 
 export interface SessionTitleSyncHandle {
   /** Remember a model call's active site & account; returns its billing identity. */
-  remember(siteId: SiteId, sessionId: string, purpose?: string, accountId?: string): string;
+  remember(
+    siteId: SiteId,
+    sessionId: string,
+    purpose?: string,
+    accountId?: string,
+  ): Promise<string>;
   activeTurn(sessionId: string): Promise<number | undefined>;
   /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
   turnHistory(sessionId: string): Promise<TurnHistory | undefined>;
@@ -258,27 +263,17 @@ export function installSessionTitleSync(
   };
 
   const getSession = (sessionId: string): SessionLike | undefined =>
-    ctx.get?.<OptionalSessionsService>('sessions')?.get(sessionId);
+    ctx.get<OptionalSessionsService>('sessions')?.get(sessionId);
 
   /**
    * Read a cold (not currently live) session log through DSH's session query
-   * service without making the session live. Older DSH builds without that
-   * service simply fall back to the previous live-only behavior.
+   * service without making the session live.
    */
   const readStoredSession = async (
     sessionId: string,
   ): Promise<SessionLogSnapshotLike | undefined> => {
-    let query: OptionalSessionQueryService | undefined;
     try {
-      query =
-        ctx.get?.<OptionalSessionQueryService>('sessionQuery') ??
-        (ctx as { sessionQuery?: OptionalSessionQueryService }).sessionQuery;
-    } catch {
-      query = undefined;
-    }
-    if (query === undefined || typeof query.readSession !== 'function') return undefined;
-    try {
-      return await query.readSession(sessionId);
+      return await ctx.get<OptionalSessionQueryService>('sessionQuery')?.readSession(sessionId);
     } catch (error) {
       options.logger?.debug?.('dsh-qwenwork-connect: 读取历史会话日志失败', error);
       return undefined;
@@ -327,7 +322,7 @@ export function installSessionTitleSync(
   };
 
   const explicitTitle = (session: SessionLike): string | undefined => {
-    const title = ctx.get?.<OptionalSessionTitleService>('sessionTitle')?.get(session)?.title;
+    const title = ctx.get<OptionalSessionTitleService>('sessionTitle')?.get(session)?.title;
     return isNonEmptyString(title) ? title : undefined;
   };
 
@@ -489,37 +484,22 @@ export function installSessionTitleSync(
     }
   };
 
-  const hydrateFromLog = (sessionId: string, session: SessionLike, raw: RawTitleState) => {
-    if (raw.hydration !== undefined || raw.title !== undefined) return;
-    if (typeof session.snapshotEvents === 'function') {
-      // Current DSH exposes the canonical log synchronously. Reading it here is
-      // essential: the first model call needs its final billing ID immediately.
-      raw.hydration = 'done';
-      const snapshot = session.snapshotEvents();
-      const found = titleFromEvents(
-        session.inheritedEventCount ? snapshot.slice(session.inheritedEventCount) : snapshot,
-      );
+  const hydrateFromLog = async (sessionId: string, session: SessionLike, raw: RawTitleState) => {
+    try {
+      const events = await session.readEvents(session.inheritedEventCount);
+      if (
+        disposed ||
+        rawTitles.get(sessionId) !== raw ||
+        raw.source !== undefined ||
+        getSession(sessionId) !== session
+      )
+        return;
+      const found = titleFromEvents(events);
       if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
-      return;
+    } catch (error) {
+      if (!disposed && rawTitles.get(sessionId) === raw)
+        options.logger?.warn?.('dsh-qwenwork-connect: 读取子智能体会话标题失败', error);
     }
-    if (typeof session.readEvents !== 'function') return;
-    raw.hydration = 'pending';
-    void Promise.resolve()
-      .then(() => session.readEvents?.(session.inheritedEventCount ?? 0))
-      .then(
-        (events) => {
-          if (disposed || rawTitles.get(sessionId) !== raw) return;
-          raw.hydration = 'done';
-          if (raw.source !== undefined || events === undefined) return;
-          const found = titleFromEvents(events);
-          if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
-        },
-        (error) => {
-          if (disposed || rawTitles.get(sessionId) !== raw) return;
-          raw.hydration = 'done';
-          options.logger?.warn?.('dsh-qwenwork-connect: 读取子智能体会话标题失败', error);
-        },
-      );
   };
 
   /** Read already-committed title data; callers may supply a session directly. */
@@ -529,7 +509,7 @@ export function installSessionTitleSync(
     try {
       const explicit = explicitTitle(session);
       if (explicit !== undefined) applyRawTitle(sessionId, explicit, 'title');
-      hydrateFromLog(sessionId, session, raw);
+      if (raw.title === undefined) raw.hydration ??= hydrateFromLog(sessionId, session, raw);
     } catch {
       // An optional projection can disappear while the host reloads.
       options.logger?.debug?.('dsh-qwenwork-connect: 暂时无法读取会话标题');
@@ -563,9 +543,23 @@ export function installSessionTitleSync(
   });
 
   return {
-    remember(siteId, sessionId, purpose, accountId) {
+    async remember(siteId, sessionId, purpose, accountId) {
       if (disposed) return sessionId;
       clearCold(sessionId);
+      // Resolve a restored child's own descriptor before pinning its first billing ID.
+      const session = getSession(sessionId);
+      if (session?.header?.origin === 'subagent') {
+        const epoch = options.runtimes.get(siteId)?.identityEpoch;
+        const raw = ensureRaw(sessionId, session);
+        if (raw.title === undefined) await raw.hydration;
+        if (
+          disposed ||
+          getSession(sessionId) !== session ||
+          rawTitles.get(sessionId) !== raw ||
+          options.runtimes.get(siteId)?.identityEpoch !== epoch
+        )
+          return sessionId;
+      }
       return attach(siteId, sessionId, purpose === 'auto-review', accountId);
     },
     async activeTurn(sessionId) {
@@ -576,10 +570,10 @@ export function installSessionTitleSync(
         // A hot reload may have missed turn/start. Read only the owned log
         // once; live events received during the read take precedence.
         try {
-          const events = await session.readEvents?.(session.inheritedEventCount ?? 0);
+          const events = await session.readEvents(session.inheritedEventCount);
           if (disposed || getSession(sessionId) !== session) return undefined;
           if (!turns.has(session)) {
-            const last = events?.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end');
+            const last = events.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end');
             turns.set(session, turnNumber(last));
           }
         } catch {
@@ -596,20 +590,14 @@ export function installSessionTitleSync(
         // ctx.sessions; read their canonical log through sessionQuery instead.
         return (await loadColdSession(sessionId))?.history;
       }
-      const seq = typeof session.seq === 'number' ? session.seq : undefined;
-      if (seq !== undefined) {
-        const cached = histories.get(session);
-        if (cached !== undefined && cached.seq === seq) return cached.value;
-      }
+      const seq = session.seq;
+      const cached = histories.get(session);
+      if (cached && cached.seq === seq) return cached.value;
       try {
-        const from = session.inheritedEventCount ?? 0;
-        const events =
-          typeof session.readEvents === 'function'
-            ? await session.readEvents(from)
-            : (session.snapshotEvents?.().slice(from) ?? []);
+        const events = await session.readEvents(session.inheritedEventCount);
         if (disposed || getSession(sessionId) !== session) return undefined;
         const value = readTurnHistory(events);
-        if (seq !== undefined) histories.set(session, { seq, value });
+        histories.set(session, { seq, value });
         return value;
       } catch (error) {
         options.logger?.debug?.('dsh-qwenwork-connect: 读取会话轮次日志失败', error);

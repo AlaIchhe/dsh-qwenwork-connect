@@ -19,22 +19,15 @@ interface ModelSelectionProjection {
   readonly lastUsed?: { readonly provider?: string };
 }
 
-const useNoopProjection = (_key: string): ModelSelectionProjection | undefined => undefined;
-
 export interface ComposerCreditsProps extends DshComposerSlotProps {
   readonly t?: TranslateFn;
-  readonly useProjection?: (key: string) => ModelSelectionProjection | undefined;
+  readonly useProjection: (key: 'modelSelection') => ModelSelectionProjection | undefined;
   readonly onOpenSettings?: () => void;
   readonly initialState?: SiteStatusResponse | null;
 }
 
 export function ComposerCredits(props: ComposerCreditsProps) {
-  const {
-    t = getClientTranslator(),
-    useProjection = useNoopProjection,
-    onOpenSettings,
-    initialState,
-  } = props;
+  const { t = getClientTranslator(), useProjection, onOpenSettings, initialState } = props;
   const actions = useAbortableActions();
   const projection = useProjection('modelSelection');
   const provider = (projection?.next ?? projection?.lastUsed)?.provider;

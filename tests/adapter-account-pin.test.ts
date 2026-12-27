@@ -77,7 +77,7 @@ function fixture() {
       await runtime.activateAccount('acc-b');
       return 1;
     },
-    onSessionUsed(_site, session, _purpose, accountId) {
+    async onSessionUsed(_site, session, _purpose, accountId) {
       billed.push(accountId);
       return session;
     },

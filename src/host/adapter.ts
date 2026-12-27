@@ -135,7 +135,7 @@ export interface QwenWorkAdapterOptions {
     sessionId: string,
     purpose?: string,
     accountId?: string,
-  ) => string | undefined;
+  ) => Promise<string>;
   readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
 
@@ -446,9 +446,15 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       checkAbort(options.signal);
       if (account?.isDisposed) throw missingCredential(runtime);
       const billingSessionId = hasExplicitSession
-        ? (this.onSessionUsed?.(runtime.siteId, sessionId, options.purpose, activeAccountId) ??
-          sessionId)
+        ? ((await this.onSessionUsed?.(
+            runtime.siteId,
+            sessionId,
+            options.purpose,
+            activeAccountId,
+          )) ?? sessionId)
         : sessionId;
+      checkAbort(options.signal);
+      if (account?.isDisposed) throw missingCredential(runtime);
       // Turn numbers are local to the executing session. Two delegated tasks can
       // share a billing row without their independent first turns colliding.
       const mergeRequestId =

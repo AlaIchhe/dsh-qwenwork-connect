@@ -13,6 +13,7 @@ import type {
   HostContext,
   LoggerLike,
   OptionalSessionProjectionHandle,
+  OptionalSessionProjectionRegistry,
   SessionLikeEvent,
 } from './dsh-services.js';
 import { detectStall } from './stall-detector.js';
@@ -117,21 +118,20 @@ export function installStallGuard(
     readonly logger?: LoggerLike;
   },
 ): () => void {
-  const registry = ctx.get<NonNullable<HostContext['sessionProjections']>>('sessionProjections');
+  const registry = ctx.get<OptionalSessionProjectionRegistry>('sessionProjections');
   if (registry === undefined) return () => undefined;
 
   const ownedProviders = new Set(options.providers);
   let disposed = false;
   let handle: OptionalSessionProjectionHandle<StallProjectionState> | null = null;
-  void Promise.resolve(
-    registry.register<StallProjectionState>({
+  void registry
+    .register<StallProjectionState>({
       key: STALL_PROJECTION_KEY,
       stateVersion: 2,
       stateSchema: StallProjectionStateSchema,
       init: initStallProjection,
       apply: foldStallEvent,
-    }),
-  )
+    })
     .then((registered) => {
       if (disposed) return registered.dispose();
       handle = registered;

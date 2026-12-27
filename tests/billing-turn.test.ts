@@ -626,6 +626,7 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
   ];
   const rootSession: SessionLike = {
     id: 'root-1',
+    inheritedEventCount: 0,
     header: { id: 'root-1', origin: 'user' },
     get seq() {
       return events.length;
@@ -634,12 +635,12 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
       readCalls += 1;
       return events.slice(from);
     },
-    snapshotEvents() {
-      throw new Error('deprecated snapshotEvents must not be called when readEvents exists');
-    },
   };
   const subSession: SessionLike = {
     id: 'sub-1',
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => [],
     header: { id: 'sub-1', origin: 'subagent', parentSession: 'root-1' },
   };
   const sessions = new Map<string, SessionLike>([

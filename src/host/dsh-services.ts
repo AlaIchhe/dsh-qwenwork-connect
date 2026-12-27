@@ -109,7 +109,7 @@ export interface OptionalSessionProjectionRegistry {
     stateSchema: unknown;
     init(header: unknown, inheritedEventCount: number): S;
     apply(state: S, event: SessionLikeEvent): S;
-  }): Promise<OptionalSessionProjectionHandle<S>> | OptionalSessionProjectionHandle<S>;
+  }): Promise<OptionalSessionProjectionHandle<S>>;
 }
 
 export interface SessionLikeEvent {
@@ -129,11 +129,9 @@ export interface SessionHeaderLike {
 export interface SessionLike {
   readonly id?: string;
   readonly header?: SessionHeaderLike;
-  readonly inheritedEventCount?: number;
-  readEvents?(fromSeq?: number): Promise<readonly SessionLikeEvent[]>;
-  snapshotEvents?(): readonly SessionLikeEvent[];
-  eventAt?(seq: number): SessionLikeEvent | undefined;
-  readonly seq?: number;
+  readonly inheritedEventCount: number;
+  readEvents(fromSeq?: number): Promise<readonly SessionLikeEvent[]>;
+  readonly seq: number;
 }
 
 export interface OptionalSessionsService {
@@ -171,16 +169,6 @@ export interface OptionalWebRuntime {
 
 export type HostContext = Context & {
   logger?: LoggerLike;
-  webServer?: OptionalWebServer;
-  credentials?: OptionalCredentialsService;
-  configEditor?: OptionalConfigEditorService;
-  attachments?: OptionalAttachmentsService;
-  fs?: OptionalFsService;
-  sessionProjections?: OptionalSessionProjectionRegistry;
-  sessions?: OptionalSessionsService;
-  sessionQuery?: OptionalSessionQueryService;
-  sessionTitle?: OptionalSessionTitleService;
-  web?: OptionalWebRuntime;
   get<T = unknown>(name: string): T | undefined;
   emit(event: string, ...args: unknown[]): void;
   effect(fn: () => (() => void) | undefined, label?: string): () => void;

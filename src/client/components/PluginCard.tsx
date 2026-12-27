@@ -1,7 +1,6 @@
 import {
   Button,
-  type DshPluginConfigViewProps,
-  type DshSettingsSectionProps,
+  type DshSettingsPageProps,
   Notice,
   type OptimisticSettingsState,
   SegmentedControl,
@@ -93,18 +92,17 @@ function AdvancedTabIcon() {
   );
 }
 
-export type PluginCardProps = Partial<DshSettingsSectionProps> &
-  Partial<DshPluginConfigViewProps> & {
-    readonly t?: TranslateFn;
-    readonly initialSite?: SiteId;
-    readonly initialState?: SiteStatusResponse | null;
-  };
+export type PluginCardProps = DshSettingsPageProps & {
+  readonly t?: TranslateFn;
+  readonly initialSite?: SiteId;
+  readonly initialState?: SiteStatusResponse | null;
+};
 
 export function PluginCard(props: PluginCardProps) {
   const t = props.t ?? getClientTranslator();
   const [tab, setTab] = useState<Tab>('account');
   const [activeSite, setActiveSite] = useState<SiteId>(props.initialSite ?? SITE_CN);
-  const writable = props.form ? props.form.state.writable : true;
+  const writable = 'form' in props ? (props.form?.state.writable ?? true) : true;
 
   const state = useSiteStatus(activeSite, true, {
     initialState: props.initialState,

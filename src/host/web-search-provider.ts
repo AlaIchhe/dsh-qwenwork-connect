@@ -141,8 +141,8 @@ export function registerQwenWorkWebSearch(
   runtimes: ReadonlyMap<SiteId, SiteRuntime>,
   logger?: LoggerLike,
 ): void {
-  const web = webCtx.get<OptionalWebRuntime>('web') ?? webCtx.web;
-  if (web === undefined || typeof web.registerSearchProvider !== 'function') return;
+  const web = webCtx.get<OptionalWebRuntime>('web');
+  if (web === undefined) return;
   try {
     const dispose = web.registerSearchProvider(createQwenWorkWebSearchProvider(runtimes));
     webCtx.effect(() => dispose, 'dsh-qwenwork-connect: web search provider');

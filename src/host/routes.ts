@@ -787,7 +787,7 @@ export function createPluginRoutesHandler(
 }
 
 export function registerPluginRoutes(webCtx: HostContext, deps: PluginRoutesDeps): void {
-  const webServer = webCtx.get<OptionalWebServer>('webServer') ?? webCtx.webServer;
+  const webServer = webCtx.get<OptionalWebServer>('webServer');
   if (webServer === undefined) return;
   const handler = createPluginRoutesHandler(deps);
   const dispose = webServer.register({

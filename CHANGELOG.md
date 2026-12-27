@@ -4,6 +4,7 @@
 
 ## 未发布
 
+- **破坏性变更**：最低宿主版本提升至 DSH `0.4.0-rc.1`，对齐 Cordis `4.3.0`、Schemastery `3.21.0` 和 `dsh-provider-ui@2.0.1`。移除旧版生命周期、轮次数据及同步会话读取兼容分支。首次子任务请求等待自身事件读取完成后再绑定账单，不使用继承的父级描述。
 - 整合 [#37](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/37)：保持 `readBillingLedgers()` 的 Map 返回类型，新增详细读取结果、脱敏日志、权限拒绝处理与限流退避。提供独立的历史轮次只读核验脚本，不改变生产接口。
 - 修复多账号或子任务读账失败时，空账本或旧缓存掩盖失败、误显示零消费的问题。保留可读金额并标注账单不完整；不足 0.01 的非零积分不再显示为 0.00（[#35](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/35)）。
 - 按 DSH 0.4 升级指南迁移停滞续写消息的类型声明，不改变运行时行为（[#36](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/36)）。
