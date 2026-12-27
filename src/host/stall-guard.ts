@@ -4,6 +4,7 @@
  */
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-llm/types';
 import { z } from 'zod';
 import { isRecord } from '../protocol/http.js';
 import { readPluginConfig } from './config.js';
@@ -19,7 +20,7 @@ import { detectStall } from './stall-detector.js';
 const STALL_PROJECTION_KEY = 'qwenwork.stallGuard';
 const STALL_STEER_SOURCE_KIND = 'qwenwork-stall-continue';
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     [STALL_STEER_SOURCE_KIND]: { kind: typeof STALL_STEER_SOURCE_KIND };
   }
