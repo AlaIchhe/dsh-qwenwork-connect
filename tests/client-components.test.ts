@@ -1107,7 +1107,7 @@ test('client apply() registers settings, icon, composer quota, and per-turn cred
   const injectedDeps: string[][] = [];
   const injectedSlots: string[] = [];
   const registered: Array<{
-    options: { name: string; id?: string; key?: string; order?: number };
+    options: { name: string; id?: string; key?: string; order?: number; locale?: string };
     component: unknown;
   }> = [];
   const disposers: Array<() => void> = [];
@@ -1183,10 +1183,13 @@ test('client apply() registers settings, icon, composer quota, and per-turn cred
 
   const byName = new Map(registered.map((entry) => [entry.options.name, entry.options]));
   assert.equal(byName.get('settings.section')?.id, 'qwenwork');
+  assert.equal(byName.get('settings.section')?.locale, 'settings.qwenwork');
   assert.equal(byName.get('settings.section.icon')?.id, 'qwenwork');
   assert.equal(byName.get('plugins.bundle.config')?.key, 'dsh-qwenwork-connect');
+  assert.equal(byName.get('plugins.bundle.config')?.locale, 'settings.qwenwork');
   assert.equal(byName.get('plugins.bundle.config')?.id, undefined);
   assert.equal(byName.get('conversation.input.right')?.id, 'dsh-qwenwork-connect-composer-credits');
+  assert.equal(byName.get('conversation.input.right')?.locale, 'settings.qwenwork');
   const composerInject = (
     byName.get('conversation.input.right') as {
       inject?: (sessionId: string) => { onOpenSettings?: () => void };
@@ -1196,6 +1199,7 @@ test('client apply() registers settings, icon, composer quota, and per-turn cred
   composerInject?.('session-1').onOpenSettings?.();
   assert.deepEqual(openedBundles, ['dsh-qwenwork-connect']);
   assert.equal(byName.get('conversation.chat.turnTail')?.id, 'dsh-qwenwork-connect-turn-credits');
+  assert.equal(byName.get('conversation.chat.turnTail')?.locale, 'settings.qwenwork');
   assert.equal(byName.get('conversation.chat.turnTail')?.order, 40);
 
   // Bundle config slot renders only for view === 'page'

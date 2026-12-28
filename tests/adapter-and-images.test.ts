@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import {
   type LlmAdapter,
   LlmError,
@@ -862,7 +863,7 @@ test('DSH RC1 contract: preserves ImageAttachmentRef coordinateSpace in pricing 
 
   const adapter = new QwenWorkLlmAdapter({
     runtimes: new Map([['cn', runtime]]),
-    getAttachments: () => attachments,
+    getAttachments: () => attachments as unknown as AttachmentStore,
   });
 
   try {

@@ -14,7 +14,7 @@ import { PLUGIN_PACKAGE_NAME } from '../shared/contracts.js';
 import { ComposerCredits } from './components/ComposerCredits.js';
 import { PluginCard } from './components/PluginCard.js';
 import { TurnBillingBadge } from './components/TurnBilling.js';
-import { buildUiMessages, en, setClientTranslator, type TranslateFn, zh } from './i18n.js';
+import { buildUiMessages, en, type TranslateFn, zh } from './i18n.js';
 
 interface ClientContext extends DshClientContext {
   effect(callback: () => (() => void) | undefined): () => void;
@@ -50,16 +50,13 @@ export function apply(ctx: ClientContext): void {
   const namespace = 'settings.qwenwork';
   ctx.effect(() => ctx.locale.register(namespace, { zh, en }));
   const t = ctx.locale.bind(namespace);
-  ctx.effect(() => {
-    setClientTranslator(t);
-    return () => setClientTranslator(null);
-  });
 
   const disposeSettings = registerProviderSettings(
     ctx,
     {
       id: 'qwenwork',
       order: 44,
+      locale: namespace,
       label: () => t('title'),
       icon: QwenWorkSectionIcon,
       bundleKey: PLUGIN_PACKAGE_NAME,
@@ -73,6 +70,7 @@ export function apply(ctx: ClientContext): void {
     {
       id: 'dsh-qwenwork-connect-composer-credits',
       order: 1004,
+      locale: namespace,
       messages: () => buildUiMessages(t),
       inject: () => {
         const nav = ctx.get('pluginNavigation');
@@ -87,6 +85,7 @@ export function apply(ctx: ClientContext): void {
     {
       id: 'dsh-qwenwork-connect-turn-credits',
       order: 40,
+      locale: namespace,
       label: () => t('billingTurnTitle'),
       messages: () => buildUiMessages(t),
     },

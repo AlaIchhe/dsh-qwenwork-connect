@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol';
 import {
   Config,
   createPluginRoutesHandler,
@@ -24,6 +25,8 @@ import {
   STATUS_PATH,
 } from 'dsh-qwenwork-connect/core';
 import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
+
+const OWNER_PEER = { principal: { kind: 'owner' } } as unknown as PeerScope;
 
 function mockReq(method: string, url: string, body?: unknown): IncomingMessage {
   const stream = Readable.from(body !== undefined ? [JSON.stringify(body)] : []) as Readable & {
@@ -114,49 +117,45 @@ test('routes strictly require authenticated owner peer, enforce 405 with Allow, 
 
     // Non-owner peer -> 403 forbidden
     const resGuest = mockRes();
-    await handler(mockReq('GET', STATUS_PATH), asRes(resGuest), { principal: { kind: 'guest' } });
+    await handler(mockReq('GET', STATUS_PATH), asRes(resGuest), {
+      principal: { kind: 'guest' },
+    } as unknown as PeerScope);
     assert.equal(resGuest.result().status, 403);
     assert.deepEqual(resGuest.result().json, { error: 'forbidden' });
 
     // Peer without principal.kind -> 403 forbidden (strict owner check)
     const resNoPrincipal = mockRes();
-    await handler(mockReq('GET', STATUS_PATH), asRes(resNoPrincipal), {});
+    await handler(mockReq('GET', STATUS_PATH), asRes(resNoPrincipal), {} as unknown as PeerScope);
     assert.equal(resNoPrincipal.result().status, 403);
     assert.deepEqual(resNoPrincipal.result().json, { error: 'forbidden' });
 
     // Owner peer succeeds
     const resOk = mockRes();
-    await handler(mockReq('GET', STATUS_PATH), asRes(resOk), { principal: { kind: 'owner' } });
+    await handler(mockReq('GET', STATUS_PATH), asRes(resOk), OWNER_PEER);
     assert.equal(resOk.result().status, 200);
     assert.equal(resOk.result().json?.status, 'signed-out');
 
     // Wrong HTTP method -> 405 Method Not Allowed with Allow header
     const res405 = mockRes();
-    await handler(mockReq('POST', STATUS_PATH, {}), asRes(res405), {
-      principal: { kind: 'owner' },
-    });
+    await handler(mockReq('POST', STATUS_PATH, {}), asRes(res405), OWNER_PEER);
     assert.equal(res405.result().status, 405);
     assert.equal(res405.result().headers.allow, 'GET');
     assert.deepEqual(res405.result().json, { error: 'method-not-allowed' });
 
     // Unknown route -> 404
     const res404 = mockRes();
-    await handler(mockReq('GET', '/_plugins/dsh-qwenwork-connect/nope'), asRes(res404), {
-      principal: { kind: 'owner' },
-    });
+    await handler(mockReq('GET', '/_plugins/dsh-qwenwork-connect/nope'), asRes(res404), OWNER_PEER);
     assert.equal(res404.result().status, 404);
 
     // Ping endpoint works
     const resPing = mockRes();
-    await handler(mockReq('GET', PING_PATH), asRes(resPing), { principal: { kind: 'owner' } });
+    await handler(mockReq('GET', PING_PATH), asRes(resPing), OWNER_PEER);
     assert.equal(resPing.result().status, 200);
     assert.equal(resPing.result().json?.ok, true);
 
     // Settings GET returns defaults
     const resSettings = mockRes();
-    await handler(mockReq('GET', SETTINGS_PATH), asRes(resSettings), {
-      principal: { kind: 'owner' },
-    });
+    await handler(mockReq('GET', SETTINGS_PATH), asRes(resSettings), OWNER_PEER);
     assert.equal(resSettings.result().status, 200);
     assert.deepEqual(resSettings.result().json?.settings, defaultSettingsSnapshot());
 
@@ -303,7 +302,7 @@ test('serialized edits validate against the latest candidate, not a stale live c
   });
   const post = async (url: string, data: unknown) => {
     const res = mockRes();
-    await handler(mockReq('POST', url, data), asRes(res), { principal: { kind: 'owner' } });
+    await handler(mockReq('POST', url, data), asRes(res), OWNER_PEER);
     return res.result();
   };
 
@@ -409,7 +408,7 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
     await handler(
       mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'flash', enabled: false }),
       asRes(resOff),
-      { principal: { kind: 'owner' } },
+      OWNER_PEER,
     );
     assert.equal(resOff.result().status, 200);
     assert.equal(notifiedSite, 'cn');
@@ -419,7 +418,7 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
     await handler(
       mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'flash', enabled: true }),
       asRes(resOn1),
-      { principal: { kind: 'owner' } },
+      OWNER_PEER,
     );
     assert.equal(resOn1.result().status, 200);
     assert.deepEqual(runtime.disabledModels(), ['pro']);
@@ -428,7 +427,7 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
     await handler(
       mockReq('POST', `${MODELS_TOGGLE_PATH}?site=cn`, { model: 'pro', enabled: true }),
       asRes(resOn2),
-      { principal: { kind: 'owner' } },
+      OWNER_PEER,
     );
     assert.equal(resOn2.result().status, 200);
     assert.deepEqual(runtime.disabledModels(), []);
@@ -438,7 +437,7 @@ test('readPluginConfig and routes unwrap Schemastery .volatile() { get() } refer
     await handler(
       mockReq('POST', SETTINGS_PATH, { maxOutputTokens: 262_144 }),
       asRes(resSettings),
-      { principal: { kind: 'owner' } },
+      OWNER_PEER,
     );
     assert.equal(resSettings.result().status, 200);
     assert.equal(
@@ -561,7 +560,7 @@ test('data-policy route updates personal account data_sharing_mode and status ex
     });
 
     const statusRes = mockRes();
-    await handler(mockReq('GET', STATUS_PATH), asRes(statusRes), { principal: { kind: 'owner' } });
+    await handler(mockReq('GET', STATUS_PATH), asRes(statusRes), OWNER_PEER);
     assert.equal(statusRes.result().status, 200);
     assert.deepEqual(statusRes.result().json?.dataPolicy, {
       mode: 'private',
@@ -570,9 +569,11 @@ test('data-policy route updates personal account data_sharing_mode and status ex
     });
 
     const patchRes = mockRes();
-    await handler(mockReq('POST', DATA_POLICY_PATH, { mode: 'shared' }), asRes(patchRes), {
-      principal: { kind: 'owner' },
-    });
+    await handler(
+      mockReq('POST', DATA_POLICY_PATH, { mode: 'shared' }),
+      asRes(patchRes),
+      OWNER_PEER,
+    );
     assert.equal(patchRes.result().status, 200);
     assert.deepEqual(patchedBody, { data_sharing_mode: 'shared' });
     assert.deepEqual(patchRes.result().json?.dataPolicy, {

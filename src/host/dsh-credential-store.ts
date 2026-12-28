@@ -3,6 +3,12 @@
  * Uses `FileCredentialStore` only when the host profile omits the `credentials` service.
  */
 
+import type {
+  CredentialKey,
+  CredentialProvider,
+  CredentialRecord,
+  GrantRecord,
+} from '@deepseek-ai/dsh-credentials';
 import {
   activeAccountOf,
   type CredentialVaultStore,
@@ -15,22 +21,26 @@ import {
 } from '../protocol/auth/credentials.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
-import type {
-  OptionalCredentialRecord,
-  OptionalCredentialsService,
-  OptionalGrantRecord,
-} from './dsh-services.js';
 
-function recordKeyForSite(siteId: SiteId): string {
-  return `${PLUGIN_CORDIS_NAME}/${siteId}`;
+type CredentialRecordClient = Pick<
+  CredentialProvider,
+  'readRecord' | 'modifyRecord' | 'deleteRecord'
+>;
+
+/**
+ * Both segments match `@deepseek-ai/dsh-credentials`'s lowercase hyphenated
+ * `CredentialKey` grammar; kept type-only so the optional peer is not runtime-imported.
+ */
+function recordKeyForSite(siteId: SiteId): CredentialKey {
+  return `${PLUGIN_CORDIS_NAME}/${siteId}` as CredentialKey;
 }
 
 export class DshCredentialStore implements CredentialVaultStore {
-  private readonly getDshCredentials: () => OptionalCredentialsService | undefined;
+  private readonly getDshCredentials: () => CredentialRecordClient | undefined;
   private readonly standaloneStore: FileCredentialStore;
 
   constructor(
-    getDshCredentials: () => OptionalCredentialsService | undefined,
+    getDshCredentials: () => CredentialRecordClient | undefined,
     standaloneStore = new FileCredentialStore(),
   ) {
     this.getDshCredentials = getDshCredentials;
@@ -63,7 +73,7 @@ export class DshCredentialStore implements CredentialVaultStore {
     }
     await svc.modifyRecord(
       key,
-      async (): Promise<OptionalGrantRecord> => ({
+      async (): Promise<GrantRecord> => ({
         kind: 'grant',
         payload: vault,
       }),
@@ -83,9 +93,7 @@ export class DshCredentialStore implements CredentialVaultStore {
     let shouldDelete = false;
     await svc.modifyRecord(
       key,
-      async (
-        existing: OptionalCredentialRecord | undefined,
-      ): Promise<OptionalGrantRecord | undefined> => {
+      async (existing: CredentialRecord | undefined): Promise<GrantRecord | undefined> => {
         const current =
           existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
             ? normalizeSiteVault(existing.payload, siteId)

@@ -5,6 +5,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol';
 import { isValidAccountId } from '../protocol/auth/credentials.js';
 import { isQwenError, redactSecrets } from '../protocol/errors.js';
 import { nextRawConfig } from '../runtime/model-preferences.js';
@@ -31,6 +32,7 @@ import {
   STATUS_PATH,
   siteFromRequestUrl,
 } from '../shared/contracts.js';
+import type { LoggerLike } from '../shared/logger.js';
 import { normalizeSiteId, SITE_CN, type SiteId } from '../shared/sites.js';
 import { type BillingLedgerDeps, readTurnBilling } from './billing-ledger.js';
 import {
@@ -39,13 +41,7 @@ import {
   settingsSnapshotOf,
   validateSettingsPatch,
 } from './config.js';
-import type {
-  HostContext,
-  LoggerLike,
-  OptionalConfigEditorService,
-  OptionalPeerScope,
-  OptionalWebServer,
-} from './dsh-services.js';
+import type { HostContext } from './dsh-services.js';
 
 const MAX_BODY_BYTES = 8192;
 const READ_BODY_TIMEOUT_MS = 10_000;
@@ -89,7 +85,7 @@ interface RouteDefinition {
   readonly handlers: Partial<Record<HttpMethod, (ctx: RouteContext) => Promise<void> | void>>;
 }
 
-function isOwnerPeer(peer: OptionalPeerScope | undefined): boolean {
+function isOwnerPeer(peer: PeerScope | undefined): boolean {
   return peer?.principal?.kind === 'owner';
 }
 
@@ -711,13 +707,13 @@ function buildRouteTable(deps: PluginRoutesDeps): ReadonlyMap<string, RouteDefin
 
 export function createPluginRoutesHandler(
   deps: PluginRoutesDeps,
-): (req: IncomingMessage, res: ServerResponse, peer?: OptionalPeerScope) => Promise<void> {
+): (req: IncomingMessage, res: ServerResponse, peer?: PeerScope) => Promise<void> {
   const routeTable = buildRouteTable(deps);
 
   const editConfig = async (
     change: (current: Record<string, unknown>) => Record<string, unknown>,
   ): Promise<void> => {
-    const editor = deps.rootCtx.get<OptionalConfigEditorService>('configEditor');
+    const editor = deps.rootCtx.get('configEditor');
     const entry = deps.rootCtx.fiber?.entry;
     if (editor === undefined || entry === undefined) {
       throw new Error('DSH configEditor 服务不可用，无法持久化配置。');
@@ -787,10 +783,8 @@ export function createPluginRoutesHandler(
 }
 
 export function registerPluginRoutes(webCtx: HostContext, deps: PluginRoutesDeps): void {
-  const webServer = webCtx.get<OptionalWebServer>('webServer');
-  if (webServer === undefined) return;
   const handler = createPluginRoutesHandler(deps);
-  const dispose = webServer.register({
+  const dispose = webCtx.webServer.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
     handler,

@@ -5,6 +5,14 @@
  * exceeded), and produces protocol-neutral `DriverMessage[]` for MaaS drivers.
  */
 
+import type {
+  AttachmentStore,
+  FileAttachmentRef,
+  ImageAttachmentRef,
+  ImageRequestTarget,
+  RequestImageAttachment,
+} from '@deepseek-ai/dsh-attachment';
+import type { FileSystem } from '@deepseek-ai/dsh-fs';
 import {
   type ContentBlock,
   fileHandleText,
@@ -31,14 +39,6 @@ import type {
   DriverToolSpec,
 } from '../protocol/drivers/types.js';
 import { DEFAULT_IMAGE_MAX_DIMENSION } from '../runtime/config.js';
-import type {
-  FileAttachmentRef,
-  ImageAttachmentRef,
-  ImageRequestTarget,
-  OptionalAttachmentsService,
-  OptionalFsService,
-  RequestImageAttachment,
-} from './dsh-services.js';
 
 export interface ImageBudgetConfig {
   readonly maxTotalBytes: number;
@@ -92,15 +92,15 @@ export function estimateImageVisualTokens(width: number, height: number): number
 interface AttachmentContext {
   readonly isVl: boolean;
   readonly budget: ImageBudgetConfig;
-  readonly attachments?: OptionalAttachmentsService;
-  readonly fsService?: OptionalFsService;
+  readonly attachments?: AttachmentStore;
+  readonly fsService?: FileSystem;
 }
 
 function imageAccessResolver({ attachments, fsService }: AttachmentContext) {
   if (attachments === undefined || fsService === undefined) return () => undefined;
   return (ref: ImageBlock['attachment']) =>
     resolveImageAttachmentAccess(
-      attachments as Parameters<typeof resolveImageAttachmentAccess>[0],
+      attachments,
       (hostPath) => fsService.processPathFromHostPath(hostPath),
       ref,
     );

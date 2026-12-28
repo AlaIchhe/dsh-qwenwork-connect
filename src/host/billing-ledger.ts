@@ -18,8 +18,8 @@ import {
   type TurnBillingMatch,
   type TurnBillingResponse,
 } from '../shared/contracts.js';
+import type { LoggerLike } from '../shared/logger.js';
 import { SITE_CN, type SiteId } from '../shared/sites.js';
-import type { LoggerLike } from './dsh-services.js';
 
 export interface TurnSpan {
   readonly turn: number;

@@ -11,25 +11,18 @@
  * DSH session ID is preserved for the model prompt cache.
  */
 
+import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionLogSnapshot } from '@deepseek-ai/dsh-session-query';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
+import type { LoggerLike } from '../shared/logger.js';
 import type { SiteId } from '../shared/sites.js';
 import type { BillingIds, TurnHistory, TurnSpan } from './billing-ledger.js';
-import type {
-  HostContext,
-  LoggerLike,
-  OptionalSessionQueryService,
-  OptionalSessionsService,
-  OptionalSessionTitleService,
-  SessionHeaderLike,
-  SessionLike,
-  SessionLikeEvent,
-  SessionLogSnapshotLike,
-} from './dsh-services.js';
+import type { HostContext } from './dsh-services.js';
 
 type TitleSource = 'title' | 'descriptor';
 
 interface ColdSessionEntry {
-  readonly header: SessionHeaderLike;
+  readonly header: SessionHeader;
   readonly history: TurnHistory;
 }
 
@@ -62,6 +55,7 @@ export interface SessionTitleSyncHandle {
     sessionId: string,
     purpose?: string,
     accountId?: string,
+    signal?: AbortSignal,
   ): Promise<string>;
   activeTurn(sessionId: string): Promise<number | undefined>;
   /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
@@ -74,24 +68,40 @@ export interface SessionTitleSyncHandle {
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim() !== '';
 
+async function raceAbort(promise: Promise<void> | undefined, signal?: AbortSignal): Promise<void> {
+  if (promise === undefined || signal?.aborted) return;
+  if (signal === undefined) {
+    await promise;
+    return;
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 const MAX_BINDINGS = 1024;
 const groupId = (root: string, label: string) =>
   `dsh-qwenwork-subagent:${JSON.stringify([root, label])}`;
 
-function turnNumber(event: SessionLikeEvent | undefined): number | undefined {
-  const turn = event?.data?.turn;
-  return event?.type === 'turn/start' &&
-    typeof turn === 'number' &&
-    Number.isSafeInteger(turn) &&
-    turn > 0
-    ? turn
-    : undefined;
+function turnNumber(event: SessionEvent | undefined): number | undefined {
+  if (event?.type !== 'turn/start') return undefined;
+  const turn = event.data.turn;
+  return typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined;
 }
 
 const siteOfProvider = (provider: unknown): SiteId | undefined =>
   provider === 'qwenwork' ? 'cn' : provider === 'qwenwork-intl' ? 'intl' : undefined;
 
-function readTurnHistory(events: readonly SessionLikeEvent[]): TurnHistory {
+function readTurnHistory(events: readonly SessionEvent[]): TurnHistory {
   const started = new Map<number, number>();
   const spans: TurnSpan[] = [];
   const turnSites = new Map<number, SiteId[]>();
@@ -105,50 +115,51 @@ function readTurnHistory(events: readonly SessionLikeEvent[]): TurnHistory {
   };
   let turnCount = 0;
   let currentTurn: number | undefined;
-  let activeProvider: unknown;
+  let activeProvider: string | undefined;
   for (const event of events) {
-    if (event.type === 'turn/start') {
-      turnCount += 1;
-      const turn = event.data?.turn;
-      if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0) {
-        currentTurn = turn;
-        if (typeof event.time === 'number' && Number.isFinite(event.time)) {
-          started.set(turn, event.time);
+    switch (event.type) {
+      case 'turn/start': {
+        turnCount += 1;
+        const turn = event.data.turn;
+        if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0) {
+          currentTurn = turn;
+          if (typeof event.time === 'number' && Number.isFinite(event.time)) {
+            started.set(turn, event.time);
+          }
         }
+        break;
       }
-      continue;
-    }
-    if (event.type === 'turn/end') {
-      const turn = event.data?.turn;
-      if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) continue;
-      const startedAt = started.get(turn);
-      started.delete(turn);
-      if (
-        startedAt !== undefined &&
-        typeof event.time === 'number' &&
-        Number.isFinite(event.time) &&
-        event.time >= startedAt
-      ) {
-        spans.push({ turn, startedAt, endedAt: event.time });
+      case 'turn/end': {
+        const turn = event.data.turn;
+        if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) break;
+        const startedAt = started.get(turn);
+        started.delete(turn);
+        if (
+          startedAt !== undefined &&
+          typeof event.time === 'number' &&
+          Number.isFinite(event.time) &&
+          event.time >= startedAt
+        ) {
+          spans.push({ turn, startedAt, endedAt: event.time });
+        }
+        if (currentTurn === turn) currentTurn = undefined;
+        break;
       }
-      if (currentTurn === turn) currentTurn = undefined;
-      continue;
-    }
-    if (event.type === 'request/context') {
-      activeProvider = event.data?.provider;
-      recordSite(currentTurn, activeProvider);
-      continue;
-    }
-    if (event.type === 'assistant/message') {
-      const turn = event.data?.turn;
-      const message = event.data?.message as { source?: { provider?: unknown } } | undefined;
-      const provider = message?.source?.provider ?? activeProvider;
-      recordSite(typeof turn === 'number' ? turn : currentTurn, provider);
-      continue;
-    }
-    if (event.type === 'assistant/attempt') {
-      const turn = event.data?.turn;
-      recordSite(typeof turn === 'number' ? turn : currentTurn, activeProvider);
+      case 'request/context':
+        activeProvider = event.data.provider;
+        recordSite(currentTurn, activeProvider);
+        break;
+      case 'assistant/message': {
+        const turn = event.data.turn;
+        const provider = event.data.message.source.provider ?? activeProvider;
+        recordSite(typeof turn === 'number' ? turn : currentTurn, provider);
+        break;
+      }
+      case 'assistant/attempt': {
+        const turn = event.data.turn;
+        recordSite(typeof turn === 'number' ? turn : currentTurn, activeProvider);
+        break;
+      }
     }
   }
   spans.sort((a, b) => a.turn - b.turn);
@@ -168,41 +179,21 @@ const displayTitle = (parentTitle: string | undefined, childTitle: string): stri
   return `${Array.from(parentTitle).slice(0, parentBudget).join('')} · ${childTitle}`;
 };
 
-/** Validate the parts of a canonical DSH event this module depends on. */
-const eventRecord = (event: unknown): SessionLikeEvent | undefined => {
-  if (typeof event !== 'object' || event === null) return undefined;
-  const record = event as { readonly type?: unknown; readonly data?: unknown };
-  if (typeof record.type !== 'string') return undefined;
-  return {
-    type: record.type,
-    ...(typeof record.data === 'object' && record.data !== null
-      ? { data: record.data as Record<string, unknown> }
-      : {}),
-  };
-};
-
-const eventSessionId = (session: unknown): string | undefined => {
-  if (typeof session !== 'object' || session === null) return undefined;
-  const id = (session as { readonly id?: unknown }).id;
-  return typeof id === 'string' ? id : undefined;
-};
-
 /**
  * Fold a session's event log. An explicit title wins over the descriptor;
  * the last descriptor decides the fallback, including when it has no usable
  * label, so an inherited ancestor label cannot leak into a forked child.
  */
 const titleFromEvents = (
-  events: readonly SessionLikeEvent[],
+  events: readonly SessionEvent[],
 ): { readonly title: string; readonly source: TitleSource } | undefined => {
   let descriptor: string | undefined;
   let explicit: string | undefined;
-  for (const candidate of events) {
-    const event = eventRecord(candidate);
-    if (event?.type === 'session/title' && isNonEmptyString(event.data?.title)) {
+  for (const event of events) {
+    if (event.type === 'session/title' && isNonEmptyString(event.data.title)) {
       explicit = event.data.title;
-    } else if (event?.type === 'subagent/descriptor') {
-      const label = event.data?.label;
+    } else if (event.type === 'subagent/descriptor') {
+      const label = event.data.label;
       descriptor = isNonEmptyString(label) ? label : undefined;
     }
   }
@@ -222,8 +213,8 @@ export function installSessionTitleSync(
   const bindings = new Map<string, BillingBinding>();
   const children = new Map<string, Set<string>>();
   // Session objects change on restore. Never reuse the previous object's live turn.
-  const turns = new WeakMap<SessionLike, number | undefined>();
-  const histories = new WeakMap<SessionLike, { seq: number; value: TurnHistory }>();
+  const turns = new WeakMap<Session, number | undefined>();
+  const histories = new WeakMap<Session, { seq: number; value: TurnHistory }>();
   const coldSessions = new Map<string, ColdSessionEntry>();
   const coldReads = new Map<string, Promise<ColdSessionEntry | undefined>>();
   let disposed = false;
@@ -262,18 +253,16 @@ export function installSessionTitleSync(
     return raw;
   };
 
-  const getSession = (sessionId: string): SessionLike | undefined =>
-    ctx.get<OptionalSessionsService>('sessions')?.get(sessionId);
+  const getSession = (sessionId: string): Session | undefined =>
+    ctx.get('sessions')?.get(sessionId as SessionId);
 
   /**
    * Read a cold (not currently live) session log through DSH's session query
    * service without making the session live.
    */
-  const readStoredSession = async (
-    sessionId: string,
-  ): Promise<SessionLogSnapshotLike | undefined> => {
+  const readStoredSession = async (sessionId: string): Promise<SessionLogSnapshot | undefined> => {
     try {
-      return await ctx.get<OptionalSessionQueryService>('sessionQuery')?.readSession(sessionId);
+      return await ctx.get('sessionQuery')?.readSession(sessionId as SessionId);
     } catch (error) {
       options.logger?.debug?.('dsh-qwenwork-connect: 读取历史会话日志失败', error);
       return undefined;
@@ -298,10 +287,9 @@ export function installSessionTitleSync(
     task = (async (): Promise<ColdSessionEntry | undefined> => {
       const snapshot = await readStoredSession(sessionId);
       if (disposed || snapshot === undefined) return undefined;
-      const from = snapshot.inheritedEventCount ?? 0;
       const entry: ColdSessionEntry = {
         header: snapshot.session,
-        history: readTurnHistory(snapshot.events.slice(from)),
+        history: readTurnHistory(snapshot.events.slice(snapshot.inheritedEventCount)),
       };
       // Only cache while this read is still current and the session has not become live.
       if (!disposed && coldReads.get(sessionId) === task && getSession(sessionId) === undefined) {
@@ -319,11 +307,6 @@ export function installSessionTitleSync(
     } finally {
       if (coldReads.get(sessionId) === task) coldReads.delete(sessionId);
     }
-  };
-
-  const explicitTitle = (session: SessionLike): string | undefined => {
-    const title = ctx.get<OptionalSessionTitleService>('sessionTitle')?.get(session)?.title;
-    return isNonEmptyString(title) ? title : undefined;
   };
 
   /** Title sync dedupes successful reports inside each runtime, not here. */
@@ -361,15 +344,15 @@ export function installSessionTitleSync(
       ? header.parentSession
       : undefined;
     let rootId: string | undefined;
-    let parent: SessionLike | undefined;
+    let parent: Session | undefined;
     while (parentId !== undefined) {
       if (visited.has(parentId)) break;
       visited.add(parentId);
       parent = getSession(parentId);
       rootId = parentId;
       if (parent === undefined) break;
-      const parentHeader = parent?.header;
-      if (parentHeader?.origin === 'subagent' && isNonEmptyString(parentHeader.parentSession)) {
+      const parentHeader = parent.header;
+      if (parentHeader.origin === 'subagent' && isNonEmptyString(parentHeader.parentSession)) {
         parentId = parentHeader.parentSession;
         rootId = undefined;
         continue;
@@ -403,7 +386,11 @@ export function installSessionTitleSync(
       (typeof runtime.activeAccountId === 'function'
         ? (runtime.activeAccountId() ?? undefined)
         : undefined);
-    const raw = ensureRaw(sessionId, getSession(sessionId));
+    const session = getSession(sessionId);
+    const raw =
+      review && session?.header.origin === 'subagent'
+        ? titleState(sessionId)
+        : ensureRaw(sessionId, session);
     const attribution = resolve(sessionId, raw);
     if (review) {
       // Built-in DSH review reuses the caller's session. Keep a separate
@@ -484,7 +471,7 @@ export function installSessionTitleSync(
     }
   };
 
-  const hydrateFromLog = async (sessionId: string, session: SessionLike, raw: RawTitleState) => {
+  const hydrateFromLog = async (sessionId: string, session: Session, raw: RawTitleState) => {
     try {
       const events = await session.readEvents(session.inheritedEventCount);
       if (
@@ -503,13 +490,19 @@ export function installSessionTitleSync(
   };
 
   /** Read already-committed title data; callers may supply a session directly. */
-  const ensureRaw = (sessionId: string, session: SessionLike | undefined): RawTitleState => {
+  const ensureRaw = (sessionId: string, session: Session | undefined): RawTitleState => {
     const raw = titleState(sessionId);
     if (disposed || session === undefined) return raw;
     try {
-      const explicit = explicitTitle(session);
-      if (explicit !== undefined) applyRawTitle(sessionId, explicit, 'title');
-      if (raw.title === undefined) raw.hydration ??= hydrateFromLog(sessionId, session, raw);
+      const titleService = ctx.get('sessionTitle');
+      const explicit = titleService?.get(session)?.title;
+      if (isNonEmptyString(explicit)) applyRawTitle(sessionId, explicit, 'title');
+      if (
+        raw.title === undefined &&
+        (session.header.origin === 'subagent' || titleService === undefined)
+      ) {
+        raw.hydration ??= hydrateFromLog(sessionId, session, raw);
+      }
     } catch {
       // An optional projection can disappear while the host reloads.
       options.logger?.debug?.('dsh-qwenwork-connect: 暂时无法读取会话标题');
@@ -517,25 +510,22 @@ export function installSessionTitleSync(
     return raw;
   };
 
-  const off = ctx.on('session/event', (session: unknown, event: unknown) => {
+  const off = ctx.on('session/event', (session, event) => {
     if (disposed) return;
-    const record = eventRecord(event);
-    const sessionId = eventSessionId(session);
-    if (record === undefined || sessionId === undefined) return;
+    const sessionId = session.id;
     clearCold(sessionId);
-    if (record.type === 'turn/start' || record.type === 'turn/end') {
-      turns.set(session as SessionLike, turnNumber(record));
-    } else if (record.type === 'session/title' && isNonEmptyString(record.data?.title)) {
-      applyRawTitle(sessionId, record.data.title, 'title');
-    } else if (record.type === 'subagent/descriptor' && isNonEmptyString(record.data?.label)) {
-      applyRawTitle(sessionId, record.data.label, 'descriptor');
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      turns.set(session, turnNumber(event));
+    } else if (event.type === 'session/title' && isNonEmptyString(event.data.title)) {
+      applyRawTitle(sessionId, event.data.title, 'title');
+    } else if (event.type === 'subagent/descriptor' && isNonEmptyString(event.data.label)) {
+      applyRawTitle(sessionId, event.data.label, 'descriptor');
     }
   });
 
-  const offDisposed = ctx.on('session/disposed', (session: unknown) => {
-    const id = eventSessionId(session);
-    if (!id) return;
-    turns.delete(session as SessionLike);
+  const offDisposed = ctx.on('session/disposed', (session) => {
+    const id = session.id;
+    turns.delete(session);
     rawTitles.delete(id);
     clearCold(id);
     forget(id);
@@ -543,17 +533,18 @@ export function installSessionTitleSync(
   });
 
   return {
-    async remember(siteId, sessionId, purpose, accountId) {
-      if (disposed) return sessionId;
+    async remember(siteId, sessionId, purpose, accountId, signal) {
+      if (disposed || signal?.aborted) return sessionId;
       clearCold(sessionId);
       // Resolve a restored child's own descriptor before pinning its first billing ID.
       const session = getSession(sessionId);
-      if (session?.header?.origin === 'subagent') {
+      if (purpose !== 'auto-review' && session?.header.origin === 'subagent') {
         const epoch = options.runtimes.get(siteId)?.identityEpoch;
         const raw = ensureRaw(sessionId, session);
-        if (raw.title === undefined) await raw.hydration;
+        if (raw.title === undefined) await raceAbort(raw.hydration, signal);
         if (
           disposed ||
+          signal?.aborted ||
           getSession(sessionId) !== session ||
           rawTitles.get(sessionId) !== raw ||
           options.runtimes.get(siteId)?.identityEpoch !== epoch
@@ -575,6 +566,13 @@ export function installSessionTitleSync(
           if (!turns.has(session)) {
             const last = events.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end');
             turns.set(session, turnNumber(last));
+          }
+          // Seed child/root title state from the same log read so remember() needs no second read.
+          const raw = titleState(sessionId);
+          if (raw.source === undefined) {
+            raw.hydration ??= Promise.resolve();
+            const found = titleFromEvents(events);
+            if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
           }
         } catch {
           return undefined;

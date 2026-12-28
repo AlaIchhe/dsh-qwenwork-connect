@@ -10,7 +10,7 @@ import type { SiteStatusResponse } from '../../shared/contracts.js';
 import { SITE_CN, type SiteId, siteIdOfProvider } from '../../shared/sites.js';
 import { quotaView } from '../display.js';
 import { useAbortableActions } from '../hooks.js';
-import { formatNumber, getClientTranslator, siteLabel, type TranslateFn } from '../i18n.js';
+import { defaultTranslate, formatNumber, siteLabel, type TranslateFn } from '../i18n.js';
 import { fetchSiteStatus, useSiteStatus } from '../store.js';
 import { QuotaBar } from './QuotaBar.js';
 
@@ -21,13 +21,14 @@ interface ModelSelectionProjection {
 
 export interface ComposerCreditsProps extends DshComposerSlotProps {
   readonly t?: TranslateFn;
+  /** Provided by DSH's `ui-session` standard props on session-scoped slots (`conversation.input.right`). */
   readonly useProjection: (key: 'modelSelection') => ModelSelectionProjection | undefined;
   readonly onOpenSettings?: () => void;
   readonly initialState?: SiteStatusResponse | null;
 }
 
 export function ComposerCredits(props: ComposerCreditsProps) {
-  const { t = getClientTranslator(), useProjection, onOpenSettings, initialState } = props;
+  const { t = defaultTranslate, useProjection, onOpenSettings, initialState } = props;
   const actions = useAbortableActions();
   const projection = useProjection('modelSelection');
   const provider = (projection?.next ?? projection?.lastUsed)?.provider;

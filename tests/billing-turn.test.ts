@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { Session } from '@deepseek-ai/dsh-session';
+import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol';
 import { attributeTurn, readTurnBilling, SiteRuntime } from 'dsh-qwenwork-connect';
 import {
   type BillingLedger,
@@ -10,7 +12,7 @@ import {
   siteOf,
 } from 'dsh-qwenwork-connect/core';
 import { checkTurnCredit } from '../scripts/check-turn-credit.ts';
-import type { HostContext, SessionLike } from '../src/host/dsh-services.ts';
+import type { HostContext } from '../src/host/dsh-services.ts';
 import { installSessionTitleSync } from '../src/host/session-title-sync.ts';
 import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
@@ -624,7 +626,7 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
       data: { turn: 2, message: { source: { provider: 'antigravity', model: 'gemini' } } },
     },
   ];
-  const rootSession: SessionLike = {
+  const rootSession = {
     id: 'root-1',
     inheritedEventCount: 0,
     header: { id: 'root-1', origin: 'user' },
@@ -635,15 +637,15 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
       readCalls += 1;
       return events.slice(from);
     },
-  };
-  const subSession: SessionLike = {
+  } as unknown as Session;
+  const subSession = {
     id: 'sub-1',
     inheritedEventCount: 0,
     seq: 0,
     readEvents: async () => [],
     header: { id: 'sub-1', origin: 'subagent', parentSession: 'root-1' },
-  };
-  const sessions = new Map<string, SessionLike>([
+  } as unknown as Session;
+  const sessions = new Map<string, Session>([
     ['root-1', rootSession],
     ['sub-1', subSession],
   ]);
@@ -890,7 +892,11 @@ test('routes /billing/turn stays silent when billing.perTurn is disabled', async
         res.writableEnded = true;
       },
     });
-    await handler(req as never, res as never, { principal: { kind: 'owner' } });
+    await handler(
+      req as never,
+      res as never,
+      { principal: { kind: 'owner' } } as unknown as PeerScope,
+    );
     const payload = JSON.parse(body) as { error?: { code?: string; retryable?: boolean } };
     assert.equal(payload.error?.code, 'NOT_BILLED');
     assert.equal(payload.error?.retryable, false);

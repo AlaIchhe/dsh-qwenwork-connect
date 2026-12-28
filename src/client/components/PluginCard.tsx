@@ -20,7 +20,7 @@ import {
 } from '../../shared/contracts.js';
 import { SITE_CN, SITE_IDS, type SiteId } from '../../shared/sites.js';
 import { useAbortableActions } from '../hooks.js';
-import { getClientTranslator, siteLabel, type TranslateFn } from '../i18n.js';
+import { defaultTranslate, siteLabel, type TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
 import { fetchSiteStatus, patchSiteStatus, useSiteStatus } from '../store.js';
 import { AccountSection } from './AccountSection.js';
@@ -99,7 +99,7 @@ export type PluginCardProps = DshSettingsPageProps & {
 };
 
 export function PluginCard(props: PluginCardProps) {
-  const t = props.t ?? getClientTranslator();
+  const t = props.t ?? defaultTranslate;
   const [tab, setTab] = useState<Tab>('account');
   const [activeSite, setActiveSite] = useState<SiteId>(props.initialSite ?? SITE_CN);
   const writable = 'form' in props ? (props.form?.state.writable ?? true) : true;

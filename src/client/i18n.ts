@@ -125,22 +125,13 @@ export const zh: Record<string, string> = {
   tabModels: '模型',
   tabAdvanced: '高级设置',
   confirmLogout: '确认退出',
-  confirm: '确认',
-  close: '关闭',
-  dismiss: '关闭',
   retry: '重试',
   openSettings: '设置',
   noModels: '暂无可用模型',
   noMatches: '未找到匹配的模型',
   searchModels: '搜索模型…',
-  showSecret: '显示',
-  hideSecret: '隐藏',
   clear: '清空',
-  enabledLabel: '已启用',
   enabledOnlyLabel: '仅看已启用',
-  matchedLabel: '匹配',
-  disabledLabel: '已禁用',
-  staleLabel: '数据可能已过期',
 };
 
 export const en: Record<string, string> = {
@@ -268,25 +259,16 @@ export const en: Record<string, string> = {
   tabModels: 'Models',
   tabAdvanced: 'Advanced',
   confirmLogout: 'Confirm sign out',
-  confirm: 'Confirm',
-  close: 'Close',
-  dismiss: 'Dismiss',
   retry: 'Retry',
   openSettings: 'Settings',
   noModels: 'No models available',
   noMatches: 'No matching models',
   searchModels: 'Search models…',
-  showSecret: 'Show',
-  hideSecret: 'Hide',
   clear: 'Clear',
-  enabledLabel: 'Enabled',
   enabledOnlyLabel: 'Enabled only',
-  matchedLabel: 'Matched',
-  disabledLabel: 'Disabled',
-  staleLabel: 'Stale',
 };
 
-const fallbackTranslate: TranslateFn = (key, params) => {
+export const defaultTranslate: TranslateFn = (key, params) => {
   let text = zh[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
@@ -296,36 +278,11 @@ const fallbackTranslate: TranslateFn = (key, params) => {
   return text;
 };
 
-let activeTranslator: TranslateFn | null = null;
-
-export function setClientTranslator(translator: TranslateFn | null): void {
-  activeTranslator = translator;
-}
-
-export function getClientTranslator(): TranslateFn {
-  return activeTranslator ?? fallbackTranslate;
-}
-
+/** Only override `dsh-provider-ui` built-in messages where plugin copy differs. */
 export function buildUiMessages(t: TranslateFn): Partial<UiMessages> {
   return {
-    showSecret: t('showSecret'),
-    hideSecret: t('hideSecret'),
-    confirm: t('confirm'),
-    close: t('close'),
-    dismiss: t('dismiss'),
-    refresh: t('refresh'),
-    refreshing: t('refreshing'),
-    retry: t('retry'),
-    settings: t('openSettings'),
     searchModels: t('searchModels'),
-    noModels: t('noModels'),
     noMatches: t('noMatches'),
-    clear: t('clear'),
-    enabled: t('enabledLabel'),
-    enabledOnly: t('enabledOnlyLabel'),
-    matched: t('matchedLabel'),
-    disabled: t('disabledLabel'),
-    stale: t('staleLabel'),
     unavailable: t('creditsDegraded'),
   };
 }

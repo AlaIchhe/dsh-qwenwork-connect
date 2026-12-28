@@ -3,7 +3,6 @@
  * Core and CLI use the pure `src/runtime/config.ts` helpers directly.
  */
 
-import type { Dict, Volatile } from '@deepseek-ai/cosmokit';
 import z from '@deepseek-ai/schemastery';
 import {
   defaultSettingsSnapshot,
@@ -18,9 +17,6 @@ import type { PluginSettingsSnapshot } from '../shared/contracts.js';
 
 export type { ResolvedPluginConfig };
 export { defaultSettingsSnapshot, nextSettingsRawConfig, SETTINGS_BOUNDS, validateSettingsPatch };
-
-export type ConfigFieldDict = Dict<unknown>;
-export type ConfigVolatile<T> = Volatile<T>;
 
 function unwrapRef<T>(field: unknown): T | undefined {
   if (

@@ -226,13 +226,13 @@ test('JSON requests preserve global settings, bodyless POST and error hints', as
   await assert.rejects(ping, /unreachable/);
 });
 
-test('buildUiMessages populates v1.3.0 UI message keys cleanly', () => {
+test('buildUiMessages overrides only plugin-specific UI message keys', () => {
   const messages = buildUiMessages((key: string) => zh[key] ?? key);
-  assert.equal(messages.retry, '重试');
-  assert.equal(messages.dismiss, '关闭');
-  assert.equal(messages.settings, '设置');
-  assert.equal(messages.enabledOnly, '仅看已启用');
-  assert.equal(messages.matched, '匹配');
+  assert.deepEqual(messages, {
+    searchModels: '搜索模型…',
+    noMatches: '未找到匹配的模型',
+    unavailable: '积分暂不可用',
+  });
 });
 
 test('quota handles real totals, observed peaks, missing numbers and bounds consistently', () => {

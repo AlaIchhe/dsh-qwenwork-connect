@@ -1,5 +1,5 @@
 /**
- * DSH Host plugin entry point for dsh-qwenwork-connect (0.3 / 0.4).
+ * DSH Host plugin entry point for dsh-qwenwork-connect (DSH 0.4.0-rc.1).
  *
  * Registers:
  * - Per-site SiteRuntime instances (cn & intl, MaaS + chat-modes-v2)
@@ -10,19 +10,14 @@
  * - Session-projection-backed stall guard
  */
 
-import type { LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
+import type { DirectoryRegistrationHandle, LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
 import { SiteRuntime } from '../runtime/site-runtime.js';
 import { PLUGIN_CORDIS_NAME } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
 import { QwenWorkLlmAdapter } from './adapter.js';
 import { Config, readPluginConfig, unwrapVolatileConfig } from './config.js';
 import { DshCredentialStore } from './dsh-credential-store.js';
-import type {
-  HostContext,
-  OptionalAttachmentsService,
-  OptionalCredentialsService,
-  OptionalFsService,
-} from './dsh-services.js';
+import type { HostContext } from './dsh-services.js';
 import { registerPluginRoutes } from './routes.js';
 import { installSessionTitleSync } from './session-title-sync.js';
 import { installStallGuard } from './stall-guard.js';
@@ -37,18 +32,15 @@ export function apply(ctx: HostContext, config?: unknown): void {
   const initialConfig = readPluginConfig(config);
   const readPlainConfig = () => unwrapVolatileConfig(config);
 
-  const credentialStore = new DshCredentialStore(() =>
-    ctx.get<OptionalCredentialsService>('credentials'),
-  );
+  const credentialStore = new DshCredentialStore(() => ctx.get('credentials'));
   const tracer = new DebugTracer(() => readPluginConfig(config).debugTrace);
 
-  let directoryHandle: { replace?: (entries: readonly LlmConfigurableProvider[]) => void } | null =
-    null;
+  let directoryHandle: DirectoryRegistrationHandle | null = null;
   const directoryEntries: LlmConfigurableProvider[] = [];
 
   const publishModelsChanged = (siteId?: SiteId) => {
     try {
-      directoryHandle?.replace?.(directoryEntries);
+      directoryHandle?.replace(directoryEntries);
       if (siteId !== undefined) {
         const provider = runtimes.get(siteId)?.site.provider;
         if (provider !== undefined) {
@@ -61,8 +53,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
   };
 
   const settingsNs = ctx.fiber?.entry?.options?.id ?? name;
-  let skipInitialCredentialsReady =
-    ctx.get<OptionalCredentialsService>('credentials') !== undefined;
+  let skipInitialCredentialsReady = ctx.get('credentials') !== undefined;
 
   const runtimes = new Map<SiteId, SiteRuntime>();
   for (const siteId of initialConfig.enabledSites) {
@@ -112,17 +103,15 @@ export function apply(ctx: HostContext, config?: unknown): void {
     try {
       const adapter = new QwenWorkLlmAdapter({
         runtimes,
-        getAttachments: () => ctx.get<OptionalAttachmentsService>('attachments'),
-        getFs: () => ctx.get<OptionalFsService>('fs'),
+        getAttachments: () => ctx.get('attachments'),
+        getFs: () => ctx.get('fs'),
         tracer,
         onSessionUsed: sessionTitleSync.remember,
         getActiveTurn: sessionTitleSync.activeTurn,
       });
 
       const releaseAdapter = ctx.llm.registerAdapter(providers, adapter);
-      let releaseDirectory: (() => void) & {
-        replace?: (entries: readonly LlmConfigurableProvider[]) => void;
-      };
+      let releaseDirectory: DirectoryRegistrationHandle;
       try {
         releaseDirectory = ctx.llm.registerConfigurableProviders(directoryEntries);
       } catch (error) {
@@ -133,7 +122,7 @@ export function apply(ctx: HostContext, config?: unknown): void {
       directoryHandle = releaseDirectory;
       // DSH captures the retry policy on route registration. Loader commits
       // all volatile refs before notifying this fiber; keep the same adapter.
-      ctx.on('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
+      ctx.on('loader/volatile-update', (paths) => {
         if (paths.some(([key]) => key === 'retry')) releaseAdapter.replace(providers);
         if (paths.some(([key]) => key === 'pacing' || key === 'webSearch')) {
           for (const runtime of runtimes.values()) runtime.reconfigureScheduling();

@@ -5,6 +5,12 @@
  */
 
 import crypto from 'node:crypto';
+import type {
+  AttachmentStore,
+  ImageAttachmentRef,
+  ImageRequestTarget,
+} from '@deepseek-ai/dsh-attachment';
+import type { FileSystem } from '@deepseek-ai/dsh-fs';
 import {
   attributionHeaders,
   type GenerateOptions,
@@ -53,12 +59,6 @@ import {
   type SubtaskRouteEntry,
 } from '../shared/catalog.js';
 import { type SiteId, siteIdOfProvider } from '../shared/sites.js';
-import type {
-  ImageAttachmentRef,
-  ImageRequestTarget,
-  OptionalAttachmentsService,
-  OptionalFsService,
-} from './dsh-services.js';
 import {
   buildImageRequestTarget,
   createImageRequestPricing,
@@ -123,8 +123,8 @@ function modelInfo(
 
 export interface QwenWorkAdapterOptions {
   readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
-  readonly getAttachments?: () => OptionalAttachmentsService | undefined;
-  readonly getFs?: () => OptionalFsService | undefined;
+  readonly getAttachments?: () => AttachmentStore | undefined;
+  readonly getFs?: () => FileSystem | undefined;
   readonly tracer?: DebugTracer;
   /**
    * Notify the host that this DSH session uses a QwenWork site and return the
@@ -135,14 +135,15 @@ export interface QwenWorkAdapterOptions {
     sessionId: string,
     purpose?: string,
     accountId?: string,
+    signal?: AbortSignal,
   ) => Promise<string>;
   readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
 
 export class QwenWorkLlmAdapter extends LlmAdapter {
   private readonly runtimes: ReadonlyMap<SiteId, SiteRuntime>;
-  private readonly getAttachments?: () => OptionalAttachmentsService | undefined;
-  private readonly getFs?: () => OptionalFsService | undefined;
+  private readonly getAttachments?: () => AttachmentStore | undefined;
+  private readonly getFs?: () => FileSystem | undefined;
   private readonly tracer?: DebugTracer;
   private readonly onSessionUsed: QwenWorkAdapterOptions['onSessionUsed'];
   private readonly getActiveTurn: QwenWorkAdapterOptions['getActiveTurn'];
@@ -451,6 +452,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
             sessionId,
             options.purpose,
             activeAccountId,
+            options.signal,
           )) ?? sessionId)
         : sessionId;
       checkAbort(options.signal);

@@ -8,7 +8,9 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type { CredentialKey, CredentialRecord } from '@deepseek-ai/dsh-credentials';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol';
 import {
   createPluginRoutesHandler,
   DshCredentialStore,
@@ -41,7 +43,7 @@ import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = fileURLToPath(new URL('../dist/cli/login.mjs', import.meta.url));
-const OWNER = { principal: { kind: 'owner' } };
+const OWNER = { principal: { kind: 'owner' } } as unknown as PeerScope;
 
 function makeCredential(opts: {
   readonly userId: string;
@@ -82,25 +84,23 @@ function makeCredential(opts: {
 }
 
 function createFakeDshCredentials() {
-  const records = new Map<string, { kind: string; payload?: unknown }>();
+  const records = new Map<string, CredentialRecord>();
   return {
     records,
     service: {
-      async readRecord(key: string) {
+      async readRecord(key: CredentialKey) {
         return records.get(key);
       },
       async modifyRecord(
-        key: string,
-        mutate: (
-          current: { kind: string; payload?: unknown } | undefined,
-        ) => Promise<{ kind: string; payload?: unknown } | undefined>,
+        key: CredentialKey,
+        mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
       ) {
         const current = records.get(key);
         const next = await mutate(current);
         if (next !== undefined) records.set(key, next);
         return records.get(key);
       },
-      async deleteRecord(key: string) {
+      async deleteRecord(key: CredentialKey) {
         records.delete(key);
       },
     },

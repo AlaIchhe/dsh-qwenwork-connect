@@ -15,7 +15,7 @@ import {
 import type { TurnBillingResponse } from '../../shared/contracts.js';
 import { type SiteId, siteIdOfProvider } from '../../shared/sites.js';
 import { useBillingPerTurn, useTurnBilling } from '../billing-store.js';
-import { formatNumber, getClientTranslator, type TranslateFn } from '../i18n.js';
+import { defaultTranslate, formatNumber, type TranslateFn } from '../i18n.js';
 
 export type TurnBillingBadgeProps = DshTurnTailSlotProps & {
   readonly t?: TranslateFn;
@@ -83,7 +83,7 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
 }
 
 export function TurnBillingBadge(props: TurnBillingBadgeProps) {
-  const t = props.t ?? getClientTranslator();
+  const t = props.t ?? defaultTranslate;
   const { sessionId } = props;
   const { turn } = props.turn;
   const startedAt = eventTime(props.turn.start);

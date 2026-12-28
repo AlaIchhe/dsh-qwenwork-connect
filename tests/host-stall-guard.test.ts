@@ -25,7 +25,7 @@ function guardHarness() {
   const config = { enabled: true, maxContinues: 1 };
   const agent = {
     session: {},
-    inbox: {} as { nextTurn?: unknown[]; nextStep?: unknown[] },
+    inbox: { nextTurn: [] as unknown[], nextStep: [] as unknown[] },
     steer: (message: unknown) => {
       messages.push(message as { source: { kind: string } });
     },
@@ -144,9 +144,15 @@ test('stall guard ignores stale, stopped, interrupted, pending, or unrelated wor
   start();
   h.stop(turn, AbortSignal.abort());
 
-  for (const type of ['turn/abort', 'turn/error', 'turn/end', 'assistant/attempt', 'step/start']) {
+  for (const [type, extra] of [
+    ['turn/end', { reason: { kind: 'aborted' } }],
+    ['turn/end', { reason: { kind: 'error' } }],
+    ['turn/end', { reason: { kind: 'completed' } }],
+    ['assistant/attempt', {}],
+    ['step/start', {}],
+  ] as const) {
     start();
-    h.event(type, { turn });
+    h.event(type, { turn, ...extra });
     h.stop(turn);
   }
 
@@ -156,10 +162,10 @@ test('stall guard ignores stale, stopped, interrupted, pending, or unrelated wor
 
   for (const key of ['nextTurn', 'nextStep'] as const) {
     start();
-    h.agent.inbox = { [key]: [{}] };
+    h.agent.inbox = { nextTurn: [], nextStep: [], [key]: [{}] };
     h.stop(turn);
   }
-  h.agent.inbox = {};
+  h.agent.inbox = { nextTurn: [], nextStep: [] };
 
   const cases: ReadonlyArray<readonly [string, string, boolean]> = [
     ['other', '我将检查配置。', false],

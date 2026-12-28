@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay, setImmediate as flush } from 'node:timers/promises';
+import type { CredentialRecord } from '@deepseek-ai/dsh-credentials';
 import {
   createQwenWorkWebSearchProvider,
   DshCredentialStore,
@@ -51,7 +52,7 @@ async function fixture(
     beforeMint?: (session?: string) => Promise<void>;
   } = {},
 ) {
-  let record: { kind: string; payload?: unknown } | undefined;
+  let record: CredentialRecord | undefined;
   const store = new DshCredentialStore(() => ({
     async readRecord() {
       await options.beforeRead?.();
@@ -491,7 +492,7 @@ test('maxRetries: 0 skips 429 retry while still recording shared cooldown', asyn
 
 test('search 429 cooldown on account A does not block LLM streaming on account A', async (t) => {
   let llmRequests = 0;
-  let record: { kind: string; payload?: unknown } | undefined;
+  let record: CredentialRecord | undefined;
   const store = new DshCredentialStore(() => ({
     async readRecord() {
       return record;

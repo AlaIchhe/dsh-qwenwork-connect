@@ -4,19 +4,14 @@
  */
 
 import { HarnessError } from '@deepseek-ai/dsh-llm';
+import type { WebSearchProvider, WebSearchRequest, WebSearchResult } from '@deepseek-ai/dsh-web';
 import { redactSecrets } from '../protocol/errors.js';
 import type { AccountRuntime } from '../runtime/account-runtime.js';
 import type { SiteRuntime } from '../runtime/site-runtime.js';
 import { searchPreflight } from '../runtime/web-search-executor.js';
+import type { LoggerLike } from '../shared/logger.js';
 import { type SiteId, siteIdOfProvider } from '../shared/sites.js';
-import type {
-  HostContext,
-  LoggerLike,
-  OptionalWebRuntime,
-  OptionalWebSearchProvider,
-  OptionalWebSearchRequest,
-  OptionalWebSearchResult,
-} from './dsh-services.js';
+import type { HostContext } from './dsh-services.js';
 
 export const QWENWORK_WEB_SEARCH_PROVIDER_ID = 'qwenwork-web-search';
 
@@ -64,7 +59,7 @@ async function resolveSearchTarget(
 
 export function createQwenWorkWebSearchProvider(
   runtimes: ReadonlyMap<SiteId, SiteRuntime>,
-): OptionalWebSearchProvider {
+): WebSearchProvider {
   return {
     id: QWENWORK_WEB_SEARCH_PROVIDER_ID,
     title: 'QwenWork Web Search',
@@ -78,10 +73,7 @@ export function createQwenWorkWebSearchProvider(
     async ready(llmProvider: string | undefined): Promise<boolean> {
       return (await resolveSearchTarget(runtimes, llmProvider)) !== undefined;
     },
-    async search(
-      request: OptionalWebSearchRequest,
-      signal?: AbortSignal,
-    ): Promise<OptionalWebSearchResult> {
+    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       try {
         signal?.throwIfAborted();
         // Both sites share the plugin's webSearch configuration. Start the clock
@@ -141,10 +133,8 @@ export function registerQwenWorkWebSearch(
   runtimes: ReadonlyMap<SiteId, SiteRuntime>,
   logger?: LoggerLike,
 ): void {
-  const web = webCtx.get<OptionalWebRuntime>('web');
-  if (web === undefined) return;
   try {
-    const dispose = web.registerSearchProvider(createQwenWorkWebSearchProvider(runtimes));
+    const dispose = webCtx.web.registerSearchProvider(createQwenWorkWebSearchProvider(runtimes));
     webCtx.effect(() => dispose, 'dsh-qwenwork-connect: web search provider');
   } catch (error) {
     logger?.warn?.('dsh-qwenwork-connect: web search provider registration failed', error);

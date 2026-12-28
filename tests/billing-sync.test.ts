@@ -480,8 +480,20 @@ test('adapter bills subagents by parent + title while prompt caches keep their r
     throw new Error(`unexpected fetch: ${target}`);
   };
   const parentTitle = '检查dsh仓库分支差异与合并';
-  const root = { id: 'root', header: { id: 'root' } };
-  const otherRoot = { id: 'other-root', header: { id: 'other-root' } };
+  const root = {
+    id: 'root',
+    header: { id: 'root' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => [],
+  };
+  const otherRoot = {
+    id: 'other-root',
+    header: { id: 'other-root' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => [],
+  };
   const child = (id: string, parentSession: string, label: string) => ({
     id,
     header: { id, origin: 'subagent', parentSession },
@@ -645,7 +657,13 @@ test('old title events after logout cannot send fallback text to a replacement a
       return new Response(null, { status: 204 });
     },
   });
-  const session = { id: 's', header: { id: 's' } };
+  const session = {
+    id: 's',
+    header: { id: 's' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => [],
+  };
   let notify: (session: unknown, event: unknown) => void = () => {};
   const ctx = {
     get: (name: string) => (name === 'sessions' ? { get: () => session } : undefined),
@@ -685,7 +703,13 @@ test('session title sync follows title events for the active site', async () => 
   const listeners = new Map<string, (session: unknown, event: unknown) => void>();
   const title = { value: '初始标题' };
   const synced: Array<[string, string]> = [];
-  const session = { id: 's-1' };
+  const session = {
+    id: 's-1',
+    header: { id: 's-1' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => [],
+  };
   const ctx = {
     get(service: string) {
       if (service === 'sessions')

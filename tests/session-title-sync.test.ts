@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { HostContext, SessionLikeEvent } from '../src/host/dsh-services.ts';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { HostContext } from '../src/host/dsh-services.ts';
 import {
   installSessionTitleSync,
   type SessionTitleSyncHandle,
@@ -63,11 +64,13 @@ function harness(options: {
   };
 }
 
-const descriptor = (label: string): SessionLikeEvent => ({
+type TestSessionEvent = { readonly type: string; readonly data?: Record<string, unknown> };
+
+const descriptor = (label: string): TestSessionEvent => ({
   type: 'subagent/descriptor',
   data: { version: 3, mode: 'continuable', provider: 'spawn', label },
 });
-const explicit = (title: string): SessionLikeEvent => ({ type: 'session/title', data: { title } });
+const explicit = (title: string): TestSessionEvent => ({ type: 'session/title', data: { title } });
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 test('live turn boundaries override a pending restore; closed, missing and malformed turns are ungrouped', async () => {
@@ -125,7 +128,7 @@ test('built-in review does not replace the main binding and stale account events
 const childSession = (
   id: string,
   parentSession: string,
-  events: readonly SessionLikeEvent[] | (() => readonly SessionLikeEvent[]),
+  events: readonly TestSessionEvent[] | (() => readonly TestSessionEvent[]),
 ) => ({
   id,
   header: { id, origin: 'subagent', parentSession, agentPreset: 'standard' },
@@ -434,12 +437,12 @@ test('concurrent first calls share one read and the same grouped child ID', asyn
 
 test('an explicit title arriving during async hydration wins and late descriptors are ignored', async () => {
   const root = { id: 'root', header: { id: 'root' } };
-  let resolveEvents: ((events: readonly SessionLikeEvent[]) => void) | undefined;
+  let resolveEvents: ((events: readonly TestSessionEvent[]) => void) | undefined;
   const child = {
     id: 'child-race',
     header: { id: 'child-race', origin: 'subagent', parentSession: 'root' },
     readEvents: () =>
-      new Promise<readonly SessionLikeEvent[]>((resolve) => {
+      new Promise<readonly TestSessionEvent[]>((resolve) => {
         resolveEvents = resolve;
       }),
   };
@@ -495,12 +498,12 @@ test('a child first seen before its metadata keeps syncing titles to the already
 
 test('dispose cancels pending hydration and log read failures warn only once', async () => {
   const root = { id: 'root', header: { id: 'root' } };
-  let resolveEvents: ((events: readonly SessionLikeEvent[]) => void) | undefined;
+  let resolveEvents: ((events: readonly TestSessionEvent[]) => void) | undefined;
   const pending = {
     id: 'pending-child',
     header: { id: 'pending-child', origin: 'subagent', parentSession: 'root' },
     readEvents: () =>
-      new Promise<readonly SessionLikeEvent[]>((resolve) => {
+      new Promise<readonly TestSessionEvent[]>((resolve) => {
         resolveEvents = resolve;
       }),
   };
@@ -539,4 +542,86 @@ test('dispose cancels pending hydration and log read failures warn only once', a
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0]?.[0], 'dsh-qwenwork-connect: 读取子智能体会话标题失败');
   second.handle.dispose();
+});
+
+test('aborted remember skips binding/sync, auto-review skips hydration, activeTurn reuses one read, and untitled root skips readEvents', async () => {
+  let rootReads = 0;
+  const root = {
+    id: 'root',
+    header: { id: 'root' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => {
+      rootReads += 1;
+      return [] as readonly SessionEvent[];
+    },
+  };
+  let resolvePending: ((events: readonly TestSessionEvent[]) => void) | undefined;
+  const abortChild = {
+    id: 'abort-child',
+    header: { id: 'abort-child', origin: 'subagent', parentSession: 'root' },
+    inheritedEventCount: 0,
+    seq: 1,
+    readEvents: () =>
+      new Promise<readonly TestSessionEvent[]>((resolve) => {
+        resolvePending = resolve;
+      }),
+  };
+  let reviewReads = 0;
+  const reviewChild = {
+    id: 'review-child',
+    header: { id: 'review-child', origin: 'subagent', parentSession: 'root' },
+    inheritedEventCount: 0,
+    seq: 0,
+    readEvents: async () => {
+      reviewReads += 1;
+      return [descriptor('ignored')];
+    },
+  };
+  let sharedReads = 0;
+  const sharedChild = {
+    id: 'shared-child',
+    header: { id: 'shared-child', origin: 'subagent', parentSession: 'root' },
+    inheritedEventCount: 0,
+    seq: 2,
+    readEvents: async () => {
+      sharedReads += 1;
+      return [descriptor('分析日志'), { type: 'turn/start', data: { turn: 3 } }];
+    },
+  };
+  const { handle, synced } = harness({
+    sessions: {
+      root,
+      'abort-child': abortChild,
+      'review-child': reviewChild,
+      'shared-child': sharedChild,
+    },
+    title: () => undefined,
+  });
+
+  // Untitled root with active sessionTitle service does not readEvents.
+  await handle.remember('cn', 'root');
+  assert.equal(rootReads, 0);
+
+  // Aborting while waiting on readEvents returns immediately and does not bind or sync.
+  const ac = new AbortController();
+  const abortedCall = handle.remember('cn', 'abort-child', undefined, undefined, ac.signal);
+  ac.abort();
+  assert.equal(await abortedCall, 'abort-child');
+  resolvePending?.([descriptor('已取消的任务')]);
+  await flush();
+  assert.deepEqual(synced, []);
+
+  // auto-review on a subagent does not wait on or trigger readEvents hydration.
+  const reviewId = await handle.remember('cn', 'review-child', 'auto-review');
+  assert.notEqual(reviewId, 'review-child');
+  assert.equal(reviewReads, 0);
+
+  // activeTurn seeds title state from the same log read so remember does not read twice.
+  assert.equal(await handle.activeTurn('shared-child'), 3);
+  const sharedId = await handle.remember('cn', 'shared-child');
+  assert.equal(sharedReads, 1);
+  assert.notEqual(sharedId, 'shared-child');
+  assert.deepEqual(synced.at(-1), [sharedId, '分析日志']);
+  handle.dispose();
 });
