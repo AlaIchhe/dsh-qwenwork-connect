@@ -118,11 +118,7 @@ export function parseWalletsPayload(payload: unknown): WalletBreakdown {
 function readAccountContext(contextPayload: unknown) {
   const data = unwrapAdapterData(contextPayload, 'account.context');
   const userRec = isRecord(data.user) ? data.user : {};
-  const orgRec = isRecord(userRec.organization)
-    ? userRec.organization
-    : isRecord(userRec.biz)
-      ? userRec.biz
-      : null;
+  const orgRec = [userRec.organization, userRec.biz].find(isRecord) ?? null;
   const organizationId =
     asNonEmptyString(orgRec?.id ?? orgRec?.org_id ?? orgRec?.orgId) ??
     asNonEmptyString(userRec.organization_id ?? userRec.organizationId);
@@ -149,29 +145,19 @@ export function parseAccountContextPayload(
   const quotaRec = isRecord(data.quota) ? data.quota : {};
 
   const pid = asNonEmptyString(planRec.pid ?? planRec.id);
+  const planFlag = [planRec.is_personal_version, planRec.isPersonalVersion].find(
+    (value): value is boolean => typeof value === 'boolean',
+  );
   const isPersonalVersion =
-    typeof planRec.is_personal_version === 'boolean'
-      ? planRec.is_personal_version
-      : typeof planRec.isPersonalVersion === 'boolean'
-        ? planRec.isPersonalVersion
-        : pid !== null && ENTERPRISE_PLAN_IDS.has(pid)
-          ? false
-          : !isBiz;
+    planFlag ?? (pid !== null && ENTERPRISE_PLAN_IDS.has(pid) ? false : !isBiz);
 
   const total = asFiniteNumber(quotaRec.total);
   const used = asFiniteNumber(quotaRec.used);
   let remaining = asFiniteNumber(quotaRec.remaining);
 
-  if (remaining === null) {
-    const bucketTotal =
-      (wallets.dailyBalance ?? 0) + (wallets.monthlyBalance ?? 0) + (wallets.longtermBalance ?? 0);
-    if (
-      wallets.dailyBalance !== null ||
-      wallets.monthlyBalance !== null ||
-      wallets.longtermBalance !== null
-    ) {
-      remaining = bucketTotal;
-    }
+  const balances = [wallets.dailyBalance, wallets.monthlyBalance, wallets.longtermBalance] as const;
+  if (remaining === null && balances.some((value) => value !== null)) {
+    remaining = (balances[0] ?? 0) + (balances[1] ?? 0) + (balances[2] ?? 0);
   }
 
   let usedPercentage = asFiniteNumber(quotaRec.used_percentage ?? quotaRec.usedPercentage);
@@ -219,17 +205,10 @@ export async function fetchEnterpriseDataPolicy(
     `${ENTERPRISE_SETTINGS_PATH}?include=${encodeURIComponent(ENTERPRISE_DATA_SHARING_MODULE)}`,
   );
   const data = unwrapAdapterData(payload, 'account.enterpriseDataPolicy');
-  const mod = isRecord(data[ENTERPRISE_DATA_SHARING_MODULE])
-    ? data[ENTERPRISE_DATA_SHARING_MODULE]
-    : null;
-  const mode = parseDataPolicyMode(mod?.mode);
+  const mod = data[ENTERPRISE_DATA_SHARING_MODULE];
+  const mode = parseDataPolicyMode(isRecord(mod) ? mod.mode : undefined);
   if (mode === undefined) return null;
-  return {
-    mode,
-    modifiable: false,
-    userType: 'enterprise',
-    reason: 'team_managed',
-  };
+  return { mode, modifiable: false, userType: 'enterprise', reason: 'team_managed' };
 }
 
 export async function updateDataPolicySetting(
@@ -246,18 +225,13 @@ export async function updateDataPolicySetting(
   if (mode === undefined) {
     throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '数据共享设置响应缺少有效的 mode 字段。');
   }
-  return {
-    mode,
-    modifiable: true,
-    userType: 'personal',
-  };
+  return { mode, modifiable: true, userType: 'personal' };
 }
 
 export async function fetchAccountIdentity(
   options: AccountRequestOptions,
 ): Promise<AccountIdentitySnapshot> {
-  const contextPayload = await adapterGet(options, ACCOUNT_CONTEXT_PATH);
-  return parseAccountIdentityPayload(contextPayload);
+  return parseAccountIdentityPayload(await adapterGet(options, ACCOUNT_CONTEXT_PATH));
 }
 
 export async function fetchAccountOverview(

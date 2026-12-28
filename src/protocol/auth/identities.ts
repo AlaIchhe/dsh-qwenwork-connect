@@ -21,6 +21,10 @@ import {
 export const AUTH_IDENTITIES_PATH = '/api/v1/adapter/auth/identities';
 export const AUTH_SWITCH_PATH = '/api/v1/adapter/auth/switch';
 
+function firstNonEmpty(...values: unknown[]): string | null {
+  return values.map(asNonEmptyString).find((value) => value !== null) ?? null;
+}
+
 export function parseIdentitiesPayload(
   payload: unknown,
   currentCredential: StoredCredential,
@@ -77,10 +81,7 @@ export function parseIdentitiesPayload(
       userId: userId ?? '',
       username: asNonEmptyString(raw.username) ?? asNonEmptyString(raw.name) ?? userId ?? '',
       orgId,
-      orgName:
-        asNonEmptyString(raw.org_name) ??
-        asNonEmptyString(raw.orgName) ??
-        asNonEmptyString(raw.team_name),
+      orgName: firstNonEmpty(raw.org_name, raw.orgName, raw.team_name),
       teamId,
       teamName: asNonEmptyString(raw.team_name) ?? asNonEmptyString(raw.teamName),
       role: asNonEmptyString(raw.role),
@@ -183,24 +184,16 @@ export async function switchAuthIdentity(options: {
   const { expiresAt } = resolveTokenExpiries([data], claims.exp, now);
 
   const nextRefreshToken =
-    asNonEmptyString(data.refresh_token) ??
-    asNonEmptyString(data.refreshToken) ??
-    credential.refreshToken;
+    firstNonEmpty(data.refresh_token, data.refreshToken) ?? credential.refreshToken;
 
   const orgId =
     target.target === 'c'
       ? null
-      : (asNonEmptyString(identityRec?.org_id) ??
-        asNonEmptyString(claims.biz_org_id) ??
-        target.orgId ??
-        null);
+      : firstNonEmpty(identityRec?.org_id, claims.biz_org_id, target.orgId);
   const teamId =
     target.target === 'c'
       ? null
-      : (asNonEmptyString(identityRec?.team_id) ??
-        asNonEmptyString(claims.team_id) ??
-        target.teamId ??
-        null);
+      : firstNonEmpty(identityRec?.team_id, claims.team_id, target.teamId);
 
   return normalizeCredential(
     {

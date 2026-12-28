@@ -10,7 +10,6 @@ import type { FetchLike } from '../request.js';
 import { withRequestTimeout } from '../request-timeout.js';
 import {
   CREDENTIAL_SCHEMA_VERSION,
-  type CredentialStore,
   decodeJwtPayload,
   getOrCreateMachineId,
   normalizeCredential,
@@ -70,8 +69,9 @@ export interface DevicePollPayload {
 }
 
 function abortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  return new DOMException('login aborted', 'AbortError');
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : new DOMException('login aborted', 'AbortError');
 }
 
 export async function pollDeviceToken(options: {
@@ -195,15 +195,7 @@ export function credentialFromPollPayload(
       refreshTokenExpiresAt,
       loginDeviceId: params.machineId,
       loginMethod: 'device-flow',
-      user: {
-        id: payload.user_id ?? claims.user_id ?? claims.sub ?? null,
-        name: payload.user_name ?? claims.username ?? null,
-        username: claims.username ?? null,
-        email: claims.email ?? null,
-        organizationId: claims.biz_org_id ?? claims.org_id ?? null,
-        teamId: claims.team_id ?? null,
-        dataPolicyAgreed: true,
-      },
+      user: { id: payload.user_id, name: payload.user_name, dataPolicyAgreed: true },
     },
     params.siteId,
   );
@@ -261,35 +253,6 @@ export async function createDeviceLoginSession(options: {
       });
       return credentialFromPollPayload(payload, { siteId: options.siteId, machineId });
     },
-  };
-}
-
-export async function startDeviceLogin(options: {
-  readonly siteId: SiteId;
-  readonly store: CredentialStore;
-  readonly machineIdPath?: string;
-  readonly intervalMs?: number;
-  readonly timeoutMs?: number;
-  readonly fetchImpl?: FetchLike;
-  readonly base?: string;
-  readonly signal?: AbortSignal;
-  readonly onUrl?: (url: string) => void;
-}): Promise<{
-  readonly siteId: SiteId;
-  readonly url: string;
-  readonly machineId: string;
-  readonly credential: StoredCredential;
-}> {
-  const session = await createDeviceLoginSession(options);
-  options.onUrl?.(session.url);
-  const credential = await session.wait(options.signal);
-  await options.store.write(options.siteId, credential);
-
-  return {
-    siteId: session.siteId,
-    url: session.url,
-    machineId: session.machineId,
-    credential,
   };
 }
 

@@ -114,6 +114,15 @@ function filePathResolver({ attachments, fsService }: AttachmentContext) {
   };
 }
 
+function imageFallbackText(
+  block: ImageBlock,
+  resolveAccess: ReturnType<typeof imageAccessResolver>,
+): string {
+  return block.offloaded === true
+    ? offloadedImageText(block.attachment, resolveAccess(block.attachment))
+    : textOnlyImageText(block.attachment);
+}
+
 /** Synchronous request-image pricing for DSH TokenMeter; performs zero I/O. */
 export function createImageRequestPricing(params: AttachmentContext): LlmImageRequestPricing {
   const { isVl, budget } = params;
@@ -122,17 +131,8 @@ export function createImageRequestPricing(params: AttachmentContext): LlmImageRe
   return {
     priceImages(images: readonly ImageBlock[]): readonly LlmImageRequestPrice[] {
       return images.map((block) => {
-        if (block.offloaded === true) {
-          return {
-            visualTokens: 0,
-            text: offloadedImageText(block.attachment, resolveAccess(block.attachment)),
-          };
-        }
-        if (!isVl) {
-          return {
-            visualTokens: 0,
-            text: textOnlyImageText(block.attachment),
-          };
+        if (block.offloaded === true || !isVl) {
+          return { visualTokens: 0, text: imageFallbackText(block, resolveAccess) };
         }
         const target = buildImageRequestTarget(block.attachment, budget);
         return {
@@ -157,15 +157,11 @@ function byteLengthOf(version: RequestImageAttachment): number {
 }
 
 function collectRetainedImages(messages: readonly RequestMessage[]): ImageBlock[] {
-  const out: ImageBlock[] = [];
-  for (const message of messages) {
-    for (const block of message.content) {
-      if (block.type === 'image' && block.offloaded !== true) {
-        out.push(block);
-      }
-    }
-  }
-  return out;
+  return messages.flatMap((message) =>
+    message.content.filter(
+      (block): block is ImageBlock => block.type === 'image' && block.offloaded !== true,
+    ),
+  );
 }
 
 export async function serializeRequestMessages(
@@ -182,6 +178,8 @@ export async function serializeRequestMessages(
 
   const retainedRefs = collectRetainedImages(projected);
   const imageVersions = new Map<string, RequestImageAttachment>();
+  const buildParts = (content: readonly ContentBlock[]) =>
+    buildContentParts(content, { isVl, imageVersions, resolveImageAccess, resolveFilePath });
 
   if (retainedRefs.length > 0 && isVl) {
     if (attachments === undefined) {
@@ -245,11 +243,7 @@ export async function serializeRequestMessages(
         if (block.type === 'text') textParts.push(block.text);
         else if (block.type === 'reasoning') reasoningParts.push(block.text);
         else if (block.type === 'tool-call') {
-          toolCalls.push({
-            id: String(block.id),
-            name: block.name,
-            arguments: block.arguments,
-          });
+          toolCalls.push({ id: String(block.id), name: block.name, arguments: block.arguments });
         }
       }
       const text = textParts.join('');
@@ -271,12 +265,7 @@ export async function serializeRequestMessages(
     }
 
     if (message.role === 'tool') {
-      const parts = buildContentParts(message.content, {
-        isVl,
-        imageVersions,
-        resolveImageAccess,
-        resolveFilePath,
-      });
+      const parts = buildParts(message.content);
       out.push({
         role: 'tool',
         toolCallId: String(message.toolCallId),
@@ -287,12 +276,7 @@ export async function serializeRequestMessages(
     }
 
     // User message
-    const parts = buildContentParts(message.content, {
-      isVl,
-      imageVersions,
-      resolveImageAccess,
-      resolveFilePath,
-    });
+    const parts = buildParts(message.content);
     if (parts.length > 0) {
       out.push({ role: 'user', parts });
     }
@@ -321,13 +305,7 @@ function buildContentParts(
       });
     } else if (block.type === 'image') {
       if (!ctx.isVl || block.offloaded === true) {
-        parts.push({
-          type: 'text',
-          text:
-            block.offloaded === true
-              ? offloadedImageText(block.attachment, ctx.resolveImageAccess(block.attachment))
-              : textOnlyImageText(block.attachment),
-        });
+        parts.push({ type: 'text', text: imageFallbackText(block, ctx.resolveImageAccess) });
         continue;
       }
       const version = ctx.imageVersions.get(attachmentKey(block.attachment));
@@ -364,11 +342,7 @@ function joinTextBlocks(
     else if (block.type === 'file') {
       parts.push(fileHandleText(block.attachment, resolveFilePath(block.attachment)));
     } else if (block.type === 'image') {
-      parts.push(
-        block.offloaded === true
-          ? offloadedImageText(block.attachment, resolveImageAccess(block.attachment))
-          : textOnlyImageText(block.attachment),
-      );
+      parts.push(imageFallbackText(block, resolveImageAccess));
     }
   }
   return parts.join('');

@@ -25,15 +25,14 @@ async function resolveTargetForSite(
   signal?: AbortSignal,
 ): Promise<ResolvedSearchTarget | undefined> {
   signal?.throwIfAborted();
-  if (typeof runtime.captureActiveAccount === 'function') {
-    const account = await runtime.captureActiveAccount();
-    signal?.throwIfAborted();
-    if (account !== undefined && (await account.hasCredential())) {
-      return { runtime, account };
-    }
-    return undefined;
+  if (typeof runtime.captureActiveAccount !== 'function') {
+    return (await runtime.hasCredential()) ? { runtime } : undefined;
   }
-  return (await runtime.hasCredential()) ? { runtime } : undefined;
+  const account = await runtime.captureActiveAccount();
+  signal?.throwIfAborted();
+  return account !== undefined && (await account.hasCredential())
+    ? { runtime, account }
+    : undefined;
 }
 
 async function resolveSearchTarget(
@@ -42,13 +41,10 @@ async function resolveSearchTarget(
   signal?: AbortSignal,
 ): Promise<ResolvedSearchTarget | undefined> {
   const preferredSite = siteIdOfProvider(llmProvider);
-  if (preferredSite !== undefined) {
-    const preferred = runtimes.get(preferredSite);
-    if (preferred !== undefined) {
-      const target = await resolveTargetForSite(preferred, signal);
-      if (target !== undefined) return target;
-    }
-  }
+  const preferred = preferredSite === undefined ? undefined : runtimes.get(preferredSite);
+  const preferredTarget =
+    preferred === undefined ? undefined : await resolveTargetForSite(preferred, signal);
+  if (preferredTarget !== undefined) return preferredTarget;
   for (const runtime of runtimes.values()) {
     if (runtime.siteId === preferredSite) continue;
     const target = await resolveTargetForSite(runtime, signal);
@@ -67,12 +63,8 @@ export function createQwenWorkWebSearchProvider(
       en: 'Managed MaaS web search powered by your signed-in QwenWork account.',
       zh: '复用已登录千问办公账号的 MaaS 托管联网搜索服务。',
     },
-    available(): boolean {
-      return runtimes.size > 0;
-    },
-    async ready(llmProvider: string | undefined): Promise<boolean> {
-      return (await resolveSearchTarget(runtimes, llmProvider)) !== undefined;
-    },
+    available: () => runtimes.size > 0,
+    ready: async (llmProvider) => (await resolveSearchTarget(runtimes, llmProvider)) !== undefined,
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       try {
         signal?.throwIfAborted();
@@ -86,12 +78,11 @@ export function createQwenWorkWebSearchProvider(
             : await searchPreflight(deadline, signal, (stepSignal) =>
                 resolveSearchTarget(runtimes, request.llmProvider, stepSignal),
               );
-        if (target === undefined) {
+        if (target === undefined)
           throw new HarnessError(
             'QwenWork Web Search 需要先登录任一千问办公站点（国内版或国际版）。',
             'WEB_PROVIDER_CREDENTIAL_MISSING',
           );
-        }
         const response = await (target.account ?? target.runtime).runWebSearch({
           query: request.query,
           deadline,

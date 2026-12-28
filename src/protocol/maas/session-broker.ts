@@ -319,24 +319,21 @@ export class MaasSessionBroker {
       throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应格式无效。');
     }
 
-    const accessToken = asNonEmptyString(parsed.access_token);
-    const sessionId = asNonEmptyString(parsed.session_id);
-    const baseUrlRaw = asNonEmptyString(parsed.base_url);
-    if (accessToken === null) {
-      throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应缺少 access_token。');
-    }
-    if (sessionId === null) {
-      throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应缺少 session_id。');
-    }
+    const required = (value: string | null, field: string): string => {
+      if (value === null) {
+        throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, `MaaS 签发响应缺少 ${field}。`);
+      }
+      return value;
+    };
+    const accessToken = required(asNonEmptyString(parsed.access_token), 'access_token');
+    const sessionId = required(asNonEmptyString(parsed.session_id), 'session_id');
     if (sessionUuid && sessionUuid !== sessionId.toLowerCase()) {
       throw new QwenError(
         QwenErrorCode.MAAS_MINT_FAILED,
         'MaaS 签发响应返回的 session_id 与请求不一致。',
       );
     }
-    if (baseUrlRaw === null) {
-      throw new QwenError(QwenErrorCode.MAAS_MINT_FAILED, 'MaaS 签发响应缺少 base_url。');
-    }
+    const baseUrlRaw = required(asNonEmptyString(parsed.base_url), 'base_url');
 
     const expiresAtMs = asFiniteNumber(parsed.expires_at_ms) ?? 0;
     const ttlMs = asFiniteNumber(parsed.ttl_ms) ?? 0;

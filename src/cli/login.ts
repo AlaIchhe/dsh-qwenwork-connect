@@ -121,6 +121,11 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
     return found;
   };
 
+  const respond = (payload: unknown, text: () => void): void => {
+    if (jsonOutput) emitJson(payload);
+    else text();
+  };
+
   try {
     if (command === 'accounts') {
       const subcommand = positionals[0] ?? 'list';
@@ -166,11 +171,9 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
         }
         const targetId = await resolveSelectedAccountId(selector);
         const res = await runtime.activateAccount(targetId!);
-        if (jsonOutput) {
-          emitJson({ ok: true, siteId, activeAccountId: res.activeAccountId, credentialPath });
-        } else {
-          console.log(`已切换 ${site.label} 当前账号: ${res.activeAccountId}`);
-        }
+        respond({ ok: true, siteId, activeAccountId: res.activeAccountId, credentialPath }, () =>
+          console.log(`已切换 ${site.label} 当前账号: ${res.activeAccountId}`),
+        );
         return 0;
       }
 
@@ -183,21 +186,21 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
         }
         const targetId = await resolveSelectedAccountId(selector);
         const res = await runtime.renameAccount(targetId!, nextAlias);
-        if (jsonOutput) {
-          emitJson({
+        respond(
+          {
             ok: true,
             siteId,
             accountId: res.accountId,
             ...(res.alias !== undefined ? { alias: res.alias } : {}),
             credentialPath,
-          });
-        } else {
-          console.log(
-            res.alias
-              ? `已更新账号 ${res.accountId} 备注: ${res.alias}`
-              : `已清除账号 ${res.accountId} 备注`,
-          );
-        }
+          },
+          () =>
+            console.log(
+              res.alias
+                ? `已更新账号 ${res.accountId} 备注: ${res.alias}`
+                : `已清除账号 ${res.accountId} 备注`,
+            ),
+        );
         return 0;
       }
 
@@ -209,11 +212,9 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
         }
         const targetId = await resolveSelectedAccountId(selector);
         const res = await runtime.removeAccount(targetId!);
-        if (jsonOutput) {
-          emitJson({ ok: true, siteId, ...res, credentialPath });
-        } else {
-          console.log(`已移除账号 ${res.removedId}（${site.label}）`);
-        }
+        respond({ ok: true, siteId, ...res, credentialPath }, () =>
+          console.log(`已移除账号 ${res.removedId}（${site.label}）`),
+        );
         return 0;
       }
 
@@ -224,31 +225,29 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
     if (command === 'logout') {
       const targetId = await resolveSelectedAccountId(flags.account);
       const res = await runtime.removeAccount(targetId);
-      if (jsonOutput) {
-        emitJson({
+      respond(
+        {
           ok: true,
           siteId,
           removed: res.removed,
           ...(res.removedId !== null ? { removedId: res.removedId } : {}),
           ...(res.activeAccountId !== null ? { activeAccountId: res.activeAccountId } : {}),
           credentialPath,
-        });
-      } else {
-        console.log(
-          res.removed
-            ? `已退出账号 ${res.removedId}（${site.label}），凭据路径 ${credentialPath}`
-            : `当前未登录（${site.label}，凭据文件不存在）`,
-        );
-      }
+        },
+        () =>
+          console.log(
+            res.removed
+              ? `已退出账号 ${res.removedId}（${site.label}），凭据路径 ${credentialPath}`
+              : `当前未登录（${site.label}，凭据文件不存在）`,
+          ),
+      );
       return 0;
     }
 
     if (command === 'ping') {
       const targetId = await resolveSelectedAccountId(flags.account);
       const res = await runtime.ping(undefined, targetId);
-      if (jsonOutput) {
-        emitJson(res);
-      } else {
+      respond(res, () => {
         console.log(`站点: ${site.label}（${res.gateway}）`);
         if (res.accountId) console.log(`账号 ID: ${res.accountId}`);
         console.log(
@@ -257,7 +256,7 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
         console.log(
           `MaaS 会话: ${res.maasSessionReady ? `就绪 (${res.maasBaseUrl ?? '-'})` : '未就绪'}`,
         );
-      }
+      });
       return res.ok ? 0 : 1;
     }
 
@@ -271,11 +270,9 @@ async function main([command = 'login', ...args]: string[]): Promise<number> {
         return 1;
       }
       if (!selected) {
-        if (jsonOutput) {
-          emitJson({ status: 'signed-out', siteId, siteLabel: site.label, credentialPath });
-        } else {
-          console.log(`未登录（${site.label}，路径: ${credentialPath}）`);
-        }
+        respond({ status: 'signed-out', siteId, siteLabel: site.label, credentialPath }, () =>
+          console.log(`未登录（${site.label}，路径: ${credentialPath}）`),
+        );
         return 0;
       }
       const [overview, models] = await Promise.all([

@@ -103,9 +103,7 @@ export async function* assembleStream(
 
     if (event.kind === 'finish') {
       finishReason = event.reason;
-      if (event.replayState !== undefined) {
-        replayState = event.replayState;
-      }
+      if (event.replayState !== undefined) replayState = event.replayState;
       continue;
     }
 
@@ -190,9 +188,7 @@ export async function* assembleStream(
     throw new LlmError('QwenWork returned an empty response', EMPTY_RESPONSE_CODE, identity);
   }
 
-  if (latestUsage !== null) {
-    yield { type: 'usage', usage: latestUsage };
-  }
+  if (latestUsage !== null) yield { type: 'usage', usage: latestUsage };
 
   const finalReason: FinishReason =
     finishReason === 'tool-calls' || (toolBlocks.size > 0 && finishReason === 'stop')

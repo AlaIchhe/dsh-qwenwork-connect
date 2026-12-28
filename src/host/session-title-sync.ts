@@ -70,21 +70,14 @@ const isNonEmptyString = (value: unknown): value is string =>
 
 async function raceAbort(promise: Promise<void> | undefined, signal?: AbortSignal): Promise<void> {
   if (promise === undefined || signal?.aborted) return;
-  if (signal === undefined) {
-    await promise;
-    return;
-  }
-  let onAbort: (() => void) | undefined;
+  if (signal === undefined) return promise;
+  const { promise: aborted, resolve } = Promise.withResolvers<void>();
+  const onAbort = () => resolve();
+  signal.addEventListener('abort', onAbort, { once: true });
   try {
-    await Promise.race([
-      promise,
-      new Promise<void>((resolve) => {
-        onAbort = () => resolve();
-        signal.addEventListener('abort', onAbort, { once: true });
-      }),
-    ]);
+    await Promise.race([promise, aborted]);
   } finally {
-    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -92,25 +85,33 @@ const MAX_BINDINGS = 1024;
 const groupId = (root: string, label: string) =>
   `dsh-qwenwork-subagent:${JSON.stringify([root, label])}`;
 
-function turnNumber(event: SessionEvent | undefined): number | undefined {
-  if (event?.type !== 'turn/start') return undefined;
-  const turn = event.data.turn;
-  return typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined;
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) map.delete(map.keys().next().value as K);
 }
+
+const validTurn = (turn: unknown): number | undefined =>
+  typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined;
 
 const siteOfProvider = (provider: unknown): SiteId | undefined =>
   provider === 'qwenwork' ? 'cn' : provider === 'qwenwork-intl' ? 'intl' : undefined;
+
+function turnNumber(event: SessionEvent | undefined): number | undefined {
+  return event?.type === 'turn/start' ? validTurn(event.data.turn) : undefined;
+}
 
 function readTurnHistory(events: readonly SessionEvent[]): TurnHistory {
   const started = new Map<number, number>();
   const spans: TurnSpan[] = [];
   const turnSites = new Map<number, SiteId[]>();
   const recordSite = (turn: number | undefined, provider: unknown) => {
-    if (turn === undefined || !Number.isSafeInteger(turn) || turn <= 0) return;
+    const valid = validTurn(turn);
+    if (valid === undefined) return;
     const siteId = siteOfProvider(provider);
     if (siteId === undefined) return;
-    const list = turnSites.get(turn);
-    if (list === undefined) turnSites.set(turn, [siteId]);
+    const list = turnSites.get(valid);
+    if (list === undefined) turnSites.set(valid, [siteId]);
     else if (!list.includes(siteId)) list.push(siteId);
   };
   let turnCount = 0;
@@ -120,26 +121,19 @@ function readTurnHistory(events: readonly SessionEvent[]): TurnHistory {
     switch (event.type) {
       case 'turn/start': {
         turnCount += 1;
-        const turn = event.data.turn;
-        if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn > 0) {
+        const turn = validTurn(event.data.turn);
+        if (turn !== undefined) {
           currentTurn = turn;
-          if (typeof event.time === 'number' && Number.isFinite(event.time)) {
-            started.set(turn, event.time);
-          }
+          if (Number.isFinite(event.time)) started.set(turn, event.time);
         }
         break;
       }
       case 'turn/end': {
-        const turn = event.data.turn;
-        if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn <= 0) break;
+        const turn = validTurn(event.data.turn);
+        if (turn === undefined) break;
         const startedAt = started.get(turn);
         started.delete(turn);
-        if (
-          startedAt !== undefined &&
-          typeof event.time === 'number' &&
-          Number.isFinite(event.time) &&
-          event.time >= startedAt
-        ) {
+        if (startedAt !== undefined && Number.isFinite(event.time) && event.time >= startedAt) {
           spans.push({ turn, startedAt, endedAt: event.time });
         }
         if (currentTurn === turn) currentTurn = undefined;
@@ -167,10 +161,8 @@ function readTurnHistory(events: readonly SessionEvent[]): TurnHistory {
 }
 
 /** All tool variants emitted by the auto-review plugin belong to one bill row. */
-const normalizeSubagentTitle = (title: string): string => {
-  const trimmed = title.trim();
-  return /^auto-review\s*:/.test(trimmed) ? 'auto-review' : trimmed;
-};
+const normalizeSubagentTitle = (title: string): string =>
+  /^auto-review\s*:/.test(title.trim()) ? 'auto-review' : title.trim();
 
 const displayTitle = (parentTitle: string | undefined, childTitle: string): string => {
   if (parentTitle === undefined || parentTitle.trim() === childTitle) return childTitle;
@@ -246,15 +238,14 @@ export function installSessionTitleSync(
 
   const titleState = (id: string) => {
     const raw = rawTitles.get(id) ?? {};
-    rawTitles.delete(id);
-    rawTitles.set(id, raw);
-    if (rawTitles.size > MAX_BINDINGS * 2)
-      rawTitles.delete(rawTitles.keys().next().value as string);
+    lruSet(rawTitles, id, raw, MAX_BINDINGS * 2);
     return raw;
   };
 
   const getSession = (sessionId: string): Session | undefined =>
     ctx.get('sessions')?.get(sessionId as SessionId);
+  const isCurrent = (sessionId: string, raw: RawTitleState, session: Session): boolean =>
+    rawTitles.get(sessionId) === raw && getSession(sessionId) === session;
 
   /**
    * Read a cold (not currently live) session log through DSH's session query
@@ -276,8 +267,7 @@ export function installSessionTitleSync(
   const loadColdSession = async (sessionId: string): Promise<ColdSessionEntry | undefined> => {
     const cached = coldSessions.get(sessionId);
     if (cached !== undefined) {
-      coldSessions.delete(sessionId);
-      coldSessions.set(sessionId, cached);
+      lruSet(coldSessions, sessionId, cached, 32);
       return cached;
     }
     const inflight = coldReads.get(sessionId);
@@ -293,11 +283,7 @@ export function installSessionTitleSync(
       };
       // Only cache while this read is still current and the session has not become live.
       if (!disposed && coldReads.get(sessionId) === task && getSession(sessionId) === undefined) {
-        coldSessions.delete(sessionId);
-        coldSessions.set(sessionId, entry);
-        if (coldSessions.size > 32) {
-          coldSessions.delete(coldSessions.keys().next().value as string);
-        }
+        lruSet(coldSessions, sessionId, entry, 32);
       }
       return entry;
     })();
@@ -322,9 +308,9 @@ export function installSessionTitleSync(
     if (runtime === undefined || runtime.identityEpoch !== binding.epoch) return;
     void runtime
       .syncSessionTitle(binding.billingId, title, binding.epoch, binding.accountId)
-      .catch((error) => {
-        options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error);
-      });
+      .catch((error) =>
+        options.logger?.warn?.('dsh-qwenwork-connect: 会话标题同步任务失败', error),
+      );
   };
 
   /**
@@ -383,29 +369,25 @@ export function installSessionTitleSync(
     const epoch = runtime.identityEpoch;
     const effectiveAccountId =
       accountId ??
-      (typeof runtime.activeAccountId === 'function'
-        ? (runtime.activeAccountId() ?? undefined)
-        : undefined);
+      (typeof runtime.activeAccountId === 'function' ? runtime.activeAccountId() : undefined) ??
+      undefined;
     const session = getSession(sessionId);
     const raw =
       review && session?.header.origin === 'subagent'
         ? titleState(sessionId)
         : ensureRaw(sessionId, session);
     const attribution = resolve(sessionId, raw);
+    const base = {
+      siteId,
+      ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
+      epoch,
+    };
     if (review) {
       // Built-in DSH review reuses the caller's session. Keep a separate
       // binding so a later rename updates both rows, never the wrong one.
       const rootId = attribution.rootId ?? sessionId;
       const billingId = groupId(rootId, 'auto-review');
-      const binding: BillingBinding = {
-        siteId,
-        ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
-        epoch,
-        rootId,
-        billingId,
-        review: true,
-        pinned: false,
-      };
+      const binding: BillingBinding = { ...base, rootId, billingId, review: true, pinned: false };
       bind(billingId, binding);
       publish(binding, billingId);
       return billingId;
@@ -421,23 +403,18 @@ export function installSessionTitleSync(
         binding.billingId = attribution.billingId;
         binding.pinned = attribution.billingId === sessionId;
       }
-      if (binding.rootId === undefined && attribution.rootId !== undefined) {
+      if (binding.rootId === undefined && attribution.rootId !== undefined)
         binding.rootId = attribution.rootId;
-      }
     } else {
       binding = attribution.resolved
         ? {
-            siteId,
-            ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
-            epoch,
+            ...base,
             billingId: attribution.billingId,
             pinned: attribution.billingId === sessionId,
             ...(attribution.rootId !== undefined ? { rootId: attribution.rootId } : {}),
           }
         : {
-            siteId,
-            ...(effectiveAccountId !== undefined ? { accountId: effectiveAccountId } : {}),
-            epoch,
+            ...base,
             billingId: sessionId,
             pinned: true,
             ...(attribution.rootId !== undefined ? { rootId: attribution.rootId } : {}),
@@ -474,13 +451,7 @@ export function installSessionTitleSync(
   const hydrateFromLog = async (sessionId: string, session: Session, raw: RawTitleState) => {
     try {
       const events = await session.readEvents(session.inheritedEventCount);
-      if (
-        disposed ||
-        rawTitles.get(sessionId) !== raw ||
-        raw.source !== undefined ||
-        getSession(sessionId) !== session
-      )
-        return;
+      if (disposed || raw.source !== undefined || !isCurrent(sessionId, raw, session)) return;
       const found = titleFromEvents(events);
       if (found !== undefined) applyRawTitle(sessionId, found.title, found.source);
     } catch (error) {
@@ -545,8 +516,7 @@ export function installSessionTitleSync(
         if (
           disposed ||
           signal?.aborted ||
-          getSession(sessionId) !== session ||
-          rawTitles.get(sessionId) !== raw ||
+          !isCurrent(sessionId, raw, session) ||
           options.runtimes.get(siteId)?.identityEpoch !== epoch
         )
           return sessionId;

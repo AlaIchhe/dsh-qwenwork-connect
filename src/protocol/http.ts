@@ -88,34 +88,24 @@ export function asFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function decimalNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
 export function parsePositiveSeconds(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-  }
-  return null;
+  const num = decimalNumber(value);
+  return num !== null && num > 0 ? num : null;
 }
 
 export function numericTimestampMs(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value > 1e12 ? value : value * 1000;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const num = Number(trimmed);
-      if (Number.isFinite(num) && num > 0) {
-        return num > 1e12 ? num : num * 1000;
-      }
-    }
-  }
-  return null;
+  const num = decimalNumber(value);
+  if (num === null || num <= 0) return null;
+  return num > 1e12 ? num : num * 1000;
 }
 
 export function normalizeTimestampIso(value: unknown): string | null {
@@ -159,28 +149,19 @@ export function resolveTokenExpiries(
     return undefined;
   };
 
-  const explicitExpiresAt = normalizeTimestampIso(pick('expires_at', 'expiresAt'));
-  const expiresInSec = parsePositiveSeconds(pick('expires_in', 'expiresIn'));
-  const relativeExpiresAt =
-    expiresInSec !== null ? new Date(now + expiresInSec * 1000).toISOString() : null;
-  const jwtExpiresAt = normalizeTimestampIso(jwtExp);
-
+  const resolveAt = (explicit: unknown, relative: unknown): string | null => {
+    const explicitAt = normalizeTimestampIso(explicit);
+    const seconds = parsePositiveSeconds(relative);
+    const relativeAt = seconds !== null ? new Date(now + seconds * 1000).toISOString() : null;
+    return futureIsoOrNull(explicitAt, now) ?? futureIsoOrNull(relativeAt, now);
+  };
   const expiresAt =
-    futureIsoOrNull(explicitExpiresAt, now) ??
-    futureIsoOrNull(relativeExpiresAt, now) ??
-    futureIsoOrNull(jwtExpiresAt, now);
-
-  const explicitRefreshAt = normalizeTimestampIso(
+    resolveAt(pick('expires_at', 'expiresAt'), pick('expires_in', 'expiresIn')) ??
+    futureIsoOrNull(normalizeTimestampIso(jwtExp), now);
+  const refreshTokenExpiresAt = resolveAt(
     pick('refresh_token_expires_at', 'refreshTokenExpiresAt'),
-  );
-  const refreshInSec = parsePositiveSeconds(
     pick('refresh_token_expires_in', 'refreshTokenExpiresIn'),
   );
-  const relativeRefreshAt =
-    refreshInSec !== null ? new Date(now + refreshInSec * 1000).toISOString() : null;
-
-  const refreshTokenExpiresAt =
-    futureIsoOrNull(explicitRefreshAt, now) ?? futureIsoOrNull(relativeRefreshAt, now);
 
   return { expiresAt, refreshTokenExpiresAt };
 }
@@ -234,9 +215,4 @@ export function pickResponseIdentity(headers: Headers): UpstreamResponseIdentity
     ...(requestId !== undefined ? { requestId } : {}),
     ...(traceId !== undefined ? { traceId } : {}),
   };
-}
-
-export function pickRequestId(headers: Headers): string | undefined {
-  const identity = pickResponseIdentity(headers);
-  return identity.requestId ?? identity.traceId;
 }

@@ -15,11 +15,9 @@ export function parseOpenAiUsage(raw: unknown, api: 'chat' | 'responses'): Norma
   if (input === undefined && output === undefined && total === undefined) return null;
 
   const inputDetails = api === 'chat' ? raw.prompt_tokens_details : raw.input_tokens_details;
-  const outputDetails = api === 'chat' ? raw.completion_tokens_details : raw.output_tokens_details;
+  const outDetails = api === 'chat' ? raw.completion_tokens_details : raw.output_tokens_details;
   const cached = isRecord(inputDetails) ? toNonNegInt(inputDetails.cached_tokens) : undefined;
-  const reasoning = isRecord(outputDetails)
-    ? toNonNegInt(outputDetails.reasoning_tokens)
-    : undefined;
+  const reasoning = isRecord(outDetails) ? toNonNegInt(outDetails.reasoning_tokens) : undefined;
   const totalInput = input ?? 0;
   const cacheRead = Math.min(cached ?? 0, totalInput);
   const outputTokens = output ?? 0;

@@ -23,26 +23,39 @@ import { type FetchLike, requestJson } from '../request.js';
 export const CHAT_MODES_V2_PATH = '/api/desktop/chat-modes';
 export const CHAT_MODES_V2_SCHEMA_VERSION = 2;
 
+type JsonRecord = Record<string, unknown>;
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
+
 function pickLocalizedText(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined;
   return (
-    asNonEmptyString(value.zh) ??
-    asNonEmptyString(value.en) ??
-    Object.values(value)
-      .map(asNonEmptyString)
-      .find((v): v is string => v !== null) ??
+    [value.zh, value.en, ...Object.values(value)].map(asNonEmptyString).find((v) => v !== null) ??
     undefined
   );
 }
 
-function parsePositiveInt(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? Math.floor(value)
-    : undefined;
+const positiveInt = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+
+const nonNegNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+const firstRecord = (...values: readonly unknown[]): JsonRecord | null =>
+  values.find(isRecord) ?? null;
+
+function alias(record: JsonRecord, ...keys: readonly string[]): unknown {
+  const key = keys.find((k) => record[k] !== undefined && record[k] !== null);
+  return key === undefined ? undefined : record[key];
 }
 
-function parseNonNegNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+const isOn = (record: JsonRecord, ...keys: readonly string[]): boolean =>
+  keys.some((key) => record[key] === true);
+
+function compact<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as T;
 }
 
 const KIMI_LINE_BREAK_RE = /[\r\n\v\f\u0085\u2028\u2029]/;
@@ -64,319 +77,186 @@ function isKimiModelName(value: unknown, stripTrailingParen = false): boolean {
 // QwenWork 2.8.0 computes statelessResponsesSummary client-side for Kimi models
 // rather than reading a server-sent boolean flag, and skips it when
 // responsesReasoningText is enabled on the model.
-function supportsStatelessResponsesSummary(
-  raw: Record<string, unknown>,
-  i18nDisplayName: unknown,
-): boolean {
+function supportsStatelessResponsesSummary(raw: JsonRecord, i18nDisplayName: unknown): boolean {
   const modelVariant = raw.model_variant;
-  if (modelVariant !== undefined && modelVariant !== null) {
-    return isKimiModelName(modelVariant);
-  }
+  if (modelVariant !== undefined && modelVariant !== null) return isKimiModelName(modelVariant);
   const localized = isRecord(i18nDisplayName)
-    ? Object.values(i18nDisplayName).filter(
-        (v): v is string => typeof v === 'string' && v.trim() !== '',
-      )
+    ? Object.values(i18nDisplayName).filter(isNonEmptyString)
     : [];
   const displayName = typeof raw.display_name === 'string' ? raw.display_name : undefined;
-  const candidates: unknown[] = [
-    displayName !== undefined && localized.some((v) => v.trim() === displayName)
-      ? undefined
-      : displayName,
-    raw.displayName,
-    ...localized,
-  ];
-  return candidates.some((candidate) => isKimiModelName(candidate, true));
+  return [displayName, raw.displayName, ...localized].some((value) => isKimiModelName(value, true));
 }
 
-function readOwnField(
-  record: Record<string, unknown>,
-  ...keys: readonly string[]
-): { readonly present: boolean; readonly value: unknown } {
-  for (const key of keys) {
-    if (Object.hasOwn(record, key)) {
-      return { present: true, value: record[key] };
-    }
-  }
-  return { present: false, value: undefined };
+function readOwnField(record: JsonRecord, ...keys: readonly string[]) {
+  const key = keys.find((k) => Object.hasOwn(record, k));
+  return key === undefined
+    ? { present: false, value: undefined }
+    : { present: true, value: record[key] };
 }
 
-function readResponsesReasoningTextFromRecord(
-  record: Record<string, unknown>,
-  skip?: { readonly direct: boolean; readonly harnessConfig: boolean },
-): { readonly value?: boolean; readonly hasDirect: boolean; readonly hasHarnessConfig: boolean } {
+function readResponsesText(record: JsonRecord, skipDirect = false, skipHarness = false) {
   const direct = readOwnField(record, 'responsesReasoningText', 'responses_reasoning_text');
   const harness = readOwnField(record, 'harnessConfig', 'harness_config');
-
-  if (!skip?.direct && direct.present && typeof direct.value === 'boolean') {
-    return {
-      value: direct.value,
-      hasDirect: true,
-      hasHarnessConfig: harness.present,
-    };
+  if (!skipDirect && direct.present && isBoolean(direct.value)) {
+    return { value: direct.value, hasDirect: true, hasHarnessConfig: harness.present };
   }
-
-  if (!skip?.harnessConfig && harness.present && isRecord(harness.value)) {
-    const schemaVersion = harness.value.schemaVersion ?? harness.value.schema_version;
-    if (schemaVersion === 1) {
-      const nested = harness.value.responsesReasoningText ?? harness.value.responses_reasoning_text;
-      if (typeof nested === 'boolean') {
-        return {
-          value: nested,
-          hasDirect: direct.present,
-          hasHarnessConfig: true,
-        };
+  if (!skipHarness && harness.present && isRecord(harness.value)) {
+    if (alias(harness.value, 'schemaVersion', 'schema_version') === 1) {
+      const nested = alias(harness.value, 'responsesReasoningText', 'responses_reasoning_text');
+      if (isBoolean(nested)) {
+        return { value: nested, hasDirect: direct.present, hasHarnessConfig: true };
       }
     }
   }
-
-  return {
-    hasDirect: direct.present,
-    hasHarnessConfig: harness.present,
-  };
+  return { value: undefined, hasDirect: direct.present, hasHarnessConfig: harness.present };
 }
 
 // QwenWork 2.8.0 normalizeResponsesReasoningText: accepts server-declared
 // `responses_reasoning_text` or `harness_config.responses_reasoning_text` (schema v1).
-function parseResponsesReasoningText(raw: Record<string, unknown>): boolean {
-  const serverModel = isRecord(raw.serverModel)
-    ? raw.serverModel
-    : isRecord(raw.server_model)
-      ? raw.server_model
-      : null;
-
-  const sources = serverModel !== null ? [raw, serverModel] : [raw];
-  const pickSourceField = (...keys: readonly string[]) => {
-    for (const candidate of sources) {
-      const hit = readOwnField(candidate, ...keys);
-      if (hit.present) return hit;
-    }
-    return { present: false, value: undefined };
-  };
-
-  const modelSource = pickSourceField('source');
-  const catalogSource = pickSourceField('catalogSource', 'catalog_source');
-  if (
-    (modelSource.present && modelSource.value !== 'system') ||
-    (catalogSource.present && catalogSource.value !== 'server')
-  ) {
-    return false;
-  }
-
-  const top = readResponsesReasoningTextFromRecord(raw);
+function parseResponsesReasoningText(raw: JsonRecord): boolean {
+  const serverModel = firstRecord(raw.serverModel, raw.server_model);
+  const sources = serverModel === null ? [raw] : [raw, serverModel];
+  const pick = (...keys: readonly string[]) =>
+    sources.map((source) => readOwnField(source, ...keys)).find((hit) => hit.present);
+  const source = pick('source');
+  const catalogSource = pick('catalogSource', 'catalog_source');
+  if (source && source.value !== 'system') return false;
+  if (catalogSource && catalogSource.value !== 'server') return false;
+  const top = readResponsesText(raw);
   if (top.value !== undefined) return top.value;
-
-  if (serverModel !== null) {
-    const nested = readResponsesReasoningTextFromRecord(serverModel, {
-      direct: top.hasDirect,
-      harnessConfig: top.hasHarnessConfig,
-    });
-    if (nested.value !== undefined) return nested.value;
-  }
-
-  return false;
+  if (serverModel === null) return false;
+  return readResponsesText(serverModel, top.hasDirect, top.hasHarnessConfig).value ?? false;
 }
 
-function readContextEntries(raw: Record<string, unknown>): readonly Record<string, unknown>[] {
-  const cfg = isRecord(raw.context_config)
-    ? raw.context_config
-    : isRecord(raw.contextConfig)
-      ? raw.contextConfig
-      : null;
-  if (cfg === null) return [];
+function parseContextConfig(raw: JsonRecord) {
+  const cfg = firstRecord(raw.context_config, raw.contextConfig);
   const nested =
-    cfg.available_context_windows ?? cfg.availableContextWindows ?? cfg.options ?? cfg.values;
-  if (Array.isArray(nested)) {
-    return nested.filter((item): item is Record<string, unknown> => isRecord(item));
-  }
-  const mapSource = isRecord(nested) ? nested : cfg;
-  return Object.values(mapSource).filter((item): item is Record<string, unknown> => isRecord(item));
-}
-
-function parseContextConfig(raw: Record<string, unknown>): {
-  readonly defaultWindow?: number;
-  readonly available: readonly number[];
-} {
-  const entries = readContextEntries(raw);
-  let defaultWindow = parsePositiveInt(raw.default_context_window ?? raw.defaultContextWindow);
+    cfg && alias(cfg, 'available_context_windows', 'availableContextWindows', 'options', 'values');
+  const rawEntries =
+    cfg && (Array.isArray(nested) ? nested : Object.values(isRecord(nested) ? nested : cfg));
+  let defaultWin = positiveInt(alias(raw, 'default_context_window', 'defaultContextWindow'));
   const available = new Set<number>();
-
-  const cfg = isRecord(raw.context_config)
-    ? raw.context_config
-    : isRecord(raw.contextConfig)
-      ? raw.contextConfig
-      : null;
   const topAvailable =
-    raw.available_context_windows ??
-    raw.availableContextWindows ??
-    cfg?.available_context_windows ??
-    cfg?.availableContextWindows;
-  if (Array.isArray(topAvailable)) {
-    for (const item of topAvailable) {
-      const count = isRecord(item)
-        ? parsePositiveInt(item.token_count ?? item.tokenCount)
-        : parsePositiveInt(item);
-      if (count !== undefined) available.add(count);
-    }
+    alias(raw, 'available_context_windows', 'availableContextWindows') ??
+    (cfg && alias(cfg, 'available_context_windows', 'availableContextWindows'));
+  const add = (item: unknown): number | undefined => {
+    const count = positiveInt(isRecord(item) ? alias(item, 'token_count', 'tokenCount') : item);
+    if (count !== undefined) available.add(count);
+    return count;
+  };
+  if (Array.isArray(topAvailable)) for (const item of topAvailable) add(item);
+  for (const tier of rawEntries ? rawEntries.filter(isRecord) : []) {
+    const count = add(tier);
+    defaultWin ??= count !== undefined && isOn(tier, 'is_default', 'isDefault') ? count : undefined;
   }
-
-  for (const tier of entries) {
-    const count = parsePositiveInt(tier.token_count ?? tier.tokenCount);
-    if (count === undefined) continue;
-    available.add(count);
-    if (defaultWindow === undefined && (tier.is_default === true || tier.isDefault === true)) {
-      defaultWindow = count;
-    }
-  }
-
   return {
-    ...(defaultWindow !== undefined ? { defaultWindow } : {}),
+    ...(defaultWin !== undefined ? { defaultWin } : {}),
     available: [...available].sort((a, b) => a - b),
   };
 }
 
 function parseThinkingPolicy(raw: unknown): ThinkingPolicy | undefined {
   if (!isRecord(raw)) return undefined;
-  const rawLevels = isRecord(raw.levels) ? raw.levels : null;
+  const rawLevels = firstRecord(raw.levels);
   if (rawLevels === null) return undefined;
 
   const levels: Record<string, { readonly effort: ReasoningEffort }> = {};
   for (const [levelKey, spec] of Object.entries(rawLevels)) {
-    if (!isRecord(spec)) continue;
-    const effort = normalizeReasoningEffort(spec.effort);
-    if (effort !== undefined) {
-      levels[levelKey] = { effort };
-    }
+    const effort = isRecord(spec) ? normalizeReasoningEffort(spec.effort) : undefined;
+    if (effort !== undefined) levels[levelKey] = { effort };
   }
-  if (Object.keys(levels).length === 0) return undefined;
-
-  const defaultLevel =
-    asNonEmptyString(raw.default_level ?? raw.defaultLevel) ?? Object.keys(levels)[0]!;
-  return { defaultLevel, levels };
+  const levelKeys = Object.keys(levels);
+  if (levelKeys.length === 0) return undefined;
+  const level = asNonEmptyString(alias(raw, 'default_level', 'defaultLevel')) ?? levelKeys[0]!;
+  return { defaultLevel: level, levels };
 }
 
-function parsePromotion(item: Record<string, unknown>): PromotionMeta | undefined {
+function parsePromotion(item: JsonRecord): PromotionMeta | undefined {
   const promo =
-    (isRecord(item.promotion) ? item.promotion : null) ??
-    (isRecord(item.prommotion) ? item.prommotion : null) ??
-    (isRecord(item.off_peak_discount) ? item.off_peak_discount : null) ??
-    (isRecord(item.idle_discount) ? item.idle_discount : null) ??
-    (isRecord(item.discount) ? item.discount : null);
+    firstRecord(item.promotion, item.prommotion) ??
+    firstRecord(item.off_peak_discount, item.idle_discount, item.discount);
   if (promo === null) return undefined;
-
-  const badge =
-    pickLocalizedText(promo.badge) ??
-    pickLocalizedText(promo.label) ??
-    asNonEmptyString(promo.badge) ??
-    asNonEmptyString(promo.label) ??
-    undefined;
-  const beforePriceFactor = parseNonNegNumber(
-    promo.beforePromotionPriceFactor ?? promo.before_promotion_price_factor,
-  );
-  const ruleId = asNonEmptyString(promo.ruleId ?? promo.rule_id);
-  const windowStart = asNonEmptyString(promo.windowStart ?? promo.window_start);
-  const windowEnd = asNonEmptyString(promo.windowEnd ?? promo.window_end);
-  const timezone = asNonEmptyString(promo.timezone);
-
-  return {
-    active: promo.active === true || promo.enabled === true,
-    ...(badge !== undefined ? { badge } : {}),
-    ...(ruleId !== null ? { ruleId } : {}),
-    ...(windowStart !== null ? { windowStart } : {}),
-    ...(windowEnd !== null ? { windowEnd } : {}),
-    ...(timezone !== null ? { timezone } : {}),
-    ...(beforePriceFactor !== undefined ? { beforePriceFactor } : {}),
-  };
+  return compact({
+    active: isOn(promo, 'active', 'enabled'),
+    badge:
+      [promo.badge, promo.label].map(pickLocalizedText).find(Boolean) ??
+      asNonEmptyString(promo.badge) ??
+      asNonEmptyString(promo.label) ??
+      undefined,
+    ruleId: asNonEmptyString(alias(promo, 'ruleId', 'rule_id')) ?? undefined,
+    windowStart: asNonEmptyString(alias(promo, 'windowStart', 'window_start')) ?? undefined,
+    windowEnd: asNonEmptyString(alias(promo, 'windowEnd', 'window_end')) ?? undefined,
+    timezone: asNonEmptyString(promo.timezone) ?? undefined,
+    beforePriceFactor: nonNegNumber(
+      alias(promo, 'beforePromotionPriceFactor', 'before_promotion_price_factor'),
+    ),
+  });
 }
 
-function declaresGeminiProtocol(raw: Record<string, unknown>): boolean {
-  const declared =
+function declaredProtocol(raw: JsonRecord): string | null {
+  return (
     asNonEmptyString(raw.protocol) ??
     asNonEmptyString(raw.default_protocol ?? raw.defaultProtocol) ??
-    asNonEmptyString(raw.format);
-  return declared === 'gemini';
+    asNonEmptyString(raw.format)
+  );
 }
 
-function resolveModelProtocol(raw: Record<string, unknown>): ApiProtocol {
-  if (declaresGeminiProtocol(raw)) return 'gemini';
+function resolveModelProtocol(raw: JsonRecord): ApiProtocol {
+  if (declaredProtocol(raw) === 'gemini') return 'gemini';
   return isApiProtocol(raw.format) ? raw.format : 'openai/chat-completions';
 }
 
 function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
-  if (!isRecord(raw)) return null;
-  if (raw.enable === false || raw.enabled === false) return null;
-
+  if (!isRecord(raw) || raw.enable === false || raw.enabled === false) return null;
   const id = asNonEmptyString(raw.key);
   if (id === null) return null;
 
-  const format = resolveModelProtocol(raw);
-
-  const i18n = isRecord(raw.i18n) ? raw.i18n : null;
-  const shortName =
-    pickLocalizedText(i18n?.display_name) ??
-    asNonEmptyString(raw.display_name ?? raw.displayName) ??
-    id;
-  const description =
-    pickLocalizedText(i18n?.description) ?? asNonEmptyString(raw.description) ?? undefined;
-
+  const i18n = firstRecord(raw.i18n);
   const ctxCfg = parseContextConfig(raw);
-  const maxInputTokens = parsePositiveInt(raw.max_input_tokens ?? raw.maxInputTokens);
-  const contextWindow = ctxCfg.defaultWindow ?? maxInputTokens ?? DEFAULT_CONTEXT_WINDOW;
-  const availableContextWindows = ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow];
-  const maxTokens = parsePositiveInt(raw.max_output_tokens ?? raw.maxOutputTokens);
-
-  const thinkingPolicy = parseThinkingPolicy(raw.thinking_policy ?? raw.thinkingPolicy);
-  const thinkingConfig = raw.thinking_config ?? raw.thinkingConfig;
-  const defaultReasoningEffort = isRecord(thinkingConfig)
-    ? normalizeReasoningEffort(thinkingConfig.effort)
-    : undefined;
-  const modelParams = raw.model_params ?? raw.modelParams;
-
-  const billingRate = parseNonNegNumber(raw.price_factor ?? raw.priceFactor) ?? null;
+  const maxInputTokens = positiveInt(alias(raw, 'max_input_tokens', 'maxInputTokens'));
+  const contextWindow = ctxCfg.defaultWin ?? maxInputTokens ?? DEFAULT_CONTEXT_WINDOW;
+  const thinkingConfig = alias(raw, 'thinking_config', 'thinkingConfig');
+  const modelParams = alias(raw, 'model_params', 'modelParams');
+  const billingRate = nonNegNumber(alias(raw, 'price_factor', 'priceFactor')) ?? null;
   const promotion = parsePromotion(raw);
-  const originalBillingRate =
-    parseNonNegNumber(raw.original_price_factor ?? raw.originalPriceFactor) ??
-    promotion?.beforePriceFactor ??
-    null;
-
-  const tags = Array.isArray(raw.tags)
-    ? raw.tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '')
-    : [];
-
+  const originalRate =
+    nonNegNumber(alias(raw, 'original_price_factor', 'originalPriceFactor')) ??
+    promotion?.beforePriceFactor;
   const responsesReasoningText = parseResponsesReasoningText(raw);
   const statelessReasoningSummary =
     !responsesReasoningText &&
-    supportsStatelessResponsesSummary(raw, i18n?.display_name ?? i18n?.displayName);
+    supportsStatelessResponsesSummary(raw, i18n && alias(i18n, 'display_name', 'displayName'));
 
-  return {
+  return compact({
     id,
-    shortName,
-    ...(description !== undefined ? { description } : {}),
-    format,
+    shortName:
+      pickLocalizedText(i18n?.display_name) ??
+      asNonEmptyString(alias(raw, 'display_name', 'displayName')) ??
+      id,
+    description:
+      pickLocalizedText(i18n?.description) ?? asNonEmptyString(raw.description) ?? undefined,
+    format: resolveModelProtocol(raw),
     billingRate,
-    ...(originalBillingRate !== null && originalBillingRate !== billingRate
-      ? { originalBillingRate }
-      : {}),
-    ...(promotion !== undefined ? { promotion } : {}),
-    supportsImages: raw.is_vl === true || raw.isVl === true,
-    isReasoning: raw.is_reasoning === true || raw.isReasoning === true,
+    originalBillingRate: originalRate === billingRate ? undefined : originalRate,
+    promotion,
+    supportsImages: isOn(raw, 'is_vl', 'isVl'),
+    isReasoning: isOn(raw, 'is_reasoning', 'isReasoning'),
     contextWindow,
-    availableContextWindows,
-    ...(maxTokens !== undefined ? { maxTokens } : {}),
-    ...(thinkingPolicy !== undefined ? { thinkingPolicy } : {}),
-    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
-    ...(isRecord(modelParams) ? { modelParams: { ...modelParams } } : {}),
-    ...(raw.is_default === true || raw.isDefault === true ? { isDefault: true } : {}),
-    ...(raw.frontier === true ? { isFrontier: true } : {}),
-    ...(raw.is_new === true || raw.isNew === true ? { isNew: true } : {}),
-    ...(statelessReasoningSummary ? { statelessReasoningSummary: true } : {}),
-    ...(responsesReasoningText ? { responsesReasoningText: true } : {}),
-    ...(typeof raw.show_zero_price_factor === 'boolean'
-      ? { showZeroPriceFactor: raw.show_zero_price_factor }
-      : typeof raw.showZeroPriceFactor === 'boolean'
-        ? { showZeroPriceFactor: raw.showZeroPriceFactor }
-        : {}),
-    tags,
-  };
+    availableContextWindows: ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow],
+    maxTokens: positiveInt(alias(raw, 'max_output_tokens', 'maxOutputTokens')),
+    thinkingPolicy: parseThinkingPolicy(alias(raw, 'thinking_policy', 'thinkingPolicy')),
+    defaultReasoningEffort: isRecord(thinkingConfig)
+      ? normalizeReasoningEffort(thinkingConfig.effort)
+      : undefined,
+    modelParams: isRecord(modelParams) ? { ...modelParams } : undefined,
+    isDefault: isOn(raw, 'is_default', 'isDefault') ? true : undefined,
+    isFrontier: raw.frontier === true ? true : undefined,
+    isNew: isOn(raw, 'is_new', 'isNew') ? true : undefined,
+    statelessReasoningSummary: statelessReasoningSummary ? true : undefined,
+    responsesReasoningText: responsesReasoningText ? true : undefined,
+    showZeroPriceFactor: [raw.show_zero_price_factor, raw.showZeroPriceFactor].find(isBoolean),
+    tags: Array.isArray(raw.tags) ? raw.tags.filter(isNonEmptyString) : [],
+  });
 }
 
 function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRouteEntry>> {
@@ -384,16 +264,16 @@ function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRoute
   const routes: Record<string, SubtaskRouteEntry> = {};
   for (const [purpose, item] of Object.entries(raw)) {
     if (!isRecord(item)) continue;
+    if (declaredProtocol(item) === 'gemini') continue;
     const key = asNonEmptyString(item.key);
-    if (declaresGeminiProtocol(item)) continue;
     if (key === null) continue;
     const format = resolveModelProtocol(item);
-    const overrides = item.request_overrides ?? item.requestOverrides;
-    routes[purpose] = {
+    const overrides = alias(item, 'request_overrides', 'requestOverrides');
+    routes[purpose] = compact({
       key,
       format,
-      ...(isRecord(overrides) ? { requestOverrides: { ...overrides } } : {}),
-    };
+      requestOverrides: isRecord(overrides) ? { ...overrides } : undefined,
+    });
   }
   return routes;
 }
@@ -402,15 +282,11 @@ export function parseChatModesV2Payload(
   payload: unknown,
   opts: { readonly fetchedAt?: number; readonly etag?: string } = {},
 ): ModelCatalogSnapshot {
-  if (!isRecord(payload)) {
-    throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, 'chat-modes-v2 响应不是 JSON 对象。');
-  }
-  if (!Array.isArray(payload.catalog)) {
-    throw new QwenError(
-      QwenErrorCode.CATALOG_SCHEMA_INVALID,
-      'chat-modes-v2 响应缺少 catalog 数组。',
-    );
-  }
+  const invalid = (message: string): never => {
+    throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, message);
+  };
+  if (!isRecord(payload)) return invalid('chat-modes-v2 响应不是 JSON 对象。');
+  if (!Array.isArray(payload.catalog)) return invalid('chat-modes-v2 响应缺少 catalog 数组。');
 
   const seen = new Set<string>();
   const models: ModelCatalogEntry[] = [];
@@ -423,7 +299,7 @@ export function parseChatModesV2Payload(
   return {
     schemaVersion: CHAT_MODES_V2_SCHEMA_VERSION,
     models,
-    subtaskRouting: parseSubtaskRouting(payload.subtask_routing ?? payload.subtaskRouting),
+    subtaskRouting: parseSubtaskRouting(alias(payload, 'subtask_routing', 'subtaskRouting')),
     fetchedAt: opts.fetchedAt ?? Date.now(),
     ...(opts.etag ? { etag: opts.etag } : {}),
   };
@@ -438,22 +314,16 @@ export async function fetchChatModesV2(options: {
   readonly signal?: AbortSignal;
 }): Promise<ModelCatalogSnapshot> {
   const { siteId, endpoint, token, fetchImpl, timeoutMs, signal } = options;
-  const site = siteOf(siteId);
-
   const { response, data } = await requestJson({
     label: 'chat-modes',
     operation: '拉取 chat-modes-v2 模型目录',
     url: `${endpoint}${CHAT_MODES_V2_PATH}`,
-    init: {
-      method: 'GET',
-      headers: buildGatewayClientHeaders(site, { token }),
-    },
+    init: { method: 'GET', headers: buildGatewayClientHeaders(siteOf(siteId), { token }) },
     fetchImpl,
     timeoutMs,
     signal,
     schemaErrorCode: QwenErrorCode.CATALOG_SCHEMA_INVALID,
   });
-
   const etag =
     response.headers.get('etag') ?? response.headers.get('x-catalog-version') ?? undefined;
   return parseChatModesV2Payload(data, { etag });

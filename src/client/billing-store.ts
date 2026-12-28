@@ -12,7 +12,7 @@ import {
   type TurnBillingResponse,
 } from '../shared/contracts.js';
 import type { SiteId } from '../shared/sites.js';
-import { requestJson } from './request.js';
+import { errorMessage, requestJson } from './request.js';
 
 const MAX_SETTLE_TRIES = 4;
 const FLAGS_TTL_MS = 30_000;
@@ -136,7 +136,7 @@ export function fetchTurnBilling(
     .catch((error: unknown) => {
       const errorPayload = {
         code: 'FETCH_FAILED',
-        message: error instanceof Error ? error.message : String(error),
+        message: errorMessage(error),
         retryable: true,
       };
       const next: TurnBillingResponse =

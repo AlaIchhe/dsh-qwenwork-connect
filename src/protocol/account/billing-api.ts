@@ -85,11 +85,7 @@ function parseRow(item: unknown): BillingLedgerRow | undefined {
     if (!isRecord(entry)) continue;
     transactions += asFiniteNumber(entry.transaction_count ?? entry.transactionCount) ?? 0;
   }
-  const pagination = isRecord(item.details_pagination)
-    ? item.details_pagination
-    : isRecord(item.detailsPagination)
-      ? item.detailsPagination
-      : undefined;
+  const pagination = [item.details_pagination, item.detailsPagination].find(isRecord);
   const totalTransactions = asFiniteNumber(
     pagination?.total_transactions ?? pagination?.totalTransactions,
   );

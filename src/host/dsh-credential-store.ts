@@ -35,6 +35,15 @@ function recordKeyForSite(siteId: SiteId): CredentialKey {
   return `${PLUGIN_CORDIS_NAME}/${siteId}` as CredentialKey;
 }
 
+function normalizedVaultOf(
+  record: CredentialRecord | undefined,
+  siteId: SiteId,
+): SiteCredentialVault | undefined {
+  if (record?.kind !== 'grant' || record.payload === undefined) return undefined;
+  const vault = normalizeSiteVault(record.payload, siteId);
+  return vault.accounts.length > 0 ? vault : undefined;
+}
+
 export class DshCredentialStore implements CredentialVaultStore {
   private readonly getDshCredentials: () => CredentialRecordClient | undefined;
   private readonly standaloneStore: FileCredentialStore;
@@ -49,23 +58,14 @@ export class DshCredentialStore implements CredentialVaultStore {
 
   async readVault(siteId: SiteId): Promise<SiteCredentialVault | undefined> {
     const svc = this.getDshCredentials();
-    if (svc === undefined) {
-      return this.standaloneStore.readVault(siteId);
-    }
+    if (svc === undefined) return this.standaloneStore.readVault(siteId);
     const record = await svc.readRecord(recordKeyForSite(siteId));
-    if (record !== undefined && record.kind === 'grant' && record.payload !== undefined) {
-      const vault = normalizeSiteVault(record.payload, siteId);
-      return vault.accounts.length > 0 ? vault : undefined;
-    }
-    return undefined;
+    return normalizedVaultOf(record, siteId);
   }
 
   async writeVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void> {
     const svc = this.getDshCredentials();
-    if (svc === undefined) {
-      await this.standaloneStore.writeVault(siteId, vault);
-      return;
-    }
+    if (svc === undefined) return this.standaloneStore.writeVault(siteId, vault);
     const key = recordKeyForSite(siteId);
     if (vault.accounts.length === 0) {
       await svc.deleteRecord(key);
@@ -85,21 +85,14 @@ export class DshCredentialStore implements CredentialVaultStore {
     mutate: (current: SiteCredentialVault | undefined) => Promise<SiteCredentialVault | undefined>,
   ): Promise<SiteCredentialVault | undefined> {
     const svc = this.getDshCredentials();
-    if (svc === undefined) {
-      return this.standaloneStore.updateVault(siteId, mutate);
-    }
+    if (svc === undefined) return this.standaloneStore.updateVault(siteId, mutate);
     const key = recordKeyForSite(siteId);
     let result: SiteCredentialVault | undefined;
     let shouldDelete = false;
     await svc.modifyRecord(
       key,
       async (existing: CredentialRecord | undefined): Promise<GrantRecord | undefined> => {
-        const current =
-          existing !== undefined && existing.kind === 'grant' && existing.payload !== undefined
-            ? normalizeSiteVault(existing.payload, siteId)
-            : undefined;
-        const normalizedCurrent =
-          current !== undefined && current.accounts.length > 0 ? current : undefined;
+        const normalizedCurrent = normalizedVaultOf(existing, siteId);
         const next = await mutate(normalizedCurrent);
         if (next === undefined) {
           result = normalizedCurrent;
@@ -114,9 +107,7 @@ export class DshCredentialStore implements CredentialVaultStore {
         return { kind: 'grant', payload: next };
       },
     );
-    if (shouldDelete) {
-      await svc.deleteRecord(key);
-    }
+    if (shouldDelete) await svc.deleteRecord(key);
     return result;
   }
 
@@ -160,9 +151,7 @@ export class DshCredentialStore implements CredentialVaultStore {
 
   async clear(siteId: SiteId): Promise<boolean> {
     const svc = this.getDshCredentials();
-    if (svc === undefined) {
-      return this.standaloneStore.clear(siteId);
-    }
+    if (svc === undefined) return this.standaloneStore.clear(siteId);
     const key = recordKeyForSite(siteId);
     const had = (await svc.readRecord(key)) !== undefined;
     await svc.deleteRecord(key);

@@ -66,18 +66,14 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
   }),
 });
 
-const SITE_ALIASES: Readonly<Record<string, SiteId>> = Object.freeze({
-  cn: SITE_CN,
-  china: SITE_CN,
-  qwenwork: SITE_CN,
-  'qwenwork-cn': SITE_CN,
-  intl: SITE_INTL,
-  global: SITE_INTL,
-  ai: SITE_INTL,
-  international: SITE_INTL,
-  'qwenwork-intl': SITE_INTL,
-  'qwenwork-global': SITE_INTL,
-});
+const SITE_ALIASES: Readonly<Record<string, SiteId>> = Object.freeze(
+  Object.fromEntries([
+    ...['cn', 'china', 'qwenwork', 'qwenwork-cn'].map((alias) => [alias, SITE_CN] as const),
+    ...['intl', 'global', 'ai', 'international', 'qwenwork-intl', 'qwenwork-global'].map(
+      (alias) => [alias, SITE_INTL] as const,
+    ),
+  ]),
+);
 
 export function parseSiteId(value: unknown): SiteId | undefined {
   if (typeof value !== 'string') return undefined;

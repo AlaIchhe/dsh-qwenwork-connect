@@ -9,17 +9,14 @@ import type { SitePreset } from '../shared/sites.js';
 
 export const DESKTOP_CLIENT_REQUEST_SOURCE = 'qwenwork_desktop';
 
+const DEVICE_TYPE_BY_PLATFORM: Partial<Record<NodeJS.Platform, string>> = {
+  win32: 'windows',
+  darwin: 'macos',
+  linux: 'linux',
+};
+
 export function resolveDeviceType(platform: NodeJS.Platform = process.platform): string {
-  switch (platform) {
-    case 'win32':
-      return 'windows';
-    case 'darwin':
-      return 'macos';
-    case 'linux':
-      return 'linux';
-    default:
-      return 'unknown';
-  }
+  return DEVICE_TYPE_BY_PLATFORM[platform] ?? 'unknown';
 }
 
 export function buildGatewayClientHeaders(

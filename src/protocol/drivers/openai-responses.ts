@@ -3,17 +3,30 @@
  * for QwenWork MaaS models whose `chat-modes-v2` format is `openai/responses`.
  */
 
-import { parseUpstreamErrorText } from '../errors.js';
 import { asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
-import { joinText, modelDefaults, parseJsonRecord, replayPayload, toNonNegInt } from './common.js';
+import {
+  applyMaxTokens,
+  applySampling,
+  filledString,
+  finishEvent,
+  imageParts,
+  joinText,
+  mapContentParts,
+  modelDefaults,
+  parseJsonRecord,
+  recordList,
+  replayList,
+  setPromptCacheKey,
+  toNonNegInt,
+  toolCallDelta,
+  upstreamErrorEvent,
+} from './common.js';
 import { imageDataUrl, parseOpenAiUsage } from './openai-common.js';
 import type {
   DriverContentPart,
-  DriverEncodedRequest,
   DriverFinishReason,
   DriverMessage,
-  DriverRequestInput,
   DriverStreamEvent,
   DriverStreamParser,
   ProtocolDriver,
@@ -49,40 +62,26 @@ function normalizeReasoningItem(raw: unknown): OpenAiResponsesReasoningItem | nu
   if (!isRecord(raw) || raw.type !== 'reasoning') return null;
   const id = asNonEmptyString(raw.id) ?? undefined;
   const encrypted = asNonEmptyString(raw.encrypted_content) ?? undefined;
-  const rawSummary = Array.isArray(raw.summary)
-    ? raw.summary.filter((entry): entry is Record<string, unknown> => isRecord(entry))
-    : [];
-  const rawContent = Array.isArray(raw.content)
-    ? raw.content.filter((entry): entry is Record<string, unknown> => isRecord(entry))
-    : [];
-  if (
-    id === undefined &&
-    encrypted === undefined &&
-    rawSummary.length === 0 &&
-    rawContent.length === 0
-  ) {
-    return null;
-  }
+  const summary = recordList(raw.summary);
+  const content = recordList(raw.content);
+  const empty =
+    id === undefined && encrypted === undefined && summary.length === 0 && content.length === 0;
+  if (empty) return null;
   return {
     type: 'reasoning',
     ...(id !== undefined ? { id } : {}),
     ...(encrypted !== undefined ? { encrypted_content: encrypted } : {}),
-    summary: rawSummary.map((entry) => ({ ...entry })),
-    ...(rawContent.length > 0 ? { content: rawContent.map((entry) => ({ ...entry })) } : {}),
+    summary: summary.map((entry) => ({ ...entry })),
+    ...(content.length > 0 ? { content: content.map((entry) => ({ ...entry })) } : {}),
   };
 }
 
 function extractResponsesReasoningItems(
   replayState: unknown,
 ): readonly OpenAiResponsesReasoningItem[] {
-  const payload = replayPayload(replayState, 'openai/responses');
-  if (!Array.isArray(payload?.reasoningItems)) return [];
-  const out: OpenAiResponsesReasoningItem[] = [];
-  for (const item of payload.reasoningItems) {
-    const normalized = normalizeReasoningItem(item);
-    if (normalized !== null) out.push(normalized);
-  }
-  return out;
+  return (replayList(replayState, 'openai/responses', 'reasoningItems') ?? [])
+    .map((item) => normalizeReasoningItem(item))
+    .filter((item): item is OpenAiResponsesReasoningItem => item !== null);
 }
 
 type InputPart = { type: 'input_text'; text: string } | { type: 'input_image'; image_url: string };
@@ -95,18 +94,11 @@ type InputItem =
   | { type: 'function_call_output'; call_id: string; output: string | InputPart[] };
 
 function encodeInputParts(parts: readonly DriverContentPart[]): InputPart[] {
-  const out: InputPart[] = [];
-  for (const part of parts) {
-    if (part.type === 'text') {
-      if (part.text !== '') out.push({ type: 'input_text', text: part.text });
-    } else {
-      out.push({
-        type: 'input_image',
-        image_url: imageDataUrl(part),
-      });
-    }
-  }
-  return out;
+  return mapContentParts<InputPart>(
+    parts,
+    (text) => ({ type: 'input_text', text }),
+    (part) => ({ type: 'input_image', image_url: imageDataUrl(part) }),
+  );
 }
 
 function encodeMessages(
@@ -135,16 +127,11 @@ function encodeMessages(
 
     if (msg.role === 'assistant') {
       if (!statelessReasoningSummary) {
-        for (const reasoningItem of extractResponsesReasoningItems(msg.replayState)) {
-          input.push(reasoningItem);
-        }
+        input.push(...extractResponsesReasoningItems(msg.replayState));
       }
       if (msg.text !== '') {
-        input.push({
-          type: 'message',
-          role: 'assistant',
-          content: [{ type: 'output_text', text: msg.text }],
-        });
+        const content = [{ type: 'output_text' as const, text: msg.text }];
+        input.push({ type: 'message', role: 'assistant', content });
       }
       for (const tc of msg.toolCalls) {
         input.push({
@@ -158,13 +145,9 @@ function encodeMessages(
     }
 
     if (msg.role === 'tool') {
-      const hasImage = msg.parts.some((p) => p.type === 'image');
-      const output = hasImage ? encodeInputParts(msg.parts) : joinText(msg.parts);
-      input.push({
-        type: 'function_call_output',
-        call_id: msg.toolCallId,
-        output,
-      });
+      const output =
+        imageParts(msg.parts).length > 0 ? encodeInputParts(msg.parts) : joinText(msg.parts);
+      input.push({ type: 'function_call_output', call_id: msg.toolCallId, output });
     }
   }
 
@@ -215,36 +198,27 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
 
     if (type === 'error' || type === 'response.failed') {
       const responseRec = isRecord(parsed.response) ? parsed.response : null;
-      const errSource =
-        responseRec?.error !== undefined
-          ? JSON.stringify({ error: responseRec.error })
-          : event.data;
-      return [{ kind: 'error', error: parseUpstreamErrorText(errSource) }];
+      const err = responseRec?.error;
+      const source = err !== undefined ? JSON.stringify({ error: err }) : event.data;
+      return [upstreamErrorEvent(source)];
     }
 
+    const deltaText = filledString(parsed.delta);
     if (
-      (type === 'response.reasoning_summary_text.delta' ||
-        type === 'response.reasoning_text.delta') &&
-      typeof parsed.delta === 'string' &&
-      parsed.delta !== ''
+      deltaText !== undefined &&
+      (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta')
     ) {
-      return [{ kind: 'reasoning-delta', text: parsed.delta }];
+      return [{ kind: 'reasoning-delta', text: deltaText }];
     }
-
-    if (
-      type === 'response.output_text.delta' &&
-      typeof parsed.delta === 'string' &&
-      parsed.delta !== ''
-    ) {
-      return [{ kind: 'text-delta', text: parsed.delta }];
+    if (deltaText !== undefined && type === 'response.output_text.delta') {
+      return [{ kind: 'text-delta', text: deltaText }];
     }
 
     if (type === 'response.output_item.added') {
       const item = isRecord(parsed.item) ? parsed.item : null;
       if (item !== null && item.type === 'function_call') {
         this.sawFunctionCall = true;
-        const slotIndex = this.nextSlot;
-        this.nextSlot += 1;
+        const slotIndex = this.nextSlot++;
         const outputIndex = toNonNegInt(parsed.output_index);
         if (outputIndex !== undefined) this.slotByOutputIndex.set(outputIndex, slotIndex);
         const itemId = asNonEmptyString(item.id);
@@ -252,15 +226,7 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
 
         const callId = asNonEmptyString(item.call_id) ?? itemId ?? undefined;
         const name = asNonEmptyString(item.name) ?? undefined;
-        return [
-          {
-            kind: 'tool-call-delta',
-            slotIndex,
-            ...(callId !== undefined ? { id: callId } : {}),
-            ...(name !== undefined ? { name } : {}),
-            argumentsDelta: '',
-          },
-        ];
+        return [toolCallDelta(slotIndex, callId, name, '')];
       }
       return [];
     }
@@ -271,9 +237,8 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
       const slotIndex =
         (itemId !== null ? this.slotByItemId.get(itemId) : undefined) ??
         (outputIndex !== undefined ? this.slotByOutputIndex.get(outputIndex) : undefined);
-      if (slotIndex !== undefined) {
-        return [{ kind: 'tool-call-delta', slotIndex, argumentsDelta: parsed.delta }];
-      }
+      if (slotIndex !== undefined)
+        return [toolCallDelta(slotIndex, undefined, undefined, parsed.delta)];
       return [];
     }
 
@@ -284,16 +249,10 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
 
     if (type === 'response.completed' || type === 'response.incomplete') {
       const responseRec = isRecord(parsed.response) ? parsed.response : null;
-      if (Array.isArray(responseRec?.output)) {
-        for (const outItem of responseRec.output) {
-          this.recordReasoningItem(outItem);
-        }
-      }
+      for (const outItem of recordList(responseRec?.output)) this.recordReasoningItem(outItem);
       const out: DriverStreamEvent[] = [];
       const usage = parseOpenAiUsage(responseRec?.usage, 'responses');
-      if (usage !== null) {
-        out.push({ kind: 'usage', usage });
-      }
+      if (usage !== null) out.push({ kind: 'usage', usage });
       const incompleteDetails = isRecord(responseRec?.incomplete_details)
         ? responseRec.incomplete_details
         : null;
@@ -304,12 +263,7 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
           : this.sawFunctionCall
             ? 'tool-calls'
             : 'stop';
-      const replayState = this.buildReplayState();
-      out.push({
-        kind: 'finish',
-        reason,
-        ...(replayState !== undefined ? { replayState } : {}),
-      });
+      out.push(finishEvent(reason, this.buildReplayState()));
       return out;
     }
 
@@ -324,7 +278,7 @@ class OpenAiResponsesStreamParser implements DriverStreamParser {
 export const openAiResponsesDriver: ProtocolDriver = {
   protocol: 'openai/responses',
 
-  encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
+  encodeRequest(input) {
     const statelessSummary = input.statelessReasoningSummary === true;
     const responsesReasoningText = input.responsesReasoningText === true;
     const { instructions, input: wireInput } = encodeMessages(input.messages, statelessSummary);
@@ -334,18 +288,8 @@ export const openAiResponsesDriver: ProtocolDriver = {
     body.input = wireInput;
     body.stream = true;
     body.store = false;
-
-    if (
-      input.sessionId !== undefined &&
-      input.sessionId !== '' &&
-      body.prompt_cache_key === undefined
-    ) {
-      body.prompt_cache_key = input.sessionId;
-    }
-
-    if (instructions !== '') {
-      body.instructions = instructions;
-    }
+    setPromptCacheKey(body, input.sessionId);
+    if (instructions !== '') body.instructions = instructions;
 
     if (input.tools.length > 0) {
       body.tools = input.tools.map((tool) => ({
@@ -356,38 +300,27 @@ export const openAiResponsesDriver: ProtocolDriver = {
       }));
     }
 
-    if (input.maxOutputTokens !== undefined && input.maxOutputTokens > 0) {
-      body.max_output_tokens = input.maxOutputTokens;
-    }
-    if (typeof input.temperature === 'number' && Number.isFinite(input.temperature)) {
-      body.temperature = input.temperature;
-    }
+    applyMaxTokens(body, 'max_output_tokens', input.maxOutputTokens);
+    applySampling(body, input);
 
     if (input.isReasoning) {
-      if (statelessSummary || responsesReasoningText) {
-        if (input.reasoningEffort !== undefined) {
-          body.reasoning = { effort: input.reasoningEffort };
+      const plainSummary = statelessSummary || responsesReasoningText;
+      if (input.reasoningEffort !== undefined) {
+        body.reasoning = plainSummary
+          ? { effort: input.reasoningEffort }
+          : { effort: input.reasoningEffort, summary: 'auto' };
+      }
+      if (!plainSummary) {
+        const include = Array.isArray(body.include) ? [...body.include] : [];
+        if (!include.includes('reasoning.encrypted_content')) {
+          include.push('reasoning.encrypted_content');
         }
-      } else {
-        if (input.reasoningEffort !== undefined) {
-          body.reasoning = { effort: input.reasoningEffort, summary: 'auto' };
-        }
-        const existingInclude = Array.isArray(body.include) ? [...body.include] : [];
-        if (!existingInclude.includes('reasoning.encrypted_content')) {
-          existingInclude.push('reasoning.encrypted_content');
-        }
-        body.include = existingInclude;
+        body.include = include;
       }
     }
 
-    return {
-      path: OPENAI_RESPONSES_PATH,
-      headers: {},
-      body,
-    };
+    return { path: OPENAI_RESPONSES_PATH, headers: {}, body };
   },
 
-  createStreamParser(): DriverStreamParser {
-    return new OpenAiResponsesStreamParser();
-  },
+  createStreamParser: () => new OpenAiResponsesStreamParser(),
 };

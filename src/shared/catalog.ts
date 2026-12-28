@@ -25,6 +25,10 @@ export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export type CatalogLocale = 'zh' | 'en';
 
+function localized(locale: CatalogLocale, en: string, zh: string): string {
+  return locale === 'en' ? en : zh;
+}
+
 export const DEFAULT_REASONING_TIERS: readonly ReasoningEffort[] = Object.freeze([
   'low',
   'medium',
@@ -109,24 +113,15 @@ export function resolveModelReasoningOptions(
   entry: Pick<ModelCatalogEntry, 'isReasoning' | 'thinkingPolicy' | 'defaultReasoningEffort'>,
 ): ResolvedModelReasoningOptions | undefined {
   if (!entry.isReasoning) return undefined;
-
-  if (entry.thinkingPolicy !== undefined) {
-    const unique = new Set<ReasoningEffort>();
-    for (const spec of Object.values(entry.thinkingPolicy.levels)) {
-      unique.add(spec.effort);
-    }
-    if (unique.size > 0) {
-      const sorted = REASONING_EFFORTS.filter((effort) => unique.has(effort));
-      const fromDefaultLevel =
-        entry.thinkingPolicy.levels[entry.thinkingPolicy.defaultLevel]?.effort;
+  const policy = entry.thinkingPolicy;
+  if (policy !== undefined) {
+    const unique = new Set(Object.values(policy.levels).map((spec) => spec.effort));
+    const sorted = REASONING_EFFORTS.filter((effort) => unique.has(effort));
+    if (sorted.length > 0) {
       const defaultEffort =
-        (fromDefaultLevel !== undefined && unique.has(fromDefaultLevel)
-          ? fromDefaultLevel
-          : undefined) ??
-        (entry.defaultReasoningEffort !== undefined && unique.has(entry.defaultReasoningEffort)
-          ? entry.defaultReasoningEffort
-          : undefined) ??
-        sorted[sorted.length - 1]!;
+        [policy.levels[policy.defaultLevel]?.effort, entry.defaultReasoningEffort].find(
+          (effort): effort is ReasoningEffort => effort !== undefined && unique.has(effort),
+        ) ?? sorted[sorted.length - 1]!;
       return { efforts: sorted, defaultEffort };
     }
   }
@@ -183,7 +178,7 @@ export function formatBillingRate(
   locale: CatalogLocale = 'zh',
 ): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return '';
-  if (rate === 0) return locale === 'en' ? 'Free' : '免费';
+  if (rate === 0) return localized(locale, 'Free', '免费');
   return `x${rate.toFixed(2)}`;
 }
 
@@ -196,8 +191,8 @@ export function formatModelDisplayName(
   if (rate !== '') parts.push(rate);
   // Promotion text is delivered through `resolveModelBadge` (LlmModelInfo.badge), which a
   // selector renders beside the name; baking it in here would show the same label twice.
-  if (entry.isDefault === true) parts.push(locale === 'en' ? 'Default' : '默认');
-  if (entry.isNew === true) parts.push(locale === 'en' ? 'New' : '新');
+  if (entry.isDefault === true) parts.push(localized(locale, 'Default', '默认'));
+  if (entry.isNew === true) parts.push(localized(locale, 'New', '新'));
   return parts.join(' · ');
 }
 
@@ -227,14 +222,11 @@ export function describeModel(
   locale: CatalogLocale = 'zh',
 ): string {
   const rate = formatBillingRate(entry.billingRate, locale);
-  const modality =
-    locale === 'en'
-      ? entry.supportsImages
-        ? 'Vision'
-        : 'Text only'
-      : entry.supportsImages
-        ? '视觉'
-        : '仅文本';
+  const modality = localized(
+    locale,
+    entry.supportsImages ? 'Vision' : 'Text only',
+    entry.supportsImages ? '视觉' : '仅文本',
+  );
   return [
     protocolShortLabel(entry.format),
     modality,

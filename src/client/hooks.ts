@@ -28,9 +28,7 @@ export function useAbortableActions(): AbortableActions {
   const nextSignal = useCallback(() => {
     const controller = new AbortController();
     controllersRef.current.add(controller);
-    const release = () => {
-      controllersRef.current.delete(controller);
-    };
+    const release = () => void controllersRef.current.delete(controller);
     return { signal: controller.signal, release };
   }, []);
 

@@ -27,6 +27,21 @@ import type { SiteTransport } from './transport.js';
 
 const PROACTIVE_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 
+function applyIdentitySnapshot(
+  stored: StoredCredential,
+  identity: AccountIdentitySnapshot,
+): StoredCredential {
+  return {
+    ...stored,
+    accountTarget: identity.isBiz ? 'biz' : 'c',
+    user: {
+      ...stored.user,
+      organizationId: identity.organizationId ?? stored.user.organizationId,
+      teamId: identity.teamId ?? stored.user.teamId,
+    },
+  };
+}
+
 export class SiteCredentials {
   private refreshInflight: Promise<StoredCredential> | null = null;
   private proactiveRefreshCooldownUntil = 0;
@@ -51,26 +66,26 @@ export class SiteCredentials {
     return this.transport.forEndpoint(endpoint);
   }
 
-  gateway(cred: StoredCredential) {
-    const endpoint = resolveGatewayOrigin(cred, this.siteId);
+  private requestTarget(credential: StoredCredential) {
+    const endpoint = resolveGatewayOrigin(credential, this.siteId);
     return {
       siteId: this.siteId,
       endpoint,
-      token: cred.token,
       fetchImpl: this.transport.forEndpoint(endpoint),
       timeoutMs: this.requestTimeoutMs,
     };
   }
 
+  gateway(cred: StoredCredential) {
+    return { ...this.requestTarget(cred), token: cred.token };
+  }
+
   private auth(credential: StoredCredential) {
-    const endpoint = resolveGatewayOrigin(credential, this.siteId);
-    return {
-      siteId: this.siteId,
-      endpoint,
-      credential,
-      fetchImpl: this.transport.forEndpoint(endpoint),
-      timeoutMs: this.requestTimeoutMs,
-    };
+    return { ...this.requestTarget(credential), credential };
+  }
+
+  private missingCredentialError(): QwenError {
+    return new QwenError(QwenErrorCode.CREDENTIALS_MISSING, `未找到 ${this.site.label} 登录凭据。`);
   }
 
   async hasCredential(): Promise<boolean> {
@@ -83,10 +98,7 @@ export class SiteCredentials {
   ): Promise<StoredCredential> {
     const current = await this.store.read(this.siteId);
     if (current === undefined) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
+      throw this.missingCredentialError();
     }
 
     const now = opts.now ?? Date.now();
@@ -206,25 +218,15 @@ export class SiteCredentials {
   ): Promise<StoredCredential | undefined> {
     return this.store.update(this.siteId, async (stored) => {
       if (stored === undefined || stored.token !== expectedToken) return undefined;
-      const nextTarget = identity.isBiz ? 'biz' : 'c';
-      const nextOrgId = identity.organizationId ?? stored.user.organizationId;
-      const nextTeamId = identity.teamId ?? stored.user.teamId;
+      const next = applyIdentitySnapshot(stored, identity);
       if (
-        stored.accountTarget === nextTarget &&
-        stored.user.organizationId === nextOrgId &&
-        stored.user.teamId === nextTeamId
+        stored.accountTarget === next.accountTarget &&
+        stored.user.organizationId === next.user.organizationId &&
+        stored.user.teamId === next.user.teamId
       ) {
         return undefined;
       }
-      return {
-        ...stored,
-        accountTarget: nextTarget,
-        user: {
-          ...stored.user,
-          organizationId: nextOrgId,
-          teamId: nextTeamId,
-        },
-      };
+      return next;
     });
   }
 
@@ -246,10 +248,7 @@ export class SiteCredentials {
   private async refreshSerialized(now: number, force: boolean): Promise<StoredCredential> {
     const updated = await this.store.update(this.siteId, async (current) => {
       if (current === undefined) {
-        throw new QwenError(
-          QwenErrorCode.CREDENTIALS_MISSING,
-          `未找到 ${this.site.label} 登录凭据。`,
-        );
+        throw this.missingCredentialError();
       }
       if (!force && !isTokenExpired(current, computeRefreshSkewMs(current), now)) {
         return undefined;
@@ -269,15 +268,7 @@ export class SiteCredentials {
       ) {
         const resolved = await this.resolveMissingTeamId(effective);
         if (resolved !== null) {
-          effective = {
-            ...effective,
-            accountTarget: resolved.isBiz ? 'biz' : 'c',
-            user: {
-              ...effective.user,
-              organizationId: resolved.organizationId ?? effective.user.organizationId,
-              teamId: resolved.teamId ?? effective.user.teamId,
-            },
-          };
+          effective = applyIdentitySnapshot(effective, resolved);
         }
       }
 
@@ -303,10 +294,7 @@ export class SiteCredentials {
     });
 
     if (updated === undefined) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
+      throw this.missingCredentialError();
     }
     return updated;
   }

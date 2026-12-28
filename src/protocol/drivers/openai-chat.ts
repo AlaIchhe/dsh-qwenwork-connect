@@ -3,17 +3,29 @@
  * for QwenWork MaaS models whose `chat-modes-v2` format is `openai/chat-completions`.
  */
 
-import { parseUpstreamErrorText } from '../errors.js';
 import { asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
-import { joinText, modelDefaults, parseJsonRecord, toNonNegInt } from './common.js';
+import {
+  applyMaxTokens,
+  applySampling,
+  filledString,
+  firstFilledString,
+  imageParts,
+  joinText,
+  mapContentParts,
+  modelDefaults,
+  parseJsonRecord,
+  setPromptCacheKey,
+  toNonNegInt,
+  toolCallDelta,
+  upstreamErrorEvent,
+} from './common.js';
 import { imageDataUrl, parseOpenAiUsage } from './openai-common.js';
 import type {
   DriverContentPart,
-  DriverEncodedRequest,
   DriverFinishReason,
+  DriverImagePart,
   DriverMessage,
-  DriverRequestInput,
   DriverStreamEvent,
   DriverStreamParser,
   ProtocolDriver,
@@ -45,19 +57,13 @@ interface OpenAiWireMessage {
   }>;
 }
 
+const toImagePart = (part: DriverImagePart): OpenAiContentPart => ({
+  type: 'image_url',
+  image_url: { url: imageDataUrl(part) },
+});
+
 function toOpenAiParts(parts: readonly DriverContentPart[]): OpenAiContentPart[] {
-  const out: OpenAiContentPart[] = [];
-  for (const part of parts) {
-    if (part.type === 'text') {
-      if (part.text !== '') out.push({ type: 'text', text: part.text });
-    } else {
-      out.push({
-        type: 'image_url',
-        image_url: { url: imageDataUrl(part) },
-      });
-    }
-  }
-  return out;
+  return mapContentParts<OpenAiContentPart>(parts, (text) => ({ type: 'text', text }), toImagePart);
 }
 
 function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[] {
@@ -102,32 +108,19 @@ function encodeMessages(messages: readonly DriverMessage[]): OpenAiWireMessage[]
           tool_call_id: toolMsg.toolCallId,
           content: joinText(toolMsg.parts),
         });
-        for (const p of toolMsg.parts) {
-          if (p.type === 'image') {
-            trailingImages.push({
-              type: 'image_url',
-              image_url: { url: imageDataUrl(p) },
-            });
-          }
-        }
+        trailingImages.push(...imageParts(toolMsg.parts).map(toImagePart));
         j += 1;
       }
       i = j - 1;
       if (trailingImages.length > 0) {
-        out.push({
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Attached image(s) from tool result:' },
-            ...trailingImages,
-          ],
-        });
+        const prompt = { type: 'text' as const, text: 'Attached image(s) from tool result:' };
+        out.push({ role: 'user', content: [prompt, ...trailingImages] });
       }
       continue;
     }
 
     // User turn
-    const hasImage = msg.parts.some((p) => p.type === 'image');
-    if (hasImage) {
+    if (imageParts(msg.parts).length > 0) {
       out.push({ role: 'user', content: toOpenAiParts(msg.parts) });
     } else {
       const text = joinText(msg.parts);
@@ -153,15 +146,13 @@ class OpenAiChatStreamParser implements DriverStreamParser {
     if (parsed === null) return [];
 
     if (parsed.error !== undefined && parsed.error !== null) {
-      return [{ kind: 'error', error: parseUpstreamErrorText(event.data) }];
+      return [upstreamErrorEvent(event.data)];
     }
 
     const out: DriverStreamEvent[] = [];
 
     const usage = parseOpenAiUsage(parsed.usage, 'chat');
-    if (usage !== null) {
-      out.push({ kind: 'usage', usage });
-    }
+    if (usage !== null) out.push({ kind: 'usage', usage });
 
     const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
     const first = isRecord(choices[0]) ? choices[0] : null;
@@ -169,36 +160,25 @@ class OpenAiChatStreamParser implements DriverStreamParser {
 
     const delta = isRecord(first.delta) ? first.delta : null;
     if (delta !== null) {
-      const reasoning =
-        typeof delta.reasoning_content === 'string' && delta.reasoning_content !== ''
-          ? delta.reasoning_content
-          : typeof delta.reasoning === 'string' && delta.reasoning !== ''
-            ? delta.reasoning
-            : undefined;
-      if (reasoning !== undefined) {
-        out.push({ kind: 'reasoning-delta', text: reasoning });
-      }
+      const reasoning = firstFilledString(delta.reasoning_content, delta.reasoning);
+      if (reasoning !== undefined) out.push({ kind: 'reasoning-delta', text: reasoning });
 
-      if (typeof delta.content === 'string' && delta.content !== '') {
-        out.push({ kind: 'text-delta', text: delta.content });
-      }
+      const content = filledString(delta.content);
+      if (content !== undefined) out.push({ kind: 'text-delta', text: content });
 
       if (Array.isArray(delta.tool_calls)) {
         for (const rawTc of delta.tool_calls) {
           if (!isRecord(rawTc)) continue;
           this.sawToolCalls = true;
-          const slotIndex = toNonNegInt(rawTc.index) ?? 0;
-          const id = asNonEmptyString(rawTc.id) ?? undefined;
           const fn = isRecord(rawTc.function) ? rawTc.function : null;
-          const name = asNonEmptyString(fn?.name) ?? undefined;
-          const argumentsDelta = typeof fn?.arguments === 'string' ? fn.arguments : '';
-          out.push({
-            kind: 'tool-call-delta',
-            slotIndex,
-            ...(id !== undefined ? { id } : {}),
-            ...(name !== undefined ? { name } : {}),
-            argumentsDelta,
-          });
+          out.push(
+            toolCallDelta(
+              toNonNegInt(rawTc.index) ?? 0,
+              asNonEmptyString(rawTc.id) ?? undefined,
+              asNonEmptyString(fn?.name) ?? undefined,
+              typeof fn?.arguments === 'string' ? fn.arguments : '',
+            ),
+          );
         }
       }
     }
@@ -219,54 +199,31 @@ class OpenAiChatStreamParser implements DriverStreamParser {
 export const openAiChatDriver: ProtocolDriver = {
   protocol: 'openai/chat-completions',
 
-  encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
+  encodeRequest(input) {
     const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
 
     body.model = input.model;
     body.messages = encodeMessages(input.messages);
     body.stream = true;
     body.stream_options = { include_usage: true };
-    if (
-      input.sessionId !== undefined &&
-      input.sessionId !== '' &&
-      body.prompt_cache_key === undefined
-    ) {
-      body.prompt_cache_key = input.sessionId;
-    }
+    setPromptCacheKey(body, input.sessionId);
 
     if (input.tools.length > 0) {
       body.tools = input.tools.map((tool) => ({
         type: 'function',
-        function: {
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
-        },
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
       }));
     }
 
-    if (input.maxOutputTokens !== undefined && input.maxOutputTokens > 0) {
-      body.max_tokens = input.maxOutputTokens;
-    }
-    if (typeof input.temperature === 'number' && Number.isFinite(input.temperature)) {
-      body.temperature = input.temperature;
-    }
-    if (input.stop !== undefined && input.stop.length > 0) {
-      body.stop = [...input.stop];
-    }
+    applyMaxTokens(body, 'max_tokens', input.maxOutputTokens);
+    applySampling(body, input, 'stop');
 
     if (input.isReasoning && input.reasoningEffort !== undefined) {
       body.reasoning_effort = input.reasoningEffort;
     }
 
-    return {
-      path: OPENAI_CHAT_COMPLETIONS_PATH,
-      headers: {},
-      body,
-    };
+    return { path: OPENAI_CHAT_COMPLETIONS_PATH, headers: {}, body };
   },
 
-  createStreamParser(): DriverStreamParser {
-    return new OpenAiChatStreamParser();
-  },
+  createStreamParser: () => new OpenAiChatStreamParser(),
 };

@@ -3,12 +3,19 @@
  */
 
 import { isRecord } from '../http.js';
+import { filledString } from './common.js';
 
 function isEmptyObjectSchema(schema: Record<string, unknown>): boolean {
   if (schema.type !== 'object') return false;
   const props = schema.properties;
   const hasProps = isRecord(props) && Object.keys(props).length > 0;
   return !hasProps && schema.additionalProperties === undefined;
+}
+
+function convertList(list: readonly unknown[]): Record<string, unknown>[] {
+  return list
+    .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
+    .filter((item): item is Record<string, unknown> => item !== undefined);
 }
 
 export function convertJsonSchemaToGeminiOpenApiSchema(
@@ -21,24 +28,20 @@ export function convertJsonSchemaToGeminiOpenApiSchema(
   }
   if (!isRecord(schema)) return undefined;
 
+  const description = filledString(schema.description);
   if (isEmptyObjectSchema(schema)) {
     if (isRoot) return undefined;
-    return typeof schema.description === 'string' && schema.description !== ''
-      ? { type: 'object', description: schema.description }
-      : { type: 'object' };
+    return description !== undefined ? { type: 'object', description } : { type: 'object' };
   }
 
   const out: Record<string, unknown> = {};
-  if (typeof schema.description === 'string' && schema.description !== '') {
-    out.description = schema.description;
-  }
+  if (description !== undefined) out.description = description;
   if (Array.isArray(schema.required)) {
     const req = schema.required.filter((item): item is string => typeof item === 'string');
     if (req.length > 0) out.required = req;
   }
-  if (typeof schema.format === 'string' && schema.format !== '') {
-    out.format = schema.format;
-  }
+  const format = filledString(schema.format);
+  if (format !== undefined) out.format = format;
   if (schema.const !== undefined) {
     out.enum = [schema.const];
   }
@@ -57,8 +60,9 @@ export function convertJsonSchemaToGeminiOpenApiSchema(
       out.anyOf = nonNull.map((t) => ({ type: t }));
       if (hasNull) out.nullable = true;
     }
-  } else if (typeof schema.type === 'string' && schema.type !== '') {
-    out.type = schema.type;
+  } else {
+    const type = filledString(schema.type);
+    if (type !== undefined) out.type = type;
   }
 
   if (Array.isArray(schema.enum)) {
@@ -76,16 +80,12 @@ export function convertJsonSchemaToGeminiOpenApiSchema(
 
   if (schema.items !== undefined) {
     out.items = Array.isArray(schema.items)
-      ? schema.items
-          .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-          .filter((item): item is Record<string, unknown> => item !== undefined)
+      ? convertList(schema.items)
       : convertJsonSchemaToGeminiOpenApiSchema(schema.items, false);
   }
 
   if (Array.isArray(schema.allOf)) {
-    const allOf = schema.allOf
-      .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-      .filter((item): item is Record<string, unknown> => item !== undefined);
+    const allOf = convertList(schema.allOf);
     if (allOf.length > 0) out.allOf = allOf;
   }
 
@@ -99,9 +99,7 @@ export function convertJsonSchemaToGeminiOpenApiSchema(
         Object.assign(out, converted);
       }
     } else {
-      const converted = nonNull
-        .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-        .filter((item): item is Record<string, unknown> => item !== undefined);
+      const converted = convertList(nonNull);
       if (converted.length > 0) {
         out.anyOf = converted;
         if (hasNull) out.nullable = true;
@@ -110,9 +108,7 @@ export function convertJsonSchemaToGeminiOpenApiSchema(
   }
 
   if (Array.isArray(schema.oneOf)) {
-    const oneOf = schema.oneOf
-      .map((item) => convertJsonSchemaToGeminiOpenApiSchema(item, false))
-      .filter((item): item is Record<string, unknown> => item !== undefined);
+    const oneOf = convertList(schema.oneOf);
     if (oneOf.length > 0) out.oneOf = oneOf;
   }
 

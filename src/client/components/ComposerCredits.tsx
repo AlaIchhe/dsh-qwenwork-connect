@@ -95,9 +95,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       unavailable={!hasQuota}
       compact="auto"
       ariaLabel={`${displayPrefix} · ${value}`}
-      onRefresh={() => {
-        void handleRefresh();
-      }}
+      onRefresh={() => void handleRefresh()}
       refreshing={refreshing}
       refreshLabel={t('refresh')}
       refreshPlacement="header"

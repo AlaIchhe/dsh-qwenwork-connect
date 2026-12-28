@@ -83,33 +83,27 @@ export class QwenError extends Error {
   }
 }
 
+const RECOVERY_BY_CODE: Partial<Record<QwenErrorCodeValue, string>> = {
+  [QwenErrorCode.CREDENTIALS_MISSING]:
+    '请在 DSH「设置 → 千问办公」中点击登录，或使用 PAT / CLI 登录。',
+  [QwenErrorCode.TOKEN_EXPIRED_NO_REFRESH]: '登录态已失效，请重新登录。',
+  [QwenErrorCode.REFRESH_REJECTED]: '登录态已失效，请重新登录。',
+  [QwenErrorCode.API_UNAUTHORIZED]: '登录态已失效，请重新登录。',
+  [QwenErrorCode.REFRESH_NETWORK]: '请检查网络连接或代理设置后重试。',
+  [QwenErrorCode.MAAS_MINT_FAILED]:
+    '无法从 /api/desktop-sessions 签发 MaaS 会话令牌，请确认账号权限与网络连通性。',
+  [QwenErrorCode.MAAS_EXCHANGE_FAILED]: 'MaaS 会话令牌续签失败，系统将在下次请求时重新签发。',
+  [QwenErrorCode.PAT_INVALID]: 'Personal Access Token 无效或已过期，请重新生成后再试。',
+  [QwenErrorCode.CATALOG_SCHEMA_INVALID]:
+    '模型目录响应不符合 chat-modes-v2 契约，请检查网关版本或网络代理。',
+  [QwenErrorCode.TLS_CERTIFICATE]:
+    '请配置 vpc.caCertPath 指定企业根证书，或在受控内网显式开启 vpc.insecureTls。',
+  [QwenErrorCode.SSE_OVERFLOW]: '上游单个 SSE 事件超过 8 MiB 上限，请减少单次图片体积或拆分请求。',
+  [QwenErrorCode.LOGIN_TIMEOUT]: '浏览器授权已超时，请重新发起登录。',
+};
+
 function defaultRecovery(code: QwenErrorCodeValue): string {
-  switch (code) {
-    case QwenErrorCode.CREDENTIALS_MISSING:
-      return '请在 DSH「设置 → 千问办公」中点击登录，或使用 PAT / CLI 登录。';
-    case QwenErrorCode.TOKEN_EXPIRED_NO_REFRESH:
-    case QwenErrorCode.REFRESH_REJECTED:
-    case QwenErrorCode.API_UNAUTHORIZED:
-      return '登录态已失效，请重新登录。';
-    case QwenErrorCode.REFRESH_NETWORK:
-      return '请检查网络连接或代理设置后重试。';
-    case QwenErrorCode.MAAS_MINT_FAILED:
-      return '无法从 /api/desktop-sessions 签发 MaaS 会话令牌，请确认账号权限与网络连通性。';
-    case QwenErrorCode.MAAS_EXCHANGE_FAILED:
-      return 'MaaS 会话令牌续签失败，系统将在下次请求时重新签发。';
-    case QwenErrorCode.PAT_INVALID:
-      return 'Personal Access Token 无效或已过期，请重新生成后再试。';
-    case QwenErrorCode.CATALOG_SCHEMA_INVALID:
-      return '模型目录响应不符合 chat-modes-v2 契约，请检查网关版本或网络代理。';
-    case QwenErrorCode.TLS_CERTIFICATE:
-      return '请配置 vpc.caCertPath 指定企业根证书，或在受控内网显式开启 vpc.insecureTls。';
-    case QwenErrorCode.SSE_OVERFLOW:
-      return '上游单个 SSE 事件超过 8 MiB 上限，请减少单次图片体积或拆分请求。';
-    case QwenErrorCode.LOGIN_TIMEOUT:
-      return '浏览器授权已超时，请重新发起登录。';
-    default:
-      return '请稍后重试；若持续出现，请检查网络或重新登录。';
-  }
+  return RECOVERY_BY_CODE[code] ?? '请稍后重试；若持续出现，请检查网络或重新登录。';
 }
 
 export function isQwenError(error: unknown): error is QwenError {
@@ -241,6 +235,12 @@ export function parseRetryAfterHeader(value: string | null): number | undefined 
   return undefined;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 /** Internal only: inspect the complete envelope before producing a bounded, safe diagnostic. */
 function decodeUpstreamError(text: string): ParsedUpstreamFailure {
   const trimmed = text.trim();
@@ -249,31 +249,18 @@ function decodeUpstreamError(text: string): ParsedUpstreamFailure {
   }
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      const nested =
-        typeof rec.error === 'object' && rec.error !== null && !Array.isArray(rec.error)
-          ? (rec.error as Record<string, unknown>)
-          : rec;
+    const rec = asRecord(parsed);
+    if (rec !== undefined) {
+      const nested = asRecord(rec.error) ?? rec;
+      const str = (value: unknown, trimCheck = false): string | undefined => {
+        if (typeof value !== 'string') return undefined;
+        const text = trimCheck ? value.trim() : value;
+        return text !== '' ? text : undefined;
+      };
       const message =
-        (typeof nested.message === 'string' && nested.message.trim()) ||
-        (typeof rec.message === 'string' && rec.message.trim()) ||
-        (typeof rec.error === 'string' && rec.error.trim()) ||
-        trimmed;
-      const code =
-        typeof nested.code === 'string' && nested.code !== ''
-          ? nested.code
-          : typeof nested.status === 'string' && nested.status !== ''
-            ? nested.status
-            : typeof rec.code === 'string' && rec.code !== ''
-              ? rec.code
-              : undefined;
-      const type =
-        typeof nested.type === 'string' && nested.type !== ''
-          ? nested.type
-          : typeof rec.type === 'string' && rec.type !== ''
-            ? rec.type
-            : undefined;
+        str(nested.message, true) ?? str(rec.message, true) ?? str(rec.error, true) ?? trimmed;
+      const code = str(nested.code) ?? str(nested.status) ?? str(rec.code);
+      const type = str(nested.type) ?? str(rec.type);
       const status =
         typeof nested.code === 'number' && Number.isInteger(nested.code) && nested.code >= 400
           ? nested.code

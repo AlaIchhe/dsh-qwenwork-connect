@@ -67,6 +67,7 @@ import {
 } from './image-pipeline.js';
 import {
   assembleStream,
+  type LlmResponseIdentity,
   toLlmIdentity,
   type UpstreamIdentity,
   upstreamLlmError,
@@ -103,6 +104,18 @@ function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: signal.reason });
   }
+}
+
+function withResponseIdentity(error: LlmError, identity: LlmResponseIdentity): LlmError {
+  const failure = { ...identity, ...error.failure };
+  if (failure.requestId === error.failure.requestId && failure.traceId === error.failure.traceId) {
+    return error;
+  }
+  const enriched = LlmError.fromFailure(failure, { cause: error });
+  return enriched.failure.requestId === error.failure.requestId &&
+    enriched.failure.traceId === error.failure.traceId
+    ? error
+    : enriched;
 }
 
 function modelInfo(
@@ -162,19 +175,14 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
   override providerInfo(provider: string): LlmProviderInfo {
     const runtime = this.runtimeForProvider(provider);
-    return {
-      id: provider,
-      name: runtime.site.label,
-    };
+    return { id: provider, name: runtime.site.label };
   }
 
   override providerRetryPolicy(provider: string): ResolvedRetryPolicy {
     const siteId = siteIdOfProvider(provider);
     const runtime = siteId !== undefined ? this.runtimes.get(siteId) : undefined;
     const maxDelayMs = runtime?.config().retry.maxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
-    if (this.cachedRetryPolicy?.maxDelayMs === maxDelayMs) {
-      return this.cachedRetryPolicy.policy;
-    }
+    if (this.cachedRetryPolicy?.maxDelayMs === maxDelayMs) return this.cachedRetryPolicy.policy;
     const policy = resolveRetryPolicy(
       {
         mode: 'normal',
@@ -193,12 +201,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     const runtime = this.runtimeForProvider(provider);
-    if (!(await runtime.hasCredential())) {
-      return [];
-    }
-    if (!runtime.hasCatalogLoaded()) {
-      await runtime.refreshCatalog(false);
-    }
+    if (!(await runtime.hasCredential())) return [];
+    if (!runtime.hasCatalogLoaded()) await runtime.refreshCatalog(false);
     const tier = runtime.config().generation.contextWindowTier;
     return runtime
       .visibleModels()
@@ -210,8 +214,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     model: string,
     signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
-    const ctx = await this.resolveCallContext(provider, model, signal);
-    return ctx.resolvedModel;
+    return (await this.resolveCallContext(provider, model, signal)).resolvedModel;
   }
 
   override imageRequestPricing(
@@ -246,17 +249,10 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     signal?: AbortSignal,
   ): Promise<PreparedAdapterCall> {
     const ctx = await this.resolveCallContext(provider, model, signal);
-    return {
-      model: ctx.resolvedModel,
-      stream: (options) => this.streamWithContext(options, ctx),
-    };
+    return { model: ctx.resolvedModel, stream: (options) => this.streamWithContext(options, ctx) };
   }
 
-  override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return this.streamDirect(options);
-  }
-
-  private async *streamDirect(options: GenerateOptions): AsyncIterable<StreamChunk> {
+  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const ctx = await this.resolveCallContext(options.provider, options.model, options.signal);
     yield* this.streamWithContext(options, ctx);
   }
@@ -273,12 +269,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
   private runtimeForProvider(provider: string): SiteRuntime {
     const siteId = siteIdOfProvider(provider);
     const runtime = siteId !== undefined ? this.runtimes.get(siteId) : undefined;
-    if (runtime === undefined) {
+    if (runtime === undefined)
       throw new LlmError(
         `Provider "${provider}" is not owned by dsh-qwenwork-connect`,
         'NO_ADAPTER',
       );
-    }
     return runtime;
   }
 
@@ -317,21 +312,17 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     }
 
     const cfg = runtime.config();
-    const configuredMaxOutputTokens = cfg.generation.maxOutputTokens;
     const defaultMaxTokens =
-      configuredMaxOutputTokens > 0 ? configuredMaxOutputTokens : entry.maxTokens;
+      cfg.generation.maxOutputTokens > 0 ? cfg.generation.maxOutputTokens : entry.maxTokens;
 
     const reasoningOptions = resolveModelReasoningOptions(entry);
-    const reasoning: LlmModelReasoningInfo | undefined =
-      reasoningOptions !== undefined
-        ? {
-            efforts: reasoningOptions.efforts.map((level) => ({
-              id: ReasoningEffortId(level),
-              name: EFFORT_LABELS[level],
-            })),
-            defaultEffort: ReasoningEffortId(reasoningOptions.defaultEffort),
-          }
-        : undefined;
+    const reasoning: LlmModelReasoningInfo | undefined = reasoningOptions && {
+      efforts: reasoningOptions.efforts.map((level) => ({
+        id: ReasoningEffortId(level),
+        name: EFFORT_LABELS[level],
+      })),
+      defaultEffort: ReasoningEffortId(reasoningOptions.defaultEffort),
+    };
 
     const effectiveContextWindow = resolveModelContextWindow(
       entry,
@@ -381,11 +372,8 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     }
 
     const tools = serializeToolSchemas(options.tools);
-    const sessionId =
-      options.sessionId !== undefined && String(options.sessionId) !== ''
-        ? String(options.sessionId)
-        : crypto.randomUUID();
     const hasExplicitSession = options.sessionId !== undefined && String(options.sessionId) !== '';
+    const sessionId = hasExplicitSession ? String(options.sessionId) : crypto.randomUUID();
     const { mergeMode, mergeWindowMs } = cfg.billing;
     const mergeable = hasExplicitSession && options.purpose !== 'session-title';
     const turn =
@@ -432,16 +420,17 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
     });
 
     const scheduler = account?.scheduler ?? this.fallbackScheduler(pacingScope, runtime);
+    const liveMinIntervalMs = () => {
+      const livePacing = runtime.config().pacing;
+      const liveTarget = resolveModelPacingTarget(effectiveModel, livePacing);
+      return resolveModelMinIntervalMs(liveTarget.modelKey, liveTarget.bucketKey, livePacing);
+    };
 
     try {
       const pacingTarget = resolveModelPacingTarget(effectiveModel, runtime.config().pacing);
       const permit = await scheduler.acquire(pacingTarget.bucket, {
         signal: options.signal,
-        minIntervalMs: () => {
-          const livePacing = runtime.config().pacing;
-          const liveTarget = resolveModelPacingTarget(effectiveModel, livePacing);
-          return resolveModelMinIntervalMs(liveTarget.modelKey, liveTarget.bucketKey, livePacing);
-        },
+        minIntervalMs: liveMinIntervalMs,
       });
       permit.release();
       checkAbort(options.signal);
@@ -584,12 +573,11 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       yield finish;
     } catch (error) {
       if (error instanceof LlmError && error.code === 'RATE_LIMIT') {
-        const livePacing = runtime.config().pacing;
-        const liveTarget = resolveModelPacingTarget(effectiveModel, livePacing);
+        const liveTarget = resolveModelPacingTarget(effectiveModel, runtime.config().pacing);
         scheduler.recordRateLimit(
           liveTarget.bucket,
           error.failure?.providerRetryAfterMs,
-          resolveModelMinIntervalMs(liveTarget.modelKey, liveTarget.bucketKey, livePacing),
+          liveMinIntervalMs(),
         );
       }
       this.tracer?.record('stream-error', {
@@ -602,25 +590,9 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       if (options.signal?.aborted) {
         throw new LlmError('QwenWork request aborted', 'ABORTED', { cause: error, ...identity });
       }
-      if (account?.isDisposed) {
-        throw missingCredential(runtime);
-      }
+      if (account?.isDisposed) throw missingCredential(runtime);
       if (error instanceof LlmError) {
-        const failure = { ...identity, ...error.failure };
-        if (
-          failure.requestId === error.failure.requestId &&
-          failure.traceId === error.failure.traceId
-        ) {
-          throw error;
-        }
-        const enriched = LlmError.fromFailure(failure, { cause: error });
-        if (
-          enriched.failure.requestId === error.failure.requestId &&
-          enriched.failure.traceId === error.failure.traceId
-        ) {
-          throw error;
-        }
-        throw enriched;
+        throw withResponseIdentity(error, identity);
       }
       if (error instanceof DOMException && error.name === 'TimeoutError') {
         throw new LlmError(error.message || 'QwenWork request timed out', 'TIMEOUT', {

@@ -12,14 +12,26 @@
 import type { ReasoningEffort } from '../../shared/catalog.js';
 import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
 import type { SseEvent } from '../sse.js';
-import { modelDefaults, parseJsonRecord, replayPayload, toNonNegInt } from './common.js';
+import {
+  applyMaxTokens,
+  applySampling,
+  failureEvent,
+  finishEvent,
+  imageParts,
+  mapContentParts,
+  modelDefaults,
+  parseJsonRecord,
+  replayList,
+  textParts,
+  toNonNegInt,
+  toolCallDelta,
+} from './common.js';
 import { convertJsonSchemaToGeminiOpenApiSchema } from './gemini-schema.js';
 import type {
   DriverContentPart,
-  DriverEncodedRequest,
   DriverFinishReason,
+  DriverImagePart,
   DriverMessage,
-  DriverRequestInput,
   DriverStreamEvent,
   DriverStreamParser,
   NormalizedUsage,
@@ -77,12 +89,8 @@ interface GeminiReplayPayload {
 }
 
 function extractReplayParts(replayState: unknown): readonly GeminiPart[] | undefined {
-  const payload = replayPayload(replayState, 'gemini');
-  if (!Array.isArray(payload?.parts) || payload.parts.length === 0) {
-    return undefined;
-  }
   const parts: GeminiPart[] = [];
-  for (const item of payload.parts) {
+  for (const item of replayList(replayState, 'gemini', 'parts') ?? []) {
     if (!isRecord(item)) continue;
     if (typeof item.text === 'string') {
       const sig = asNonEmptyString(item.thoughtSignature);
@@ -98,11 +106,7 @@ function extractReplayParts(replayState: unknown): readonly GeminiPart[] | undef
       const args = isRecord(item.functionCall.args) ? { ...item.functionCall.args } : {};
       const sig = asNonEmptyString(item.thoughtSignature);
       parts.push({
-        functionCall: {
-          ...(id !== null ? { id } : {}),
-          name,
-          args,
-        },
+        functionCall: { ...(id !== null ? { id } : {}), name, args },
         ...(sig !== null ? { thoughtSignature: sig } : {}),
       });
     }
@@ -110,21 +114,12 @@ function extractReplayParts(replayState: unknown): readonly GeminiPart[] | undef
   return parts.length > 0 ? parts : undefined;
 }
 
+const inlineImage = (part: DriverImagePart): { inlineData: GeminiInlineData } => ({
+  inlineData: { mimeType: part.mediaType, data: part.base64Data },
+});
+
 function encodeContentParts(parts: readonly DriverContentPart[]): GeminiPart[] {
-  const out: GeminiPart[] = [];
-  for (const part of parts) {
-    if (part.type === 'text') {
-      if (part.text !== '') out.push({ text: part.text });
-    } else {
-      out.push({
-        inlineData: {
-          mimeType: part.mediaType,
-          data: part.base64Data,
-        },
-      });
-    }
-  }
-  return out;
+  return mapContentParts<GeminiPart>(parts, (text) => ({ text }), inlineImage);
 }
 
 function encodeMessages(messages: readonly DriverMessage[]): {
@@ -158,9 +153,7 @@ function encodeMessages(messages: readonly DriverMessage[]): {
 
     if (msg.role === 'assistant') {
       for (const tc of msg.toolCalls) {
-        if (tc.id !== '' && tc.name !== '') {
-          toolNameById.set(tc.id, tc.name);
-        }
+        if (tc.id !== '' && tc.name !== '') toolNameById.set(tc.id, tc.name);
       }
 
       const replayed = extractReplayParts(msg.replayState);
@@ -175,9 +168,7 @@ function encodeMessages(messages: readonly DriverMessage[]): {
       }
 
       const parts: GeminiPart[] = [];
-      if (msg.text !== '') {
-        parts.push({ text: msg.text });
-      }
+      if (msg.text !== '') parts.push({ text: msg.text });
       for (const tc of msg.toolCalls) {
         parts.push({
           functionCall: {
@@ -193,40 +184,21 @@ function encodeMessages(messages: readonly DriverMessage[]): {
 
     if (msg.role === 'tool') {
       const name = toolNameById.get(msg.toolCallId) ?? 'tool';
-      const texts: string[] = [];
-      const inlineParts: Array<{ inlineData: GeminiInlineData }> = [];
-      for (const part of msg.parts) {
-        if (part.type === 'text') {
-          if (part.text !== '') texts.push(part.text);
-        } else {
-          inlineParts.push({
-            inlineData: {
-              mimeType: part.mediaType,
-              data: part.base64Data,
-            },
-          });
-        }
-      }
+      const texts = textParts(msg.parts);
+      const inlineParts = imageParts(msg.parts).map(inlineImage);
       const content =
         texts.length > 0
           ? texts.join('\n')
           : msg.isError === true
             ? 'Tool execution failed.'
             : 'Tool executed successfully.';
-      pushRole('user', [
-        {
-          functionResponse: {
-            ...(msg.toolCallId !== '' ? { id: msg.toolCallId } : {}),
-            name,
-            response: {
-              name,
-              content,
-              ...(msg.isError === true ? { isError: true } : {}),
-            },
-            ...(inlineParts.length > 0 ? { parts: inlineParts } : {}),
-          },
-        },
-      ]);
+      const functionResponse = {
+        ...(msg.toolCallId !== '' ? { id: msg.toolCallId } : {}),
+        name,
+        response: { name, content, ...(msg.isError === true ? { isError: true } : {}) },
+        ...(inlineParts.length > 0 ? { parts: inlineParts } : {}),
+      };
+      pushRole('user', [{ functionResponse }]);
     }
   }
 
@@ -244,38 +216,32 @@ function buildThinkingConfig(
   effort: ReasoningEffort | undefined,
 ): Record<string, unknown> | undefined {
   if (!isReasoning) return undefined;
-  const isGemini25 = model.toLowerCase().includes('2.5');
+  const includeThoughts = effort !== 'none';
 
-  if (isGemini25) {
-    switch (effort) {
-      case 'none':
-        return { includeThoughts: false, thinkingBudget: 0 };
-      case 'minimal':
-      case 'low':
-        return { includeThoughts: true, thinkingBudget: 4096 };
-      case 'medium':
-        return { includeThoughts: true, thinkingBudget: 8192 };
-      case 'xhigh':
-      case 'max':
-        return { includeThoughts: true, thinkingBudget: 24576 };
-      default:
-        return { includeThoughts: true, thinkingBudget: 16000 };
-    }
+  if (model.toLowerCase().includes('2.5')) {
+    const thinkingBudget =
+      effort === 'none'
+        ? 0
+        : effort === 'minimal' || effort === 'low'
+          ? 4096
+          : effort === 'medium'
+            ? 8192
+            : effort === 'xhigh' || effort === 'max'
+              ? 24576
+              : 16000;
+    return { includeThoughts, thinkingBudget };
   }
 
   // Gemini 3+ (`thinkingLevel`: 'minimal' | 'low' | 'medium' | 'high')
-  switch (effort) {
-    case 'none':
-      return { includeThoughts: false, thinkingLevel: 'minimal' };
-    case 'minimal':
-      return { includeThoughts: true, thinkingLevel: 'minimal' };
-    case 'low':
-      return { includeThoughts: true, thinkingLevel: 'low' };
-    case 'medium':
-      return { includeThoughts: true, thinkingLevel: 'medium' };
-    default:
-      return { includeThoughts: true, thinkingLevel: 'high' };
-  }
+  const thinkingLevel =
+    effort === 'none' || effort === 'minimal'
+      ? 'minimal'
+      : effort === 'low'
+        ? 'low'
+        : effort === 'medium'
+          ? 'medium'
+          : 'high';
+  return { includeThoughts, thinkingLevel };
 }
 
 function parseGeminiUsage(raw: unknown): NormalizedUsage | null {
@@ -297,26 +263,14 @@ function parseGeminiUsage(raw: unknown): NormalizedUsage | null {
 
   const rawPrompt = promptTotal ?? 0;
   const cacheRead = Math.min(cached ?? 0, rawPrompt);
-  const inputTokens = Math.max(0, rawPrompt - cacheRead);
   const outputTokens = (candidates ?? 0) + (thoughts ?? 0);
-  const totalTokens = total ?? rawPrompt + outputTokens;
-
   return {
-    inputTokens,
+    inputTokens: Math.max(0, rawPrompt - cacheRead),
     outputTokens,
-    totalTokens,
+    totalTokens: total ?? rawPrompt + outputTokens,
     ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
     ...(thoughts !== undefined && thoughts > 0 ? { reasoningTokens: thoughts } : {}),
   };
-}
-
-function mapGeminiFinishReason(
-  finishReason: string | null,
-  hasToolCalls: boolean,
-): DriverFinishReason {
-  if (finishReason === 'MAX_TOKENS') return 'max-tokens';
-  if (hasToolCalls) return 'tool-calls';
-  return 'stop';
 }
 
 function serializeFunctionCallArgs(args: unknown): string {
@@ -373,17 +327,13 @@ class GeminiStreamParser implements DriverStreamParser {
     if (isRecord(parsed.error)) {
       const err = parsed.error;
       const status = asFiniteNumber(err.code) ?? undefined;
-      const message = asNonEmptyString(err.message) ?? 'Gemini upstream stream error';
       const code = asNonEmptyString(err.status) ?? undefined;
       return [
-        {
-          kind: 'error',
-          error: {
-            ...(status !== undefined ? { status } : {}),
-            message,
-            ...(code !== undefined ? { code } : {}),
-          },
-        },
+        failureEvent({
+          ...(status !== undefined ? { status } : {}),
+          message: asNonEmptyString(err.message) ?? 'Gemini upstream stream error',
+          ...(code !== undefined ? { code } : {}),
+        }),
       ];
     }
 
@@ -409,12 +359,8 @@ class GeminiStreamParser implements DriverStreamParser {
       if (typeof rawPart.text === 'string') {
         const isThought = rawPart.thought === true;
         this.appendTextReplay(rawPart.text, isThought, signature);
-        if (rawPart.text.length > 0) {
-          out.push({
-            kind: isThought ? 'reasoning-delta' : 'text-delta',
-            text: rawPart.text,
-          });
-        }
+        if (rawPart.text !== '')
+          out.push({ kind: isThought ? 'reasoning-delta' : 'text-delta', text: rawPart.text });
         continue;
       }
 
@@ -434,13 +380,7 @@ class GeminiStreamParser implements DriverStreamParser {
         });
 
         this.hasToolCalls = true;
-        out.push({
-          kind: 'tool-call-delta',
-          slotIndex,
-          id,
-          name,
-          argumentsDelta: argsJson,
-        });
+        out.push(toolCallDelta(slotIndex, id, name, argsJson));
       }
     }
 
@@ -451,18 +391,14 @@ class GeminiStreamParser implements DriverStreamParser {
         !this.hasToolCalls &&
         this.replayParts.length === 0
       ) {
-        out.push({
-          kind: 'error',
-          error: {
-            message:
-              asNonEmptyString(first.finishMessage) ?? 'Gemini returned MALFORMED_FUNCTION_CALL',
-            code: 'MALFORMED_FUNCTION_CALL',
-          },
-        });
+        const message =
+          asNonEmptyString(first.finishMessage) ?? 'Gemini returned MALFORMED_FUNCTION_CALL';
+        out.push(failureEvent({ message, code: 'MALFORMED_FUNCTION_CALL' }));
         this.finished = true;
         return out;
       }
-      this.finishReason = mapGeminiFinishReason(rawFinish, this.hasToolCalls);
+      this.finishReason =
+        rawFinish === 'MAX_TOKENS' ? 'max-tokens' : this.hasToolCalls ? 'tool-calls' : 'stop';
     }
 
     return out;
@@ -472,16 +408,9 @@ class GeminiStreamParser implements DriverStreamParser {
     if (this.finished) return [];
     this.finished = true;
     const out: DriverStreamEvent[] = [];
-    if (this.latestUsage !== null) {
-      out.push({ kind: 'usage', usage: this.latestUsage });
-    }
+    if (this.latestUsage !== null) out.push({ kind: 'usage', usage: this.latestUsage });
     if (this.finishReason !== null) {
-      const replayState = this.buildReplayState();
-      out.push({
-        kind: 'finish',
-        reason: this.finishReason,
-        ...(replayState !== undefined ? { replayState } : {}),
-      });
+      out.push(finishEvent(this.finishReason, this.buildReplayState()));
     }
     return out;
   }
@@ -490,7 +419,7 @@ class GeminiStreamParser implements DriverStreamParser {
 export const geminiGenerateContentDriver: ProtocolDriver = {
   protocol: 'gemini',
 
-  encodeRequest(input: DriverRequestInput): DriverEncodedRequest {
+  encodeRequest(input) {
     const { systemInstruction, contents } = encodeMessages(input.messages);
 
     const rawGenConfig =
@@ -498,23 +427,14 @@ export const geminiGenerateContentDriver: ProtocolDriver = {
         ? input.modelParams.generationConfig
         : undefined;
     const generationConfig = modelDefaults(rawGenConfig, PROTECTED_GENERATION_KEYS);
-    if (typeof input.maxOutputTokens === 'number' && input.maxOutputTokens > 0) {
-      generationConfig.maxOutputTokens = input.maxOutputTokens;
-    }
-    if (typeof input.temperature === 'number' && Number.isFinite(input.temperature)) {
-      generationConfig.temperature = input.temperature;
-    }
-    if (Array.isArray(input.stop) && input.stop.length > 0) {
-      generationConfig.stopSequences = [...input.stop];
-    }
+    applyMaxTokens(generationConfig, 'maxOutputTokens', input.maxOutputTokens);
+    applySampling(generationConfig, input, 'stopSequences');
     const thinkingConfig = buildThinkingConfig(
       input.model,
       input.isReasoning,
       input.reasoningEffort,
     );
-    if (thinkingConfig !== undefined) {
-      generationConfig.thinkingConfig = thinkingConfig;
-    }
+    if (thinkingConfig !== undefined) generationConfig.thinkingConfig = thinkingConfig;
 
     const body = modelDefaults(input.modelParams, PROTECTED_KEYS);
     body.model = input.model;
@@ -522,35 +442,24 @@ export const geminiGenerateContentDriver: ProtocolDriver = {
     if (systemInstruction !== undefined) body.systemInstruction = systemInstruction;
     body.contents = contents;
 
-    if (Object.keys(generationConfig).length > 0) {
-      body.generationConfig = generationConfig;
-    }
+    if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
 
     if (input.tools.length > 0) {
-      body.tools = [
-        {
-          functionDeclarations: input.tools.map((tool) => {
-            const parameters = convertJsonSchemaToGeminiOpenApiSchema(tool.parameters, true);
-            return {
-              name: tool.name,
-              description: tool.description,
-              ...(parameters !== undefined ? { parameters } : {}),
-            };
-          }),
-        },
-      ];
+      const functionDeclarations = input.tools.map((tool) => {
+        const parameters = convertJsonSchemaToGeminiOpenApiSchema(tool.parameters, true);
+        return {
+          name: tool.name,
+          description: tool.description,
+          ...(parameters !== undefined ? { parameters } : {}),
+        };
+      });
+      body.tools = [{ functionDeclarations }];
     }
 
-    return {
-      path: GEMINI_CONTENTS_PATH,
-      headers: {},
-      body,
-    };
+    return { path: GEMINI_CONTENTS_PATH, headers: {}, body };
   },
 
-  createStreamParser(): DriverStreamParser {
-    return new GeminiStreamParser();
-  },
+  createStreamParser: () => new GeminiStreamParser(),
 };
 
 export { convertJsonSchemaToGeminiOpenApiSchema };

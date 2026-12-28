@@ -26,19 +26,16 @@ export function buildRefreshRequestBody(
 ): Record<string, unknown> {
   const site = siteOf(siteId);
   const teamId = credential.user.teamId?.trim() || null;
-  let base: Record<string, unknown>;
-  if (credential.accountTarget === 'biz') {
-    base =
-      teamId !== null
+  const base: Record<string, unknown> =
+    credential.accountTarget === 'biz'
+      ? teamId !== null
         ? { refresh_token: credential.refreshToken, target: 'biz', team_id: teamId }
         : {
             // Never emit target="biz" without team_id — gateway rejects it with
             // HTTP 400 INVALID_REFRESH_REQUEST (field: team_id, missing_required_field).
             refresh_token: credential.refreshToken,
-          };
-  } else {
-    base = { refresh_token: credential.refreshToken, target: 'c' };
-  }
+          }
+      : { refresh_token: credential.refreshToken, target: 'c' };
 
   return {
     ...base,

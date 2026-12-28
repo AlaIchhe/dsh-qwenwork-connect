@@ -157,6 +157,11 @@ export function SettingsSection(props: {
 
   const current = settings.value;
   const saveFailedPrefix = t('settingsSaveFailed');
+  const rowState = (field: keyof UiSettings) => ({
+    busy: settings.isPending(field),
+    error: formatRowError(settings.errorOf(field), saveFailedPrefix),
+    onRetry: () => void settings.retry(field),
+  });
 
   const customTiers = Array.from(
     new Set([confirmedSettings.contextWindowTier, current.contextWindowTier]),
@@ -183,16 +188,14 @@ export function SettingsSection(props: {
               description={t('privacyDataSharingHint')}
               busy={policy.isPending('mode')}
               error={formatRowError(policy.errorOf('mode'), t('privacySaveFailed'))}
-              onRetry={() => {
-                void policy.retry('mode');
-              }}
+              onRetry={() => void policy.retry('mode')}
               control={
                 <Switch
                   checked={policy.value.mode === 'shared'}
                   aria-label={t('privacyDataSharingSwitch')}
-                  onChange={(checked) => {
-                    void policy.setField('mode', checked ? 'shared' : 'private');
-                  }}
+                  onChange={(checked) =>
+                    void policy.setField('mode', checked ? 'shared' : 'private')
+                  }
                 />
               }
             />
@@ -214,19 +217,13 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsContextTier')}
           description={t('settingsContextTierHint')}
-          busy={settings.isPending('contextWindowTier')}
-          error={formatRowError(settings.errorOf('contextWindowTier'), saveFailedPrefix)}
-          onRetry={() => {
-            void settings.retry('contextWindowTier');
-          }}
+          {...rowState('contextWindowTier')}
           controlWidth="wide"
           control={
             <SegmentedControl
               ariaLabel={t('settingsContextTier')}
               value={String(current.contextWindowTier)}
-              onChange={(value) => {
-                void settings.setField('contextWindowTier', Number(value));
-              }}
+              onChange={(value) => void settings.setField('contextWindowTier', Number(value))}
               options={tierOptions}
             />
           }
@@ -235,18 +232,12 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsStallGuard')}
           description={t('settingsStallGuardHint')}
-          busy={settings.isPending('stallGuardEnabled')}
-          error={formatRowError(settings.errorOf('stallGuardEnabled'), saveFailedPrefix)}
-          onRetry={() => {
-            void settings.retry('stallGuardEnabled');
-          }}
+          {...rowState('stallGuardEnabled')}
           control={
             <Switch
               checked={current.stallGuardEnabled}
               aria-label={t('settingsStallGuard')}
-              onChange={(checked) => {
-                void settings.setField('stallGuardEnabled', checked);
-              }}
+              onChange={(checked) => void settings.setField('stallGuardEnabled', checked)}
             />
           }
         />
@@ -256,47 +247,31 @@ export function SettingsSection(props: {
         <SettingsRow
           title={t('settingsBillingTitleSync')}
           description={t('settingsBillingTitleSyncHint')}
-          busy={settings.isPending('billingSyncSessionTitle')}
-          error={formatRowError(settings.errorOf('billingSyncSessionTitle'), saveFailedPrefix)}
-          onRetry={() => {
-            void settings.retry('billingSyncSessionTitle');
-          }}
+          {...rowState('billingSyncSessionTitle')}
           control={
             <Switch
               checked={current.billingSyncSessionTitle}
               aria-label={t('settingsBillingTitleSync')}
-              onChange={(checked) => {
-                void settings.setField('billingSyncSessionTitle', checked);
-              }}
+              onChange={(checked) => void settings.setField('billingSyncSessionTitle', checked)}
             />
           }
         />
         <SettingsRow
           title={t('settingsBillingPerTurn')}
           description={t('settingsBillingPerTurnHint')}
-          busy={settings.isPending('billingPerTurn')}
-          error={formatRowError(settings.errorOf('billingPerTurn'), saveFailedPrefix)}
-          onRetry={() => {
-            void settings.retry('billingPerTurn');
-          }}
+          {...rowState('billingPerTurn')}
           control={
             <Switch
               checked={current.billingPerTurn}
               aria-label={t('settingsBillingPerTurn')}
-              onChange={(checked) => {
-                void settings.setField('billingPerTurn', checked);
-              }}
+              onChange={(checked) => void settings.setField('billingPerTurn', checked)}
             />
           }
         />
         <SettingsRow
           title={t('settingsBillingMerge')}
           description={t('settingsBillingMergeHint')}
-          busy={settings.isPending('billingMergeMode')}
-          error={formatRowError(settings.errorOf('billingMergeMode'), saveFailedPrefix)}
-          onRetry={() => {
-            void settings.retry('billingMergeMode');
-          }}
+          {...rowState('billingMergeMode')}
           controlWidth="wide"
           control={
             <SegmentedControl
@@ -327,19 +302,13 @@ export function SettingsSection(props: {
             sub
             title={t('settingsBillingWindowLength')}
             description={t('settingsBillingWindowHint')}
-            busy={settings.isPending('billingMergeWindowMin')}
-            error={formatRowError(settings.errorOf('billingMergeWindowMin'), saveFailedPrefix)}
-            onRetry={() => {
-              void settings.retry('billingMergeWindowMin');
-            }}
+            {...rowState('billingMergeWindowMin')}
             controlWidth="wide"
             control={
               <SegmentedControl
                 ariaLabel={t('settingsBillingWindowLength')}
                 value={String(current.billingMergeWindowMin)}
-                onChange={(value) => {
-                  void settings.setField('billingMergeWindowMin', Number(value));
-                }}
+                onChange={(value) => void settings.setField('billingMergeWindowMin', Number(value))}
                 options={mergeWindowOptions(t, current.billingMergeWindowMin)}
               />
             }

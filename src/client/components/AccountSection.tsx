@@ -42,6 +42,8 @@ interface LocalLoginState {
   readonly accountId?: string;
 }
 
+const STATUS_TONES = { 'signed-in': 'ok', 'signed-out': 'idle', unavailable: 'warn' } as const;
+
 function synthesizeAccountList(state: SiteStatusResponse | null): readonly SiteAccountItem[] {
   if (!state) return [];
   if (Array.isArray(state.accounts)) return state.accounts;
@@ -79,20 +81,13 @@ function accountPrimaryTitle(account: SiteAccountItem, t: TranslateFn): string {
 }
 
 function accountSubtitle(account: SiteAccountItem): string | undefined {
-  const parts: string[] = [];
-  if (account.alias && account.nickname && account.nickname !== account.alias) {
-    parts.push(account.nickname);
-  }
-  if (
-    account.account &&
-    account.account !== account.alias &&
-    account.account !== account.nickname
-  ) {
-    parts.push(account.account);
-  }
-  if (account.organizationName) {
-    parts.push(account.organizationName);
-  }
+  const parts = [
+    account.alias && account.nickname !== account.alias ? account.nickname : undefined,
+    account.account && account.account !== account.alias && account.account !== account.nickname
+      ? account.account
+      : undefined,
+    account.organizationName,
+  ].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
@@ -136,9 +131,7 @@ export function AccountSection(props: {
   const mutating = activatingId !== null || removingId !== null || renameBusy;
   const authPending = login?.phase === 'pending';
 
-  useEffect(() => {
-    onLogoutBusyChange?.(mutating);
-  }, [mutating, onLogoutBusyChange]);
+  useEffect(() => void onLogoutBusyChange?.(mutating), [mutating, onLogoutBusyChange]);
 
   useEffect(() => {
     if (login === null || login.phase !== 'pending') return undefined;
@@ -310,6 +303,53 @@ export function AccountSection(props: {
     Boolean(actionError) ||
     Boolean(!hasSavedAccounts && state?.error);
 
+  const loginNotices = (
+    <>
+      {authPending ? (
+        <Notice
+          kind="info"
+          action={
+            <Button size="sm" variant="subtle" onClick={() => void handleCancelLogin()}>
+              {t('cancelLogin')}
+            </Button>
+          }
+        >
+          {t('loginWaiting')}{' '}
+          {login?.url ? (
+            <a
+              href={login.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: 'var(--dpui-accent)' }}
+            >
+              {t('openAuthPage')}
+            </a>
+          ) : null}
+        </Notice>
+      ) : null}
+      {login?.phase === 'failed' && login.error ? (
+        <Notice kind="error" dismissible onDismiss={() => setLogin(null)}>
+          {login.error}
+        </Notice>
+      ) : null}
+      {actionError ? (
+        <Notice kind="error" dismissible onDismiss={() => setActionError(null)}>
+          {actionError}
+        </Notice>
+      ) : null}
+    </>
+  );
+
+  const patInputField = (
+    <SecretInput
+      value={patInput}
+      hideOnBlur
+      disabled={patBusy || loginBusy || authPending}
+      placeholder={t('patPlaceholder')}
+      onChange={(e) => setPatInput(e.target.value)}
+    />
+  );
+
   if (!hasSavedAccounts) {
     const statusTitle =
       state === null
@@ -344,9 +384,7 @@ export function AccountSection(props: {
                     variant="primary"
                     loading={loginBusy || authPending}
                     disabled={patBusy}
-                    onClick={() => {
-                      void handleStartLogin();
-                    }}
+                    onClick={() => void handleStartLogin()}
                   >
                     {authPending || loginBusy ? t('loggingIn') : t('signInAction')}
                   </Button>
@@ -357,20 +395,12 @@ export function AccountSection(props: {
                 title={t('patLogin')}
                 control={
                   <Row gap="8px" wrap>
-                    <SecretInput
-                      value={patInput}
-                      hideOnBlur
-                      disabled={patBusy || loginBusy || authPending}
-                      placeholder={t('patPlaceholder')}
-                      onChange={(e) => setPatInput(e.target.value)}
-                    />
+                    {patInputField}
                     <Button
                       variant="subtle"
                       loading={patBusy}
                       disabled={loginBusy || authPending || patInput.trim() === ''}
-                      onClick={() => {
-                        void handlePatLogin();
-                      }}
+                      onClick={() => void handlePatLogin()}
                     >
                       {patBusy ? t('patLoggingIn') : t('signInAction')}
                     </Button>
@@ -383,44 +413,7 @@ export function AccountSection(props: {
 
         {hasNotices ? (
           <Stack gap="8px" style={{ margin: '8px 0 12px' }}>
-            {authPending ? (
-              <Notice
-                kind="info"
-                action={
-                  <Button
-                    size="sm"
-                    variant="subtle"
-                    onClick={() => {
-                      void handleCancelLogin();
-                    }}
-                  >
-                    {t('cancelLogin')}
-                  </Button>
-                }
-              >
-                {t('loginWaiting')}{' '}
-                {login?.url ? (
-                  <a
-                    href={login.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    style={{ color: 'var(--dpui-accent)' }}
-                  >
-                    {t('openAuthPage')}
-                  </a>
-                ) : null}
-              </Notice>
-            ) : null}
-            {login?.phase === 'failed' && login.error ? (
-              <Notice kind="error" dismissible onDismiss={() => setLogin(null)}>
-                {login.error}
-              </Notice>
-            ) : null}
-            {actionError ? (
-              <Notice kind="error" dismissible onDismiss={() => setActionError(null)}>
-                {actionError}
-              </Notice>
-            ) : null}
+            {loginNotices}
             {state?.error ? <Notice kind="warn">{state.error.message}</Notice> : null}
           </Stack>
         ) : null}
@@ -446,9 +439,7 @@ export function AccountSection(props: {
               variant="primary"
               loading={loginBusy || (authPending && login?.mode !== 'relogin')}
               disabled={patBusy || authPending || mutating || externalBusy}
-              onClick={() => {
-                void handleStartLogin({ mode: 'add' });
-              }}
+              onClick={() => void handleStartLogin({ mode: 'add' })}
             >
               {t('addAccountBrowser')}
             </Button>
@@ -478,21 +469,13 @@ export function AccountSection(props: {
                   {t('addAccountPatTitle')}
                 </Text>
                 <Row gap="8px" wrap>
-                  <SecretInput
-                    value={patInput}
-                    hideOnBlur
-                    disabled={patBusy || loginBusy || authPending}
-                    placeholder={t('patPlaceholder')}
-                    onChange={(e) => setPatInput(e.target.value)}
-                  />
+                  {patInputField}
                   <Button
                     size="sm"
                     variant="primary"
                     loading={patBusy}
                     disabled={loginBusy || authPending || patInput.trim() === ''}
-                    onClick={() => {
-                      void handlePatLogin();
-                    }}
+                    onClick={() => void handlePatLogin()}
                   >
                     {patBusy ? t('patLoggingIn') : t('signInAction')}
                   </Button>
@@ -512,45 +495,7 @@ export function AccountSection(props: {
             </Card>
           ) : null}
 
-          {authPending ? (
-            <Notice
-              kind="info"
-              action={
-                <Button
-                  size="sm"
-                  variant="subtle"
-                  onClick={() => {
-                    void handleCancelLogin();
-                  }}
-                >
-                  {t('cancelLogin')}
-                </Button>
-              }
-            >
-              {t('loginWaiting')}{' '}
-              {login?.url ? (
-                <a
-                  href={login.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--dpui-accent)' }}
-                >
-                  {t('openAuthPage')}
-                </a>
-              ) : null}
-            </Notice>
-          ) : null}
-
-          {login?.phase === 'failed' && login.error ? (
-            <Notice kind="error" dismissible onDismiss={() => setLogin(null)}>
-              {login.error}
-            </Notice>
-          ) : null}
-          {actionError ? (
-            <Notice kind="error" dismissible onDismiss={() => setActionError(null)}>
-              {actionError}
-            </Notice>
-          ) : null}
+          {loginNotices}
 
           <Stack gap="10px">
             {accounts.map((account) => {
@@ -561,12 +506,7 @@ export function AccountSection(props: {
               const isRenaming = renamingId === account.id;
               const isRelogging =
                 authPending && login?.mode === 'relogin' && login.accountId === account.id;
-              const dotTone =
-                account.status === 'signed-in'
-                  ? 'ok'
-                  : account.status === 'unavailable'
-                    ? 'warn'
-                    : 'idle';
+              const dotTone = STATUS_TONES[account.status] ?? 'idle';
 
               return (
                 <Card key={account.id} as="article" active={account.active}>
@@ -593,9 +533,7 @@ export function AccountSection(props: {
                             variant="primary"
                             loading={isActivating}
                             disabled={mutating || externalBusy || authPending}
-                            onClick={() => {
-                              void handleActivate(account.id);
-                            }}
+                            onClick={() => void handleActivate(account.id)}
                           >
                             {isActivating ? t('accountSwitching') : t('accountUse')}
                           </Button>
@@ -633,9 +571,7 @@ export function AccountSection(props: {
                           label={isRemoving ? t('loggingOut') : t('accountRemove')}
                           confirmLabel={t('confirmRemoveAccount')}
                           disabled={mutating || externalBusy}
-                          onConfirm={() => {
-                            void handleRemove(account.id);
-                          }}
+                          onConfirm={() => void handleRemove(account.id)}
                         />
                       </Row>
                     </Row>
@@ -654,9 +590,7 @@ export function AccountSection(props: {
                           size="sm"
                           variant="primary"
                           loading={renameBusy}
-                          onClick={() => {
-                            void handleRenameSubmit(account.id);
-                          }}
+                          onClick={() => void handleRenameSubmit(account.id)}
                         >
                           {t('accountRenameSave')}
                         </Button>

@@ -101,28 +101,31 @@ function createAccountScopedStore(
   vaultStore: CredentialVaultStore,
   accountId: string,
 ): CredentialStore {
+  const find = (vault: SiteCredentialVault | undefined) =>
+    vault?.accounts.find((entry) => entry.id === accountId);
+  const replace = (
+    vault: SiteCredentialVault,
+    credential: StoredCredential,
+  ): SiteCredentialVault => ({
+    ...vault,
+    accounts: vault.accounts.map((entry) =>
+      entry.id === accountId ? { ...entry, credential } : entry,
+    ),
+  });
   return {
     async read(siteId) {
-      const vault = await vaultStore.readVault(siteId);
-      return vault?.accounts.find((entry) => entry.id === accountId)?.credential;
+      return find(await vaultStore.readVault(siteId))?.credential;
     },
     async write(siteId, credential) {
       await vaultStore.updateVault(siteId, async (current) => {
-        if (!current?.accounts.some((entry) => entry.id === accountId)) {
-          return undefined;
-        }
-        return {
-          ...current,
-          accounts: current.accounts.map((entry) =>
-            entry.id === accountId ? { ...entry, credential } : entry,
-          ),
-        };
+        if (!current || !find(current)) return undefined;
+        return replace(current, credential);
       });
     },
     async update(siteId, mutate) {
       let result: StoredCredential | undefined;
       await vaultStore.updateVault(siteId, async (current) => {
-        const existing = current?.accounts.find((entry) => entry.id === accountId);
+        const existing = find(current);
         const next = await mutate(existing?.credential);
         if (next === undefined) {
           result = existing?.credential;
@@ -133,12 +136,7 @@ function createAccountScopedStore(
           return undefined;
         }
         result = next;
-        return {
-          ...current,
-          accounts: current.accounts.map((entry) =>
-            entry.id === accountId ? { ...entry, credential: next } : entry,
-          ),
-        };
+        return replace(current, next);
       });
       return result;
     },
@@ -162,6 +160,56 @@ function labelForEntry(entry: StoredAccountEntry): string {
     entry.credential.user.email ??
     entry.id
   );
+}
+
+interface PreloadedAccountCard {
+  readonly status: SiteAccountItem['status'];
+  readonly overview?: AccountOverview;
+  readonly creditBaseline?: number;
+  readonly error?: SiteAccountItem['error'];
+}
+
+/** Signed-in account overview fields shared by account cards and the status response. */
+function overviewFields(
+  overview: AccountOverview,
+  cred: StoredCredential,
+  opts: { readonly creditBaseline?: number; readonly credentialEmailFallback?: boolean },
+) {
+  const { user, plan, quota, wallets } = overview;
+  return {
+    status: 'signed-in' as const,
+    nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
+    account:
+      user.email ??
+      user.username ??
+      (opts.credentialEmailFallback ? cred.user.email : undefined) ??
+      undefined,
+    ...(user.organizationName ? { organizationName: user.organizationName } : {}),
+    ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
+    ...(quota.used !== null ? { used: quota.used } : {}),
+    ...(quota.total !== null ? { total: quota.total } : {}),
+    ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
+    ...(plan.name ? { tierName: plan.name } : {}),
+    ...(plan.pid ? { tier: plan.pid } : {}),
+    isPersonal: plan.isPersonalVersion,
+    ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
+    ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
+    wallets,
+    ...(opts.creditBaseline !== undefined ? { creditBaseline: opts.creditBaseline } : {}),
+  };
+}
+
+function classifyFailure(cause: unknown) {
+  const auth = isAuthQwenError(cause);
+  return {
+    auth,
+    error: isQwenError(cause)
+      ? cause.toJSON()
+      : {
+          code: auth ? QwenErrorCode.API_UNAUTHORIZED : QwenErrorCode.API_ERROR,
+          message: redactSecrets(cause, 200),
+        },
+  };
 }
 
 export class SiteRuntime {
@@ -249,6 +297,22 @@ export class SiteRuntime {
       return this.accountRuntimes.get(this.currentActiveAccountId);
     }
     return undefined;
+  }
+
+  private missingCredentialError(): QwenError {
+    return new QwenError(QwenErrorCode.CREDENTIALS_MISSING, `未找到 ${this.site.label} 登录凭据。`);
+  }
+
+  private async requireAccountRuntime(accountId?: string): Promise<AccountRuntime> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) throw this.missingCredentialError();
+    return runtime;
+  }
+
+  private cardEntries(vault: SiteCredentialVault): readonly StoredAccountEntry[] {
+    return this.isMultiAccountStore
+      ? vault.accounts
+      : vault.accounts.map((entry) => ({ ...entry, id: LEGACY_SINGLE_ACCOUNT_ID }));
   }
 
   private ensureAccountRuntime(accountId: string): AccountRuntime {
@@ -380,13 +444,7 @@ export class SiteRuntime {
   async getValidCredential(
     opts: { forceRefresh?: boolean; now?: number; accountId?: string } = {},
   ): Promise<StoredCredential> {
-    const runtime = await this.resolveAccountRuntime(opts.accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(opts.accountId);
     return runtime.getValidCredential(opts);
   }
 
@@ -424,13 +482,7 @@ export class SiteRuntime {
     options: OpenModelStreamOptions,
     accountId?: string,
   ): Promise<OpenModelStreamResult> {
-    const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(accountId);
     return runtime.openModelStream(options);
   }
 
@@ -468,12 +520,7 @@ export class SiteRuntime {
     const runtime = await searchPreflight(deadline, params.signal, () =>
       this.resolveAccountRuntime(accountId),
     );
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    if (!runtime) throw this.missingCredentialError();
     return runtime.runWebSearch({ ...params, deadline });
   }
 
@@ -518,13 +565,7 @@ export class SiteRuntime {
   }
 
   async fetchAccountOverviewCached(force = false, accountId?: string): Promise<AccountOverview> {
-    const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(accountId);
     return runtime.fetchAccountOverviewCached(force);
   }
 
@@ -533,13 +574,7 @@ export class SiteRuntime {
     signal?: AbortSignal,
     accountId?: string,
   ): Promise<DataPolicyState> {
-    const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(accountId);
     return runtime.updateDataPolicy(mode, signal);
   }
 
@@ -548,12 +583,7 @@ export class SiteRuntime {
     active: boolean,
     force: boolean,
     signal?: AbortSignal,
-    preloaded?: {
-      readonly status: SiteAccountItem['status'];
-      readonly overview?: AccountOverview;
-      readonly creditBaseline?: number;
-      readonly error?: SiteAccountItem['error'];
-    },
+    preloaded?: PreloadedAccountCard,
   ): Promise<SiteAccountItem> {
     const runtime = this.ensureAccountRuntime(entry.id);
     const cred = entry.credential;
@@ -568,26 +598,12 @@ export class SiteRuntime {
 
     if (preloaded !== undefined) {
       if (preloaded.overview !== undefined) {
-        const { user, plan, quota, wallets } = preloaded.overview;
         return {
           ...base,
-          status: 'signed-in',
-          nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
-          account: user.email ?? user.username ?? cred.user.email ?? undefined,
-          ...(user.organizationName ? { organizationName: user.organizationName } : {}),
-          ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
-          ...(quota.used !== null ? { used: quota.used } : {}),
-          ...(quota.total !== null ? { total: quota.total } : {}),
-          ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
-          ...(plan.name ? { tierName: plan.name } : {}),
-          ...(plan.pid ? { tier: plan.pid } : {}),
-          isPersonal: plan.isPersonalVersion,
-          ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
-          ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
-          wallets,
-          ...(preloaded.creditBaseline !== undefined
-            ? { creditBaseline: preloaded.creditBaseline }
-            : {}),
+          ...overviewFields(preloaded.overview, cred, {
+            creditBaseline: preloaded.creditBaseline,
+            credentialEmailFallback: true,
+          }),
         };
       }
       return {
@@ -602,34 +618,16 @@ export class SiteRuntime {
     try {
       const overview = await runtime.fetchAccountOverviewCached(force);
       signal?.throwIfAborted();
-      const { user, plan, quota, wallets } = overview;
       return {
         ...base,
-        status: 'signed-in',
-        nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
-        account: user.email ?? user.username ?? cred.user.email ?? undefined,
-        ...(user.organizationName ? { organizationName: user.organizationName } : {}),
-        ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
-        ...(quota.used !== null ? { used: quota.used } : {}),
-        ...(quota.total !== null ? { total: quota.total } : {}),
-        ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
-        ...(plan.name ? { tierName: plan.name } : {}),
-        ...(plan.pid ? { tier: plan.pid } : {}),
-        isPersonal: plan.isPersonalVersion,
-        ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
-        ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
-        wallets,
-        creditBaseline: runtime.account.creditBaseline(overview),
+        ...overviewFields(overview, cred, {
+          creditBaseline: runtime.account.creditBaseline(overview),
+          credentialEmailFallback: true,
+        }),
       };
     } catch (cause) {
       if (signal?.aborted) throw cause;
-      const auth = isAuthQwenError(cause);
-      const error = isQwenError(cause)
-        ? cause.toJSON()
-        : {
-            code: auth ? QwenErrorCode.API_UNAUTHORIZED : QwenErrorCode.API_ERROR,
-            message: redactSecrets(cause, 200),
-          };
+      const { auth, error } = classifyFailure(cause);
       return {
         ...base,
         status: auth ? 'signed-out' : 'unavailable',
@@ -649,9 +647,7 @@ export class SiteRuntime {
       return { siteId: this.siteId, activeAccountId: null, accounts: [] };
     }
     const activeId = activeAccountOf(vault)?.id ?? null;
-    const entries = this.isMultiAccountStore
-      ? vault.accounts
-      : vault.accounts.map((entry) => ({ ...entry, id: LEGACY_SINGLE_ACCOUNT_ID }));
+    const entries = this.cardEntries(vault);
     const effectiveActiveId = this.isMultiAccountStore ? activeId : LEGACY_SINGLE_ACCOUNT_ID;
     const items = await Promise.all(
       entries.map((entry) =>
@@ -697,9 +693,7 @@ export class SiteRuntime {
     signal?.throwIfAborted();
     if (!vault || vault.accounts.length === 0) return signedOut;
 
-    const entries: readonly StoredAccountEntry[] = this.isMultiAccountStore
-      ? vault.accounts
-      : vault.accounts.map((entry) => ({ ...entry, id: LEGACY_SINGLE_ACCOUNT_ID }));
+    const entries = this.cardEntries(vault);
     const activeEntry = this.isMultiAccountStore ? activeAccountOf(vault) : entries[0];
     const targetEntry = opts.accountId
       ? entries.find((entry) => entry.id === opts.accountId)
@@ -731,12 +725,7 @@ export class SiteRuntime {
     const models = () =>
       catalogForCard(runtime.allModels(), this.disabledModels(), base.settings.contextWindowTier);
 
-    const buildAccountList = async (preloaded: {
-      readonly status: SiteAccountItem['status'];
-      readonly overview?: AccountOverview;
-      readonly creditBaseline?: number;
-      readonly error?: SiteAccountItem['error'];
-    }) => {
+    const buildAccountList = async (preloaded: PreloadedAccountCard) => {
       if (!includeAccounts) return undefined;
       return Promise.all(
         entries.map((entry) =>
@@ -757,7 +746,6 @@ export class SiteRuntime {
       const dataPolicy = await account.resolvePolicy(overview, force);
       signal?.throwIfAborted();
       if (account !== runtime.account || runtime.isDisposed) return signedOut;
-      const { user, plan, quota, wallets } = overview;
       const perf = runtime.perfSummary();
       const creditBaseline = account.creditBaseline(overview);
       const accounts = await buildAccountList({
@@ -768,21 +756,7 @@ export class SiteRuntime {
       signal?.throwIfAborted();
       return {
         ...connected,
-        status: 'signed-in',
-        nickname: user.name ?? user.username ?? cred.user.name ?? undefined,
-        account: user.email ?? user.username ?? undefined,
-        ...(user.organizationName ? { organizationName: user.organizationName } : {}),
-        ...(quota.remaining !== null ? { remaining: quota.remaining } : {}),
-        ...(quota.used !== null ? { used: quota.used } : {}),
-        ...(quota.total !== null ? { total: quota.total } : {}),
-        ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
-        ...(plan.name ? { tierName: plan.name } : {}),
-        ...(plan.pid ? { tier: plan.pid } : {}),
-        isPersonal: plan.isPersonalVersion,
-        ...(plan.nextDueDate ? { nextDueDate: plan.nextDueDate } : {}),
-        ...(quota.nextResetAt ? { nextResetAt: quota.nextResetAt } : {}),
-        wallets,
-        creditBaseline,
+        ...overviewFields(overview, cred, { creditBaseline }),
         ...(accounts !== undefined ? { accounts } : {}),
         models: models(),
         ...(perf ? { perf } : {}),
@@ -791,13 +765,7 @@ export class SiteRuntime {
     } catch (cause) {
       if (signal?.aborted) throw cause;
       if (account !== runtime.account || runtime.isDisposed) return signedOut;
-      const auth = isAuthQwenError(cause);
-      const error = isQwenError(cause)
-        ? cause.toJSON()
-        : {
-            code: auth ? QwenErrorCode.API_UNAUTHORIZED : QwenErrorCode.API_ERROR,
-            message: redactSecrets(cause, 200),
-          };
+      const { auth, error } = classifyFailure(cause);
       const accounts = await buildAccountList({
         status: auth ? 'signed-out' : 'unavailable',
         error,
@@ -823,13 +791,7 @@ export class SiteRuntime {
   }
 
   async listIdentities(signal?: AbortSignal, accountId?: string): Promise<IdentityItem[]> {
-    const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(accountId);
     return runtime.listIdentities(signal);
   }
 
@@ -839,13 +801,7 @@ export class SiteRuntime {
     accountId?: string,
   ): Promise<StoredCredential> {
     const scope = this.beginLogin(signal);
-    const runtime = await this.resolveAccountRuntime(accountId);
-    if (!runtime) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        `未找到 ${this.site.label} 登录凭据。`,
-      );
-    }
+    const runtime = await this.requireAccountRuntime(accountId);
     this.bumpSiteEpoch();
     const next = await runtime.switchIdentity(target, scope);
     const committed = await this.commitIdentitySwitch(runtime.accountId, next, scope);
@@ -1007,12 +963,7 @@ export class SiteRuntime {
     };
     const scope = this.beginLogin(opts.signal, opts.accountId);
     await this.validateReloginTarget(loginOpts);
-    const session = await createDeviceLoginSession({
-      siteId: this.siteId,
-      machineIdPath: this.options.machineIdPath,
-      fetchImpl: this.transport.forEndpoint(this.site.gateway),
-      signal: scope,
-    });
+    const session = await this.createDeviceLogin(scope);
     opts.onUrl?.(session.url);
     const cred = await session.wait(scope);
     const committed = await this.commitLogin(cred, scope, true, loginOpts);
@@ -1028,12 +979,7 @@ export class SiteRuntime {
     const mode: AccountLoginMode = opts.mode ?? 'add';
     await this.validateReloginTarget({ ...opts, mode });
     const signal = this.beginLogin(undefined, opts.accountId);
-    const session = await createDeviceLoginSession({
-      siteId: this.siteId,
-      machineIdPath: this.options.machineIdPath,
-      fetchImpl: this.transport.forEndpoint(this.site.gateway),
-      signal,
-    });
+    const session = await this.createDeviceLogin(signal);
     this.login = {
       ...IDLE,
       phase: 'pending',
@@ -1162,6 +1108,15 @@ export class SiteRuntime {
     return signal ? AbortSignal.any([scope, signal]) : scope;
   }
 
+  private createDeviceLogin(signal: AbortSignal) {
+    return createDeviceLoginSession({
+      siteId: this.siteId,
+      machineIdPath: this.options.machineIdPath,
+      fetchImpl: this.transport.forEndpoint(this.site.gateway),
+      signal,
+    });
+  }
+
   private enqueueIdentityWrite<T>(write: () => Promise<T>): Promise<T> {
     const run = this.identityWrites.then(write);
     this.identityWrites = run.then(
@@ -1169,6 +1124,20 @@ export class SiteRuntime {
       () => undefined,
     );
     return run;
+  }
+
+  private async writeLegacyCredential(cred: StoredCredential): Promise<void> {
+    await this.options.store.write(this.siteId, cred);
+    this.refreshAfterCredentialWrite(LEGACY_SINGLE_ACCOUNT_ID, true);
+  }
+
+  private refreshAfterCredentialWrite(accountId: string, ensureRuntime = false): void {
+    if (this.disposed) return;
+    this.bumpSiteEpoch();
+    const runtime = ensureRuntime
+      ? this.ensureAccountRuntime(accountId)
+      : this.accountRuntimes.get(accountId);
+    runtime?.resetIdentity();
   }
 
   private async commitIdentitySwitch(
@@ -1180,11 +1149,7 @@ export class SiteRuntime {
     await this.enqueueIdentityWrite(async () => {
       signal.throwIfAborted();
       if (!this.isMultiAccountStore) {
-        await this.options.store.write(this.siteId, cred);
-        if (!this.disposed) {
-          this.bumpSiteEpoch();
-          this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID).resetIdentity();
-        }
+        await this.writeLegacyCredential(cred);
         return;
       }
       const updated = await this.vaultStore.updateVault(this.siteId, async (current) => {
@@ -1201,10 +1166,7 @@ export class SiteRuntime {
         };
       });
       this.applyVaultSnapshot(updated);
-      if (!this.disposed) {
-        this.bumpSiteEpoch();
-        this.accountRuntimes.get(accountId)?.resetIdentity();
-      }
+      this.refreshAfterCredentialWrite(accountId);
     });
     signal.throwIfAborted();
     const targetRuntime = this.accountRuntimes.get(accountId);
@@ -1230,11 +1192,7 @@ export class SiteRuntime {
     await this.enqueueIdentityWrite(async () => {
       signal.throwIfAborted();
       if (!this.isMultiAccountStore && opts.mode !== 'relogin') {
-        await this.options.store.write(this.siteId, cred);
-        if (!this.disposed) {
-          this.bumpSiteEpoch();
-          this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID).resetIdentity();
-        }
+        await this.writeLegacyCredential(cred);
         return;
       }
       const prevActive = this.currentActiveAccountId;
@@ -1257,12 +1215,9 @@ export class SiteRuntime {
         committedId = this.isMultiAccountStore ? savedEntry.id : LEGACY_SINGLE_ACCOUNT_ID;
         committedAlias = savedEntry.alias;
       }
-      if (!this.disposed) {
-        this.bumpSiteEpoch();
-        this.accountRuntimes.get(committedId)?.resetIdentity();
-        if (prevActive !== this.currentActiveAccountId) {
-          this.options.onCatalogChanged?.(this.siteId);
-        }
+      this.refreshAfterCredentialWrite(committedId);
+      if (!this.disposed && prevActive !== this.currentActiveAccountId) {
+        this.options.onCatalogChanged?.(this.siteId);
       }
     });
     signal.throwIfAborted();

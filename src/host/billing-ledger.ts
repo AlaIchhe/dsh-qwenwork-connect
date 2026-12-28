@@ -72,16 +72,17 @@ export interface Attribution {
 const SLACK_BEFORE_MS = 2_000;
 const SLACK_AFTER_MS = 5 * 60_000;
 
-function spendOf(rows: readonly BillingLedgerRow[]): number {
+function totalsOf(rows: readonly BillingLedgerRow[]): {
+  readonly credits: number;
+  readonly transactions: number;
+} {
   let credits = 0;
-  for (const row of rows) credits -= row.amount;
-  return credits;
-}
-
-function transactionsOf(rows: readonly BillingLedgerRow[]): number {
-  let count = 0;
-  for (const row of rows) count += row.transactions;
-  return count;
+  let transactions = 0;
+  for (const row of rows) {
+    credits -= row.amount;
+    transactions += row.transactions;
+  }
+  return { credits, transactions };
 }
 
 function nextSpanStart(spans: readonly TurnSpan[], span: TurnSpan): number | undefined {
@@ -96,10 +97,8 @@ function nextSpanStart(spans: readonly TurnSpan[], span: TurnSpan): number | und
 function inSpan(row: BillingLedgerRow, span: TurnSpan, nextStart: number | undefined, now: number) {
   if (!Number.isFinite(row.epochMs)) return false;
   const rawEnd = span.endedAt ?? now;
-  const end =
-    nextStart === undefined
-      ? rawEnd + SLACK_AFTER_MS
-      : Math.min(rawEnd + SLACK_AFTER_MS, nextStart - SLACK_BEFORE_MS);
+  const slackEnd = rawEnd + SLACK_AFTER_MS;
+  const end = nextStart === undefined ? slackEnd : Math.min(slackEnd, nextStart - SLACK_BEFORE_MS);
   return row.epochMs >= span.startedAt - SLACK_BEFORE_MS && row.epochMs <= end;
 }
 
@@ -121,8 +120,7 @@ function attributeWithRows(input: AttributionInput) {
     rows,
     attribution: {
       match,
-      credits: spendOf(rows),
-      transactions: transactionsOf(rows),
+      ...totalsOf(rows),
       settling,
       sessionCredits,
       sessionRows,
@@ -131,21 +129,19 @@ function attributeWithRows(input: AttributionInput) {
 
   const span = input.spans.find((entry) => entry.turn === input.turn);
   const nextStart = span === undefined ? undefined : nextSpanStart(input.spans, span);
+  const spanEnd = span?.endedAt ?? nextStart;
   const spanSettling =
-    span === undefined
-      ? false
-      : (span.endedAt ?? nextStart) === undefined ||
-        now - (span.endedAt ?? nextStart)! < BILLING_SETTLE_WINDOW_MS;
+    span !== undefined && (spanEnd === undefined || now - spanEnd < BILLING_SETTLE_WINDOW_MS);
 
   if (input.mergeMode === 'turn') {
+    const expectedSubtasks = input.expectedSubtaskTurnIds;
     const exactSelf =
-      input.expectedTurnId !== undefined
-        ? selfRows.filter((row) => row.turnId === input.expectedTurnId)
-        : [];
-    const exactSubtasks =
-      input.expectedSubtaskTurnIds !== undefined && input.expectedSubtaskTurnIds.size > 0
-        ? subtaskRows.filter((row) => input.expectedSubtaskTurnIds!.has(row.turnId))
-        : [];
+      input.expectedTurnId === undefined
+        ? []
+        : selfRows.filter((row) => row.turnId === input.expectedTurnId);
+    const exactSubtasks = expectedSubtasks?.size
+      ? subtaskRows.filter((row) => expectedSubtasks.has(row.turnId))
+      : [];
     if (exactSelf.length > 0 || exactSubtasks.length > 0) {
       const seenSubtaskRows = new Set(exactSubtasks);
       const spanSubtasks =
@@ -255,7 +251,7 @@ export async function readTurnBilling(
   // When the session's own log metadata is available, require this exact turn to belong
   // to QwenWork. This blocks third-party sessions, mixed-provider turns, and inherited
   // parent turns inside side/rewind forks from querying this session's ledger.
-  if (history?.turnSites !== undefined && (turnSites === undefined || turnSites.length === 0)) {
+  if (history?.turnSites !== undefined && !turnSites?.length) {
     return failure('NOT_BILLED');
   }
   const baseSpans = history?.spans ?? [];
@@ -277,14 +273,13 @@ export async function readTurnBilling(
   const span = spans.find((entry) => entry.turn === params.turn);
   const boundSite = params.siteId ?? ids.siteId;
   const preferred = boundSite ?? SITE_CN;
-  const candidates =
-    turnSites !== undefined && turnSites.length > 0
-      ? params.siteId !== undefined && turnSites.includes(params.siteId)
-        ? [params.siteId]
-        : [...turnSites]
-      : boundSite === undefined
-        ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
-        : [preferred];
+  const candidates = turnSites?.length
+    ? params.siteId !== undefined && turnSites.includes(params.siteId)
+      ? [params.siteId]
+      : [...turnSites]
+    : boundSite === undefined
+      ? [preferred, ...[...deps.runtimes.keys()].filter((site) => site !== preferred)]
+      : [preferred];
 
   const root = ids.root;
   const subtaskIds = [...new Set(ids.subtasks)].filter((id) => id !== root);

@@ -129,24 +129,12 @@ function budgetExceededError(
 }
 
 export class WebSearchExecutor {
-  private readonly scheduler: RequestScheduler;
-  private readonly getConfig: () => ResolvedPluginConfig;
-  private readonly acquireSession: WebSearchExecutorOptions['acquireSession'];
-  private readonly invalidateSession: WebSearchExecutorOptions['invalidateSession'];
-  private readonly transport: SiteTransport;
-  private readonly getIdentitySignal: () => AbortSignal;
   private readonly requestTimeoutMs: number;
   private readonly now: () => number;
   private readonly random: () => number;
   private headerlessRateLimitStreak = 0;
 
-  constructor(options: WebSearchExecutorOptions) {
-    this.scheduler = options.scheduler;
-    this.getConfig = options.getConfig;
-    this.acquireSession = options.acquireSession;
-    this.invalidateSession = options.invalidateSession;
-    this.transport = options.transport;
-    this.getIdentitySignal = options.getIdentitySignal;
+  constructor(private readonly options: WebSearchExecutorOptions) {
     this.requestTimeoutMs = options.requestTimeoutMs ?? WEB_SEARCH_SINGLE_ATTEMPT_TIMEOUT_MS;
     this.now = options.now ?? (() => performance.now());
     this.random = options.random ?? Math.random;
@@ -154,21 +142,15 @@ export class WebSearchExecutor {
 
   async execute(params: WebSearchOptions): Promise<WebSearchResponse> {
     params.signal?.throwIfAborted();
-    const identitySignal = this.getIdentitySignal();
-    if (identitySignal.aborted) {
-      throw new QwenError(
-        QwenErrorCode.CREDENTIALS_MISSING,
-        '当前账号已注销或切换身份，搜索已取消。',
-        { cause: identitySignal.reason },
-      );
-    }
+    const identitySignal = this.options.getIdentitySignal();
+    this.throwIfCancelled(params.signal, identitySignal);
 
     const baseSignal = params.signal
       ? AbortSignal.any([params.signal, identitySignal])
       : identitySignal;
     const deadline = Math.min(
       params.deadline ?? Infinity,
-      this.now() + this.getConfig().webSearch.totalTimeoutMs,
+      this.now() + this.options.getConfig().webSearch.totalTimeoutMs,
     );
 
     let authRetried = false;
@@ -181,7 +163,7 @@ export class WebSearchExecutor {
 
       let permit: Awaited<ReturnType<RequestScheduler['acquire']>>;
       try {
-        permit = await this.scheduler.acquire(WEB_SEARCH_BUCKET, {
+        permit = await this.options.scheduler.acquire(WEB_SEARCH_BUCKET, {
           signal: baseSignal,
           deadline,
           deferStart: true,
@@ -228,14 +210,14 @@ export class WebSearchExecutor {
           baseSignal,
           sessionRemaining,
           async (stepSignal) => {
-            const maas = await this.acquireSession({
+            const maas = await this.options.acquireSession({
               sessionId: params.sessionId,
               signal: stepSignal,
             });
             stepSignal.throwIfAborted();
-            const fetchImpl = this.transport.prepareEndpoint
-              ? await waitFor(this.transport.prepareEndpoint(maas.baseUrl), stepSignal)
-              : this.transport.forEndpoint(maas.baseUrl);
+            const fetchImpl = this.options.transport.prepareEndpoint
+              ? await waitFor(this.options.transport.prepareEndpoint(maas.baseUrl), stepSignal)
+              : this.options.transport.forEndpoint(maas.baseUrl);
             return { maas, fetchImpl };
           },
         );
@@ -271,7 +253,7 @@ export class WebSearchExecutor {
         if (searchPhase && isQwenError(error)) {
           if (error.status === 401 && currentCredentialId !== undefined) {
             // Invalidate before releasing the slot, even if this caller cannot retry.
-            this.invalidateSession(params.sessionId, currentCredentialId);
+            this.options.invalidateSession(params.sessionId, currentCredentialId);
             if (!authRetried && totalAttempts < MAX_TOTAL_SEARCH_ATTEMPTS) {
               authRetried = true;
               retryAction = 'auth';
@@ -280,14 +262,14 @@ export class WebSearchExecutor {
             // Record shared cooldown BEFORE permit.release() runs in finally.
             if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
               this.headerlessRateLimitStreak = 0;
-              this.scheduler.recordRateLimit(WEB_SEARCH_BUCKET, error.retryAfterMs);
+              this.options.scheduler.recordRateLimit(WEB_SEARCH_BUCKET, error.retryAfterMs);
             } else {
               this.headerlessRateLimitStreak += 1;
               const fallbackMs = this.computeHeaderlessBackoffMs(this.headerlessRateLimitStreak);
-              this.scheduler.recordRateLimit(WEB_SEARCH_BUCKET, undefined, fallbackMs);
+              this.options.scheduler.recordRateLimit(WEB_SEARCH_BUCKET, undefined, fallbackMs);
             }
             lastRateLimitError = error;
-            const maxRetries = this.getConfig().webSearch.maxRetries;
+            const maxRetries = this.options.getConfig().webSearch.maxRetries;
             if (rateLimitRetries < maxRetries && totalAttempts < MAX_TOTAL_SEARCH_ATTEMPTS) {
               rateLimitRetries += 1;
               retryAction = 'rate-limit';

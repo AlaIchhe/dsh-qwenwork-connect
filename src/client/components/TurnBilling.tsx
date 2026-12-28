@@ -47,14 +47,12 @@ type TurnRouteInfo =
   | { readonly kind: 'unknown' };
 
 function routeOf(turn: DshTurnLocation): TurnRouteInfo {
-  const tail = readTurnTailData(turn);
-  const routes = tail?.tokenUsage?.routes;
+  const routes = readTurnTailData(turn)?.tokenUsage?.routes;
   if (!Array.isArray(routes) || routes.length === 0) return { kind: 'unknown' };
-  for (const route of routes) {
-    const siteId = siteIdOfProvider(route?.provider);
-    if (siteId !== undefined) return { kind: 'qwenwork', siteId };
-  }
-  return { kind: 'none' };
+  const siteId = routes
+    .map((route) => siteIdOfProvider(route?.provider))
+    .find((id) => id !== undefined);
+  return siteId === undefined ? { kind: 'none' } : { kind: 'qwenwork', siteId };
 }
 
 const leadingOf = (siteId?: SiteId): string => (siteId === 'intl' ? 'QwenWork (.ai)' : 'QwenWork');
@@ -103,72 +101,66 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
     active,
   );
 
-  if (!active) return null;
+  if (!active || data?.error?.code === 'NOT_BILLED') return null;
+
+  let items: TurnUsageMetric[];
+  let tooltip: string;
+  let ariaLabel: string | undefined;
+  let leadingSiteId: SiteId | undefined = siteId;
 
   if (data === undefined) {
-    return (
-      <div style={RIGHT_ALIGN_STYLE}>
-        <TurnUsageLine
-          leading={leadingOf(siteId)}
-          items={loading ? [] : [{ id: 'status', value: t('billingTurnUnavailable') }]}
-          loading={loading}
-          loadingLabel={t('billingTurnPending')}
-          tooltip={t('billingTurnTitle')}
-          onRefresh={() => refresh(true)}
-          refreshing={loading}
-          refreshLabel={t('refresh')}
-        />
-      </div>
-    );
-  }
-
-  if (data.error?.code === 'NOT_BILLED') return null;
-
-  const incomplete =
-    data.incomplete ||
-    data.error?.code === 'LEDGER_UNAVAILABLE' ||
-    data.error?.code === 'LEDGER_DENIED';
-  const unknown =
-    data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
-  const unavailable = unknown && data.session.rows === 0;
-  const estimated = data.match !== 'exact' && data.match !== 'span';
-  const hint = tooltipOf(data, t);
-  const items: TurnUsageMetric[] = [
-    {
-      id: 'requests',
-      label: `${t('billingTurnRequests')}:`,
-      value: unknown ? '--' : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
-    },
-    {
-      id: 'credits',
-      label: `${t('credits')}:`,
-      value: unavailable
-        ? t('billingTurnUnavailable')
-        : unknown
-          ? '--'
-          : formatCredits(data.credits),
-      approximate: !unknown && estimated,
-      ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
-    },
-    {
-      id: 'total',
-      label: `${t('billingSessionTotal')}:`,
-      value: unavailable ? '--' : formatCredits(data.session.credits),
-    },
-  ];
-
-  if (incomplete && !unavailable) {
-    items.push({ id: 'partial', value: t('billingTurnIncomplete'), tone: 'warn' });
+    items = loading ? [] : [{ id: 'status', value: t('billingTurnUnavailable') }];
+    tooltip = t('billingTurnTitle');
+  } else {
+    const incomplete =
+      data.incomplete ||
+      data.error?.code === 'LEDGER_UNAVAILABLE' ||
+      data.error?.code === 'LEDGER_DENIED';
+    const unknown =
+      data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
+    const unavailable = unknown && data.session.rows === 0;
+    const estimated = data.match !== 'exact' && data.match !== 'span';
+    const hint = tooltipOf(data, t);
+    leadingSiteId = data.siteId;
+    tooltip = hint;
+    ariaLabel = `${t('billingTurnTitle')} ${hint}`;
+    items = [
+      {
+        id: 'requests',
+        label: `${t('billingTurnRequests')}:`,
+        value: unknown ? '--' : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
+      },
+      {
+        id: 'credits',
+        label: `${t('credits')}:`,
+        value: unavailable
+          ? t('billingTurnUnavailable')
+          : unknown
+            ? '--'
+            : formatCredits(data.credits),
+        approximate: !unknown && estimated,
+        ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
+      },
+      {
+        id: 'total',
+        label: `${t('billingSessionTotal')}:`,
+        value: unavailable ? '--' : formatCredits(data.session.credits),
+      },
+    ];
+    if (incomplete && !unavailable) {
+      items.push({ id: 'partial', value: t('billingTurnIncomplete'), tone: 'warn' });
+    }
   }
 
   return (
     <div style={RIGHT_ALIGN_STYLE}>
       <TurnUsageLine
-        leading={leadingOf(data.siteId)}
+        leading={leadingOf(leadingSiteId)}
         items={items}
         loading={loading}
-        tooltip={hint}
-        ariaLabel={`${t('billingTurnTitle')} ${hint}`}
+        loadingLabel={data === undefined ? t('billingTurnPending') : undefined}
+        tooltip={tooltip}
+        ariaLabel={ariaLabel}
         onRefresh={() => refresh(true)}
         refreshing={loading}
         refreshLabel={t('refresh')}

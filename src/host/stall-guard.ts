@@ -41,13 +41,12 @@ function initStallProjection(): StallProjectionState {
 
 function stalledProviderOf(message: AssistantMessage): string | null {
   const provider = message.source.provider;
-  const parts: string[] = [];
-  let toolCalls = 0;
-  for (const block of message.content) {
-    if (block.type === 'tool-call') toolCalls += 1;
-    if (block.type === 'text') parts.push(block.text);
-  }
-  return detectStall(parts.join(''), toolCalls).stalled ? provider : null;
+  const toolCalls = message.content.filter((block) => block.type === 'tool-call').length;
+  const text = message.content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('');
+  return detectStall(text, toolCalls).stalled ? provider : null;
 }
 
 function foldStallEvent(state: StallProjectionState, event: SessionEvent): StallProjectionState {
@@ -59,12 +58,9 @@ function foldStallEvent(state: StallProjectionState, event: SessionEvent): Stall
     case 'user/message': {
       // Only real user input resets the chain; synthetic reminders do not replenish budget.
       const kind = event.data.source.kind;
-      const continues =
-        kind === 'user'
-          ? 0
-          : kind === STALL_STEER_SOURCE_KIND
-            ? state.continues + 1
-            : state.continues;
+      let continues = state.continues;
+      if (kind === 'user') continues = 0;
+      else if (kind === STALL_STEER_SOURCE_KIND) continues += 1;
       return state.stalledProvider === null && continues === state.continues
         ? state
         : { ...state, continues, stalledProvider: null };

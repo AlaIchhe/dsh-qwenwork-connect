@@ -41,12 +41,8 @@ export function apply(ctx: HostContext, config?: unknown): void {
   const publishModelsChanged = (siteId?: SiteId) => {
     try {
       directoryHandle?.replace(directoryEntries);
-      if (siteId !== undefined) {
-        const provider = runtimes.get(siteId)?.site.provider;
-        if (provider !== undefined) {
-          ctx.emit('llm/models-updated', provider);
-        }
-      }
+      const provider = siteId === undefined ? undefined : runtimes.get(siteId)?.site.provider;
+      if (provider !== undefined) ctx.emit('llm/models-updated', provider);
     } catch (error) {
       ctx.logger?.warn?.('dsh-qwenwork-connect: 目录刷新通知失败', error);
     }

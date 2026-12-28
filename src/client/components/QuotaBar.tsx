@@ -39,41 +39,21 @@ export function QuotaBar(props: { readonly status: QuotaDisplayLike; readonly t:
   const daily = wallets?.dailyBalance ?? 0;
   const monthly = wallets?.monthlyBalance ?? 0;
   const longterm = wallets?.longtermBalance ?? 0;
-  const walletSegments: QuotaSegment[] = [
-    ...(daily > 0
-      ? [
-          {
-            id: 'daily',
-            label: t('walletDaily'),
-            value: daily,
-            tone: 'ok' as const,
-            valueText: formatNumber(daily),
-          },
-        ]
-      : []),
-    ...(monthly > 0
-      ? [
-          {
-            id: 'monthly',
-            label: t('walletMonthly'),
-            value: monthly,
-            tone: 'brand' as const,
-            valueText: formatNumber(monthly),
-          },
-        ]
-      : []),
-    ...(longterm > 0
-      ? [
-          {
-            id: 'longterm',
-            label: t('walletLongterm'),
-            value: longterm,
-            tone: 'default' as const,
-            valueText: formatNumber(longterm),
-          },
-        ]
-      : []),
-  ];
+  const walletSegments: QuotaSegment[] = (
+    [
+      ['daily', daily, 'ok', 'walletDaily'],
+      ['monthly', monthly, 'brand', 'walletMonthly'],
+      ['longterm', longterm, 'default', 'walletLongterm'],
+    ] as const
+  )
+    .filter(([, value]) => value > 0)
+    .map(([id, value, tone, labelKey]) => ({
+      id,
+      label: t(labelKey),
+      value,
+      tone,
+      valueText: formatNumber(value),
+    }));
 
   return (
     <Stack gap="10px">

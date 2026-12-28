@@ -1,6 +1,4 @@
-/**
- * Registry of QwenWork 2.8.0 MaaS ProtocolDrivers indexed by chat-modes-v2 protocol/format.
- */
+/** Registry of QwenWork MaaS ProtocolDrivers indexed by chat-modes-v2 protocol/format. */
 
 import type { ApiProtocol } from '../../shared/catalog.js';
 import { anthropicMessagesDriver } from './anthropic.js';
@@ -22,21 +20,7 @@ export function driverForProtocol(protocol: ApiProtocol): ProtocolDriver {
 
 export { GEMINI_CONTENTS_PATH } from './gemini.js';
 export { convertJsonSchemaToGeminiOpenApiSchema } from './gemini-schema.js';
-export type {
-  DriverContentPart,
-  DriverEncodedRequest,
-  DriverFinishReason,
-  DriverImagePart,
-  DriverMessage,
-  DriverRequestInput,
-  DriverStreamEvent,
-  DriverStreamParser,
-  DriverTextPart,
-  DriverToolCall,
-  DriverToolSpec,
-  NormalizedUsage,
-  ProtocolDriver,
-} from './types.js';
+export type * from './types.js';
 export {
   anthropicMessagesDriver,
   geminiGenerateContentDriver,

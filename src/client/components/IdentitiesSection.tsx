@@ -33,9 +33,7 @@ export function IdentitiesSection(props: {
 
   const busy = loading || switchingKey !== null;
 
-  useEffect(() => {
-    onBusyChange?.(busy);
-  }, [busy, onBusyChange]);
+  useEffect(() => void onBusyChange?.(busy), [busy, onBusyChange]);
 
   const handleLoad = async () => {
     setLoading(true);
@@ -98,9 +96,7 @@ export function IdentitiesSection(props: {
             variant="subtle"
             loading={loading}
             disabled={switchingKey !== null || disabled}
-            onClick={() => {
-              void handleLoad();
-            }}
+            onClick={() => void handleLoad()}
           >
             {loading ? t('loadingIdentities') : t('loadIdentities')}
           </Button>
@@ -137,9 +133,7 @@ export function IdentitiesSection(props: {
                   variant="subtle"
                   loading={isSwitching}
                   disabled={(busy && !isSwitching) || disabled}
-                  onClick={() => {
-                    void handleSwitch(item);
-                  }}
+                  onClick={() => void handleSwitch(item)}
                 >
                   {isSwitching ? t('identitySwitching') : t('identitySwitch')}
                 </Button>

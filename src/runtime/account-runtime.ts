@@ -1,6 +1,5 @@
 /** Per-account runtime container isolating credentials, MaaS sessions, catalog, overview, billing, perf, and title sync. */
 import { createHash } from 'node:crypto';
-import type { AccountOverview } from '../protocol/account/account-api.js';
 import type { BillingLedger } from '../protocol/account/billing-api.js';
 import {
   type CredentialStore,
@@ -13,23 +12,17 @@ import { buildGatewayClientHeaders } from '../protocol/headers.js';
 import { isRecord } from '../protocol/http.js';
 import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
 import { requestText } from '../protocol/request.js';
-import type { WebSearchResponse } from '../protocol/tools/web-search.js';
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from '../shared/catalog.js';
 import type {
   DataPolicyMode,
   DataPolicyState,
-  IdentityItem,
   PerfSummary,
   PingResponse,
 } from '../shared/contracts.js';
 import type { LoggerLike } from '../shared/logger.js';
 import { type SiteId, type SitePreset, siteOf } from '../shared/sites.js';
 import type { ResolvedPluginConfig } from './config.js';
-import {
-  ModelGateway,
-  type OpenModelStreamOptions,
-  type OpenModelStreamResult,
-} from './model-gateway.js';
+import { ModelGateway, type OpenModelStreamOptions } from './model-gateway.js';
 import { type PerfSample, SitePerformance } from './performance.js';
 import { createAccountSchedulingPolicy } from './scheduling/policies.js';
 import { RequestScheduler } from './scheduling/request-scheduler.js';
@@ -130,90 +123,56 @@ export class AccountRuntime {
     return this.disposed;
   }
 
-  allModels(): readonly ModelCatalogEntry[] {
-    return this.catalog.models;
-  }
+  allModels = (): readonly ModelCatalogEntry[] => this.catalog.models;
 
-  catalogMetadata(): ModelCatalogSnapshot | null {
-    return this.catalog.snapshot;
-  }
+  catalogMetadata = (): ModelCatalogSnapshot | null => this.catalog.snapshot;
 
-  hasCatalogLoaded(): boolean {
-    return this.catalog.snapshot !== null;
-  }
+  hasCatalogLoaded = (): boolean => this.catalog.snapshot !== null;
 
-  hasCredential(): Promise<boolean> {
-    return this.credentials.hasCredential();
-  }
+  hasCredential = (): Promise<boolean> => this.credentials.hasCredential();
 
-  getValidCredential(
-    opts: { forceRefresh?: boolean; now?: number } = {},
-  ): Promise<StoredCredential> {
-    return this.credentials.getValidCredential(opts);
-  }
+  getValidCredential = (opts: { forceRefresh?: boolean; now?: number } = {}) =>
+    this.credentials.getValidCredential(opts);
 
-  refreshCatalog(force = false): Promise<readonly ModelCatalogEntry[]> {
-    return this.catalog.refresh(force);
-  }
+  refreshCatalog = (force = false) => this.catalog.refresh(force);
 
-  openModelStream(options: OpenModelStreamOptions): Promise<OpenModelStreamResult> {
-    return this.gateway.openModelStream(options);
-  }
+  openModelStream = (options: OpenModelStreamOptions) => this.gateway.openModelStream(options);
 
-  runWebSearch(params: WebSearchOptions): Promise<WebSearchResponse> {
-    return this.webSearch.execute(params);
-  }
+  runWebSearch = (params: WebSearchOptions) => this.webSearch.execute(params);
 
-  reconfigureScheduling(): void {
-    this.scheduler.reconfigure();
-  }
+  reconfigureScheduling = (): void => this.scheduler.reconfigure();
 
   async ping(signal?: AbortSignal): Promise<PingResponse> {
     const result = await this.gateway.ping(signal);
     return { ...result, accountId: this.accountId };
   }
 
-  recordPerf(modelId: string, sample: PerfSample): void {
-    this.performance.record(modelId, sample);
-  }
+  recordPerf = (modelId: string, sample: PerfSample) => this.performance.record(modelId, sample);
 
-  perfSummary(modelId?: string): PerfSummary | undefined {
-    return this.performance.summary(modelId);
-  }
+  perfSummary = (modelId?: string): PerfSummary | undefined => this.performance.summary(modelId);
 
-  fetchAccountOverviewCached(force = false): Promise<AccountOverview> {
-    return this.account.fetchOverview(force);
-  }
+  fetchAccountOverviewCached = (force = false) => this.account.fetchOverview(force);
 
-  updateDataPolicy(mode: DataPolicyMode, signal?: AbortSignal): Promise<DataPolicyState> {
-    return this.account.updatePolicy(mode, signal);
-  }
+  updateDataPolicy = (mode: DataPolicyMode, signal?: AbortSignal): Promise<DataPolicyState> =>
+    this.account.updatePolicy(mode, signal);
 
-  listIdentities(signal?: AbortSignal): Promise<IdentityItem[]> {
-    return this.credentials.listIdentities(signal);
-  }
+  listIdentities = (signal?: AbortSignal) => this.credentials.listIdentities(signal);
 
-  switchIdentity(target: SwitchIdentityTarget, signal?: AbortSignal): Promise<StoredCredential> {
-    return this.credentials.switchIdentity(target, signal);
-  }
+  switchIdentity = (target: SwitchIdentityTarget, signal?: AbortSignal) =>
+    this.credentials.switchIdentity(target, signal);
 
-  readBillingLedgers(
+  readBillingLedgers = (
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
-  ): Promise<Map<string, BillingLedger | undefined>> {
-    return this.billing.ledgers(billingSessionIds, read);
-  }
+  ): Promise<Map<string, BillingLedger | undefined>> =>
+    this.billing.ledgers(billingSessionIds, read);
 
-  readBillingLedgersDetailed(
+  readBillingLedgersDetailed = (
     billingSessionIds: readonly string[],
     read: LedgerRead = {},
-  ): Promise<LedgerReadResult> {
-    return this.billing.ledgersDetailed(billingSessionIds, read);
-  }
+  ): Promise<LedgerReadResult> => this.billing.ledgersDetailed(billingSessionIds, read);
 
-  cachedBillingLedger(billingSessionId: string): BillingLedger | undefined {
-    return this.billing.last(billingSessionId);
-  }
+  cachedBillingLedger = (billingSessionId: string) => this.billing.last(billingSessionId);
 
   invalidateTitleBindings(): void {
     const previous = this.titleController;

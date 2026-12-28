@@ -82,15 +82,6 @@ export async function exchangePersonalAccessToken(
       loginDeviceId: machineId,
       loginMethod: 'pat',
       gatewayOrigin: options.gatewayOrigin,
-      user: {
-        id: asNonEmptyString(claims.user_id) ?? asNonEmptyString(claims.sub),
-        name: asNonEmptyString(claims.username),
-        username: asNonEmptyString(claims.username),
-        email: asNonEmptyString(claims.email),
-        organizationId: asNonEmptyString(claims.biz_org_id) ?? asNonEmptyString(claims.org_id),
-        teamId: asNonEmptyString(claims.team_id),
-        dataPolicyAgreed: true,
-      },
     },
     options.siteId,
   );

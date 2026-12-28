@@ -5,7 +5,7 @@
 
 import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildMaasRequestHeaders } from '../headers.js';
-import { asNonEmptyString, isRecord } from '../http.js';
+import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 
 export const MAAS_WEB_SEARCH_PATH = '/v1/tools/web-search';
@@ -93,8 +93,7 @@ export async function runMaasWebSearch(options: {
     const snippet = asNonEmptyString(item.snippet);
     const publishedAt = asNonEmptyString(item.published_at);
     const siteName = asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name);
-    const score =
-      typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : undefined;
+    const score = asFiniteNumber(item.score);
     results.push({
       title: asNonEmptyString(item.title) ?? itemUrl,
       url: itemUrl,
@@ -102,7 +101,7 @@ export async function runMaasWebSearch(options: {
       ...(snippet !== null ? { snippet } : {}),
       ...(publishedAt !== null ? { publishedAt } : {}),
       ...(siteName !== null ? { siteName } : {}),
-      ...(score !== undefined ? { score } : {}),
+      ...(score !== null ? { score } : {}),
       rank: results.length,
     });
     if (results.length >= maxResults) break;

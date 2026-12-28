@@ -19,14 +19,9 @@ export type { ResolvedPluginConfig };
 export { defaultSettingsSnapshot, nextSettingsRawConfig, SETTINGS_BOUNDS, validateSettingsPatch };
 
 function unwrapRef<T>(field: unknown): T | undefined {
-  if (
-    field !== null &&
-    typeof field === 'object' &&
-    typeof (field as { get?: unknown }).get === 'function'
-  ) {
-    return (field as { get: () => T }).get();
-  }
-  return field as T | undefined;
+  const get =
+    typeof field === 'object' && field !== null ? (field as { get?: unknown }).get : undefined;
+  return typeof get === 'function' ? (get as () => T).call(field) : (field as T | undefined);
 }
 
 /**
@@ -35,14 +30,13 @@ function unwrapRef<T>(field: unknown): T | undefined {
  */
 export function unwrapVolatileConfig(raw: unknown): Record<string, unknown> {
   const root = unwrapRef<unknown>(raw);
-  if (typeof root !== 'object' || root === null || Array.isArray(root)) {
-    return {};
-  }
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(root as Record<string, unknown>)) {
-    out[key] = unwrapRef<unknown>(value);
-  }
-  return out;
+  if (typeof root !== 'object' || root === null || Array.isArray(root)) return {};
+  return Object.fromEntries(
+    Object.entries(root as Record<string, unknown>).map(([key, value]) => [
+      key,
+      unwrapRef<unknown>(value),
+    ]),
+  );
 }
 
 export function readPluginConfig(raw: unknown): ResolvedPluginConfig {

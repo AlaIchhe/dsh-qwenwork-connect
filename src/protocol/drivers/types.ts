@@ -1,10 +1,4 @@
-/**
- * Unified ProtocolDriver contract for QwenWork 2.8.0 MaaS multi-protocol streaming:
- * - anthropic/messages
- * - openai/chat-completions
- * - openai/responses
- * - gemini
- */
+/** Unified ProtocolDriver contract for QwenWork MaaS multi-protocol streaming. */
 
 import type { ApiProtocol, ReasoningEffort } from '../../shared/catalog.js';
 import type { ParsedUpstreamFailure } from '../errors.js';
@@ -74,7 +68,6 @@ export interface DriverEncodedRequest {
 }
 
 export interface NormalizedUsage {
-  /** Uncached prompt tokens (DSH disjoint accounting). */
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly totalTokens: number;

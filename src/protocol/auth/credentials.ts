@@ -9,13 +9,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { asNonEmptyString, normalizeTimestampIso, numericTimestampMs } from '../http.js';
+import { asNonEmptyString, isRecord, normalizeTimestampIso, numericTimestampMs } from '../http.js';
 
 export const CREDENTIAL_SCHEMA_VERSION = 3;
 export const CREDENTIAL_VAULT_SCHEMA_VERSION = 4;
 
 const ACCOUNT_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const MAX_ACCOUNT_ALIAS_CODE_POINTS = 60;
+
+function recordOrThrow(raw: unknown, message: string): Record<string, unknown> {
+  if (!isRecord(raw)) throw new QwenError(QwenErrorCode.SCHEMA_INVALID, message);
+  return raw;
+}
+
+function pick(...values: unknown[]): string | null {
+  return values.map(asNonEmptyString).find((value) => value !== null) ?? null;
+}
 
 export type AccountTarget = 'c' | 'biz';
 
@@ -177,10 +186,7 @@ export function singleCredentialVault(
 }
 
 export function normalizeSiteVault(raw: unknown, siteId: SiteId): SiteCredentialVault {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '凭据内容不是合法对象。');
-  }
-  const rec = raw as Record<string, unknown>;
+  const rec = recordOrThrow(raw, '凭据内容不是合法对象。');
   const isVaultShape =
     rec.schemaVersion === CREDENTIAL_VAULT_SCHEMA_VERSION || Array.isArray(rec.accounts);
   if (!isVaultShape) {
@@ -194,10 +200,7 @@ export function normalizeSiteVault(raw: unknown, siteId: SiteId): SiteCredential
   const seen = new Set<string>();
   const accounts: StoredAccountEntry[] = [];
   for (const row of rec.accounts) {
-    if (typeof row !== 'object' || row === null || Array.isArray(row)) {
-      throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '多账号凭据包含非法条目。');
-    }
-    const item = row as Record<string, unknown>;
+    const item = recordOrThrow(row, '多账号凭据包含非法条目。');
     const credential = normalizeCredential(item.credential, siteId);
     const id = isValidAccountId(item.id) ? item.id : legacyAccountIdFor(siteId, credential);
     if (seen.has(id)) continue;
@@ -408,11 +411,8 @@ export function asCredentialVaultStore(store: CredentialStore): CredentialVaultS
     },
     async writeVault(siteId, vault) {
       const active = activeAccountOf(vault);
-      if (!active) {
-        await store.clear(siteId);
-        return;
-      }
-      await store.write(siteId, active.credential);
+      if (active) await store.write(siteId, active.credential);
+      else await store.clear(siteId);
     },
     async updateVault(siteId, mutate) {
       let nextVault: SiteCredentialVault | undefined;
@@ -494,9 +494,7 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | null 
   try {
     const json = Buffer.from(parts[1], 'base64url').toString('utf8');
     const parsed: unknown = JSON.parse(json);
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -566,10 +564,7 @@ export function computeRefreshSkewMs(
 }
 
 export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredential {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '凭据内容不是合法对象。');
-  }
-  const rec = raw as Record<string, unknown>;
+  const rec = recordOrThrow(raw, '凭据内容不是合法对象。');
   const token = asNonEmptyString(rec.token);
   if (token === null) {
     throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '凭据缺少 token 字段。');
@@ -577,10 +572,7 @@ export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredent
 
   const refreshToken = typeof rec.refreshToken === 'string' ? rec.refreshToken : '';
   const claims = decodeJwtPayload(token) ?? {};
-  const rawUser =
-    typeof rec.user === 'object' && rec.user !== null && !Array.isArray(rec.user)
-      ? (rec.user as Record<string, unknown>)
-      : {};
+  const rawUser = isRecord(rec.user) ? rec.user : {};
 
   const organizationId =
     asNonEmptyString(rawUser.organizationId) ??
@@ -589,11 +581,7 @@ export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredent
     asNonEmptyString(claims.org_id) ??
     null;
 
-  const teamId =
-    asNonEmptyString(rawUser.teamId) ??
-    asNonEmptyString(rawUser.team_id) ??
-    asNonEmptyString(claims.team_id) ??
-    null;
+  const teamId = pick(rawUser.teamId, rawUser.team_id, claims.team_id);
 
   const explicitTarget =
     rec.accountTarget === 'biz' || rec.accountTarget === 'c' ? rec.accountTarget : undefined;
@@ -618,11 +606,7 @@ export function normalizeCredential(raw: unknown, siteId: SiteId): StoredCredent
     accountTarget,
     ...(gatewayOrigin !== undefined ? { gatewayOrigin } : {}),
     user: {
-      id:
-        asNonEmptyString(rawUser.id) ??
-        asNonEmptyString(claims.user_id) ??
-        asNonEmptyString(claims.sub) ??
-        null,
+      id: pick(rawUser.id, claims.user_id, claims.sub),
       name: asNonEmptyString(rawUser.name) ?? asNonEmptyString(claims.username) ?? null,
       username: asNonEmptyString(rawUser.username) ?? asNonEmptyString(claims.username) ?? null,
       email: asNonEmptyString(rawUser.email) ?? asNonEmptyString(claims.email) ?? null,
@@ -667,18 +651,7 @@ export class FileCredentialStore implements CredentialVaultStore {
   }
 
   async writeVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void> {
-    await this.runSerialized(siteId, async () => {
-      const filePath = this.pathForSite(siteId);
-      if (vault.accounts.length === 0) {
-        try {
-          await fs.unlink(filePath);
-        } catch (error) {
-          if (!isEnoent(error)) throw error;
-        }
-        return;
-      }
-      await writeFileAtomic(filePath, `${JSON.stringify(vault, null, 2)}\n`);
-    });
+    await this.runSerialized(siteId, () => this.persistVault(siteId, vault));
   }
 
   async updateVault(
@@ -689,17 +662,8 @@ export class FileCredentialStore implements CredentialVaultStore {
       const current = await this.readVault(siteId);
       const next = await mutate(current);
       if (next === undefined) return current;
-      const filePath = this.pathForSite(siteId);
-      if (next.accounts.length === 0) {
-        try {
-          await fs.unlink(filePath);
-        } catch (error) {
-          if (!isEnoent(error)) throw error;
-        }
-        return undefined;
-      }
-      await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
-      return next;
+      await this.persistVault(siteId, next);
+      return next.accounts.length === 0 ? undefined : next;
     });
   }
 
@@ -742,16 +706,27 @@ export class FileCredentialStore implements CredentialVaultStore {
   }
 
   async clear(siteId: SiteId): Promise<boolean> {
-    return this.runSerialized(siteId, async () => {
-      const filePath = this.pathForSite(siteId);
-      try {
-        await fs.unlink(filePath);
-        return true;
-      } catch (error) {
-        if (isEnoent(error)) return false;
-        throw error;
-      }
-    });
+    return this.runSerialized(siteId, () => this.removeFile(siteId));
+  }
+
+  private async removeFile(siteId: SiteId): Promise<boolean> {
+    const filePath = this.pathForSite(siteId);
+    try {
+      await fs.unlink(filePath);
+      return true;
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+  }
+
+  private async persistVault(siteId: SiteId, vault: SiteCredentialVault): Promise<void> {
+    if (vault.accounts.length === 0) {
+      await this.removeFile(siteId);
+      return;
+    }
+    const filePath = this.pathForSite(siteId);
+    await writeFileAtomic(filePath, `${JSON.stringify(vault, null, 2)}\n`);
   }
 
   private runSerialized<T>(siteId: SiteId, task: () => Promise<T>): Promise<T> {

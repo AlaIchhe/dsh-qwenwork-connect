@@ -122,219 +122,121 @@ export interface ResolvedPluginConfig {
   };
 }
 
-type SettingsGroup = Exclude<
-  keyof ResolvedPluginConfig,
-  'enabledSites' | 'disabledModels' | 'retry' | 'pacing' | 'webSearch'
->;
+type SettingsGroup = Exclude<keyof ResolvedPluginConfig, 'enabledSites' | 'disabledModels'>;
+type SnapshotKey = keyof PluginSettingsSnapshot;
 
-interface IntFieldSpec {
-  readonly kind: 'int';
-  readonly snapshotKey: keyof PluginSettingsSnapshot;
+interface FieldSpec {
+  readonly kind: 'int' | 'bool' | 'path' | 'mergeMode';
+  readonly snapshotKey?: SnapshotKey;
   readonly group: SettingsGroup;
   readonly configKey: string;
-  readonly defaultRaw: number;
-  readonly min: number;
-  readonly max: number;
+  readonly defaultRaw: number | boolean | string;
+  readonly min?: number;
+  readonly max?: number;
   readonly allowZero?: boolean;
-  readonly scale: number;
+  readonly scale?: number;
 }
 
-interface BoolFieldSpec {
-  readonly kind: 'bool';
-  readonly snapshotKey: keyof PluginSettingsSnapshot;
-  readonly group: SettingsGroup;
-  readonly configKey: string;
-  readonly defaultRaw: boolean;
-}
+const B = SETTINGS_BOUNDS;
+/** `[default, min, max]` triplets keep the declarative spec rows within one line each. */
+const S = {
+  output: [DEFAULT_MAX_OUTPUT_TOKENS, B.minOutputTokens, B.maxOutputTokens],
+  context: [0, B.minContextWindowTier, B.maxContextWindowTier],
+  stall: [DEFAULT_MAX_AUTO_CONTINUES, 0, B.maxStallContinues],
+  header: [DEFAULT_HEADER_TIMEOUT_MS, B.minTimeoutSec, B.maxTimeoutSec],
+  first: [DEFAULT_FIRST_CONTENT_TIMEOUT_MS, B.minTimeoutSec, B.maxTimeoutSec],
+  idle: [DEFAULT_IDLE_TIMEOUT_MS, B.minTimeoutSec, B.maxTimeoutSec],
+  imageTotal: [DEFAULT_IMAGE_MAX_TOTAL_BYTES, B.minImageTotalMiB, B.maxImageTotalMiB],
+  imagePer: [DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES, B.minImagePerMiB, B.maxImagePerMiB],
+  imageCount: [DEFAULT_IMAGE_MAX_COUNT, B.minImageCount, B.maxImageCount],
+  imagePixels: [DEFAULT_IMAGE_PIXEL_BUDGET, B.minImagePixels, B.maxImagePixels],
+  billingMerge: [
+    DEFAULT_BILLING_MERGE_WINDOW_MIN * 60_000,
+    B.minBillingMergeMinutes,
+    B.maxBillingMergeMinutes,
+  ],
+  retryDelay: [DEFAULT_RETRY_MAX_DELAY_MS, B.minRetryMaxDelayMs, B.maxRetryMaxDelayMs],
+  pacingMin: [DEFAULT_PACING_MIN_INTERVAL_MS, 0, B.maxPacingIntervalMs],
+  pacingBuffer: [DEFAULT_PACING_COOLDOWN_BUFFER_MS, 0, B.maxPacingBufferMs],
+  searchConcurrency: [DEFAULT_WEB_SEARCH.maxConcurrency, 1, B.maxWebSearchConcurrency],
+  searchInterval: [DEFAULT_WEB_SEARCH.minIntervalMs, 0, B.maxWebSearchIntervalMs],
+  searchRetries: [DEFAULT_WEB_SEARCH.maxRetries, 0, B.maxWebSearchRetries],
+  searchTimeout: [
+    DEFAULT_WEB_SEARCH.totalTimeoutMs,
+    B.minWebSearchTimeoutMs,
+    B.maxWebSearchTimeoutMs,
+  ],
+} as const;
 
-interface PathFieldSpec {
-  readonly kind: 'path';
-  readonly snapshotKey: keyof PluginSettingsSnapshot;
-  readonly group: SettingsGroup;
-  readonly configKey: string;
-  readonly defaultRaw: string;
-}
+const intSpec = (
+  snapshotKey: SnapshotKey | undefined,
+  group: SettingsGroup,
+  configKey: string,
+  defaultRaw: number,
+  min: number,
+  max: number,
+  scale = 1,
+  allowZero = false,
+): FieldSpec => ({
+  kind: 'int',
+  snapshotKey,
+  group,
+  configKey,
+  defaultRaw,
+  min,
+  max,
+  scale,
+  allowZero,
+});
+const boolSpec = (
+  snapshotKey: SnapshotKey | undefined,
+  group: SettingsGroup,
+  configKey: string,
+  defaultRaw: boolean,
+): FieldSpec => ({ kind: 'bool', snapshotKey, group, configKey, defaultRaw });
+const pathSpec = (
+  snapshotKey: SnapshotKey | undefined,
+  group: SettingsGroup,
+  configKey: string,
+  defaultRaw: string,
+): FieldSpec => ({ kind: 'path', snapshotKey, group, configKey, defaultRaw });
+const mergeModeSpec = (): FieldSpec => ({
+  kind: 'mergeMode',
+  snapshotKey: 'billingMergeMode',
+  group: 'billing',
+  configKey: 'mergeMode',
+  defaultRaw: 'turn',
+});
 
-interface ModeFieldSpec {
-  readonly kind: 'mergeMode';
-  readonly snapshotKey: 'billingMergeMode';
-  readonly group: 'billing';
-  readonly configKey: 'mergeMode';
-  readonly defaultRaw: PluginSettingsSnapshot['billingMergeMode'];
-}
-
-type FieldSpec = IntFieldSpec | BoolFieldSpec | PathFieldSpec | ModeFieldSpec;
-
+/** `undefined` selects internal-only groups that have no settings-panel snapshot key. */
 const SETTING_SPECS: readonly FieldSpec[] = [
-  {
-    kind: 'int',
-    snapshotKey: 'maxOutputTokens',
-    group: 'generation',
-    configKey: 'maxOutputTokens',
-    defaultRaw: DEFAULT_MAX_OUTPUT_TOKENS,
-    min: SETTINGS_BOUNDS.minOutputTokens,
-    max: SETTINGS_BOUNDS.maxOutputTokens,
-    allowZero: true,
-    scale: 1,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'contextWindowTier',
-    group: 'generation',
-    configKey: 'contextWindowTier',
-    defaultRaw: 0,
-    min: SETTINGS_BOUNDS.minContextWindowTier,
-    max: SETTINGS_BOUNDS.maxContextWindowTier,
-    allowZero: true,
-    scale: 1,
-  },
-  {
-    kind: 'bool',
-    snapshotKey: 'stallGuardEnabled',
-    group: 'stallGuard',
-    configKey: 'enabled',
-    defaultRaw: true,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'stallGuardMaxContinues',
-    group: 'stallGuard',
-    configKey: 'maxContinues',
-    defaultRaw: DEFAULT_MAX_AUTO_CONTINUES,
-    min: 0,
-    max: SETTINGS_BOUNDS.maxStallContinues,
-    scale: 1,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'headerTimeoutSec',
-    group: 'timeouts',
-    configKey: 'headerMs',
-    defaultRaw: DEFAULT_HEADER_TIMEOUT_MS,
-    min: SETTINGS_BOUNDS.minTimeoutSec,
-    max: SETTINGS_BOUNDS.maxTimeoutSec,
-    scale: 1000,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'firstContentTimeoutSec',
-    group: 'timeouts',
-    configKey: 'firstContentMs',
-    defaultRaw: DEFAULT_FIRST_CONTENT_TIMEOUT_MS,
-    min: SETTINGS_BOUNDS.minTimeoutSec,
-    max: SETTINGS_BOUNDS.maxTimeoutSec,
-    scale: 1000,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'idleTimeoutSec',
-    group: 'timeouts',
-    configKey: 'idleMs',
-    defaultRaw: DEFAULT_IDLE_TIMEOUT_MS,
-    min: SETTINGS_BOUNDS.minTimeoutSec,
-    max: SETTINGS_BOUNDS.maxTimeoutSec,
-    scale: 1000,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'imageMaxTotalMiB',
-    group: 'images',
-    configKey: 'maxTotalBytes',
-    defaultRaw: DEFAULT_IMAGE_MAX_TOTAL_BYTES,
-    min: SETTINGS_BOUNDS.minImageTotalMiB,
-    max: SETTINGS_BOUNDS.maxImageTotalMiB,
-    scale: BYTES_PER_MIB,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'imageMaxPerImageMiB',
-    group: 'images',
-    configKey: 'maxPerImageBytes',
-    defaultRaw: DEFAULT_IMAGE_MAX_PER_IMAGE_BYTES,
-    min: SETTINGS_BOUNDS.minImagePerMiB,
-    max: SETTINGS_BOUNDS.maxImagePerMiB,
-    scale: BYTES_PER_MIB,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'imageMaxCount',
-    group: 'images',
-    configKey: 'maxImages',
-    defaultRaw: DEFAULT_IMAGE_MAX_COUNT,
-    min: SETTINGS_BOUNDS.minImageCount,
-    max: SETTINGS_BOUNDS.maxImageCount,
-    scale: 1,
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'imageMaxPixels',
-    group: 'images',
-    configKey: 'pixelBudget',
-    defaultRaw: DEFAULT_IMAGE_PIXEL_BUDGET,
-    min: SETTINGS_BOUNDS.minImagePixels,
-    max: SETTINGS_BOUNDS.maxImagePixels,
-    scale: 1,
-  },
-  {
-    kind: 'path',
-    snapshotKey: 'vpcCaCertPath',
-    group: 'vpc',
-    configKey: 'caCertPath',
-    defaultRaw: '',
-  },
-  {
-    kind: 'bool',
-    snapshotKey: 'vpcInsecureTls',
-    group: 'vpc',
-    configKey: 'insecureTls',
-    defaultRaw: false,
-  },
-  {
-    kind: 'bool',
-    snapshotKey: 'debugTraceEnabled',
-    group: 'debugTrace',
-    configKey: 'enabled',
-    defaultRaw: false,
-  },
-  {
-    kind: 'path',
-    snapshotKey: 'debugTraceLogPath',
-    group: 'debugTrace',
-    configKey: 'logPath',
-    defaultRaw: '',
-  },
-  {
-    kind: 'bool',
-    snapshotKey: 'billingSyncSessionTitle',
-    group: 'billing',
-    configKey: 'syncSessionTitle',
-    defaultRaw: false,
-  },
-  {
-    kind: 'mergeMode',
-    snapshotKey: 'billingMergeMode',
-    group: 'billing',
-    configKey: 'mergeMode',
-    defaultRaw: 'turn',
-  },
-  {
-    kind: 'int',
-    snapshotKey: 'billingMergeWindowMin',
-    group: 'billing',
-    configKey: 'mergeWindowMs',
-    defaultRaw: DEFAULT_BILLING_MERGE_WINDOW_MIN * 60_000,
-    min: SETTINGS_BOUNDS.minBillingMergeMinutes,
-    max: SETTINGS_BOUNDS.maxBillingMergeMinutes,
-    allowZero: true,
-    scale: 60_000,
-  },
-  {
-    kind: 'bool',
-    snapshotKey: 'billingPerTurn',
-    group: 'billing',
-    configKey: 'perTurn',
-    defaultRaw: true,
-  },
+  intSpec('maxOutputTokens', 'generation', 'maxOutputTokens', ...S.output, 1, true),
+  intSpec('contextWindowTier', 'generation', 'contextWindowTier', ...S.context, 1, true),
+  boolSpec('stallGuardEnabled', 'stallGuard', 'enabled', true),
+  intSpec('stallGuardMaxContinues', 'stallGuard', 'maxContinues', ...S.stall),
+  intSpec('headerTimeoutSec', 'timeouts', 'headerMs', ...S.header, 1000),
+  intSpec('firstContentTimeoutSec', 'timeouts', 'firstContentMs', ...S.first, 1000),
+  intSpec('idleTimeoutSec', 'timeouts', 'idleMs', ...S.idle, 1000),
+  intSpec('imageMaxTotalMiB', 'images', 'maxTotalBytes', ...S.imageTotal, BYTES_PER_MIB),
+  intSpec('imageMaxPerImageMiB', 'images', 'maxPerImageBytes', ...S.imagePer, BYTES_PER_MIB),
+  intSpec('imageMaxCount', 'images', 'maxImages', ...S.imageCount),
+  intSpec('imageMaxPixels', 'images', 'pixelBudget', ...S.imagePixels),
+  pathSpec('vpcCaCertPath', 'vpc', 'caCertPath', ''),
+  boolSpec('vpcInsecureTls', 'vpc', 'insecureTls', false),
+  boolSpec('debugTraceEnabled', 'debugTrace', 'enabled', false),
+  pathSpec('debugTraceLogPath', 'debugTrace', 'logPath', ''),
+  boolSpec('billingSyncSessionTitle', 'billing', 'syncSessionTitle', false),
+  mergeModeSpec(),
+  intSpec('billingMergeWindowMin', 'billing', 'mergeWindowMs', ...S.billingMerge, 60_000, true),
+  boolSpec('billingPerTurn', 'billing', 'perTurn', true),
+  intSpec(undefined, 'retry', 'maxDelayMs', ...S.retryDelay),
+  boolSpec(undefined, 'pacing', 'enabled', true),
+  intSpec(undefined, 'pacing', 'minIntervalMs', ...S.pacingMin),
+  intSpec(undefined, 'pacing', 'cooldownBufferMs', ...S.pacingBuffer),
+  intSpec(undefined, 'webSearch', 'maxConcurrency', ...S.searchConcurrency),
+  intSpec(undefined, 'webSearch', 'minIntervalMs', ...S.searchInterval),
+  intSpec(undefined, 'webSearch', 'maxRetries', ...S.searchRetries),
+  intSpec(undefined, 'webSearch', 'totalTimeoutMs', ...S.searchTimeout),
 ];
 
 export function unwrapVolatileRef(value: unknown): unknown {
@@ -404,13 +306,13 @@ function resolveField(spec: FieldSpec, raw: unknown): number | boolean | string 
   if (spec.kind === 'path') {
     return typeof raw === 'string' ? raw.trim() : spec.defaultRaw;
   }
-  const minRaw = spec.min * spec.scale;
-  const maxRaw = spec.max * spec.scale;
+  const minRaw = (spec.min ?? 0) * (spec.scale ?? 1);
+  const maxRaw = (spec.max ?? 0) * (spec.scale ?? 1);
   if (spec.allowZero) {
-    const capped = clampInt(raw, spec.defaultRaw, 0, maxRaw);
+    const capped = clampInt(raw, spec.defaultRaw as number, 0, maxRaw);
     return capped === 0 ? 0 : Math.max(minRaw, capped);
   }
-  return clampInt(raw, spec.defaultRaw, minRaw, maxRaw);
+  return clampInt(raw, spec.defaultRaw as number, minRaw, maxRaw);
 }
 
 export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
@@ -441,6 +343,9 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
     timeouts: {},
     vpc: {},
     stallGuard: {},
+    retry: {},
+    pacing: {},
+    webSearch: {},
     debugTrace: {},
     billing: {},
   };
@@ -472,9 +377,7 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
   };
   images.maxTotalBytes = Math.max(images.maxPerImageBytes, images.maxTotalBytes);
 
-  const rawRetry = asPlainRecord(rec.retry);
   const rawPacing = asPlainRecord(rec.pacing);
-  const rawSearch = asPlainRecord(rec.webSearch);
 
   return {
     enabledSites,
@@ -484,60 +387,16 @@ export function readPluginConfig(raw: unknown): ResolvedPluginConfig {
     timeouts: groups.timeouts as ResolvedPluginConfig['timeouts'],
     vpc: groups.vpc as ResolvedPluginConfig['vpc'],
     stallGuard: groups.stallGuard as ResolvedPluginConfig['stallGuard'],
-    retry: {
-      maxDelayMs: clampInt(
-        rawRetry.maxDelayMs,
-        DEFAULT_RETRY_MAX_DELAY_MS,
-        SETTINGS_BOUNDS.minRetryMaxDelayMs,
-        SETTINGS_BOUNDS.maxRetryMaxDelayMs,
-      ),
-    },
+    retry: groups.retry as ResolvedPluginConfig['retry'],
     pacing: {
-      enabled: rawPacing.enabled !== false,
-      minIntervalMs: clampInt(
-        rawPacing.minIntervalMs,
-        DEFAULT_PACING_MIN_INTERVAL_MS,
-        0,
-        SETTINGS_BOUNDS.maxPacingIntervalMs,
-      ),
-      cooldownBufferMs: clampInt(
-        rawPacing.cooldownBufferMs,
-        DEFAULT_PACING_COOLDOWN_BUFFER_MS,
-        0,
-        SETTINGS_BOUNDS.maxPacingBufferMs,
-      ),
+      ...(groups.pacing as ResolvedPluginConfig['pacing']),
       targetIntervalsMs: clampedNumberRecord(
         rawPacing.targetIntervalsMs,
         SETTINGS_BOUNDS.maxPacingIntervalMs,
       ),
       targetAliases: cleanStringRecord(rawPacing.targetAliases),
     },
-    webSearch: {
-      maxConcurrency: clampInt(
-        rawSearch.maxConcurrency,
-        DEFAULT_WEB_SEARCH.maxConcurrency,
-        1,
-        SETTINGS_BOUNDS.maxWebSearchConcurrency,
-      ),
-      minIntervalMs: clampInt(
-        rawSearch.minIntervalMs,
-        DEFAULT_WEB_SEARCH.minIntervalMs,
-        0,
-        SETTINGS_BOUNDS.maxWebSearchIntervalMs,
-      ),
-      maxRetries: clampInt(
-        rawSearch.maxRetries,
-        DEFAULT_WEB_SEARCH.maxRetries,
-        0,
-        SETTINGS_BOUNDS.maxWebSearchRetries,
-      ),
-      totalTimeoutMs: clampInt(
-        rawSearch.totalTimeoutMs,
-        DEFAULT_WEB_SEARCH.totalTimeoutMs,
-        SETTINGS_BOUNDS.minWebSearchTimeoutMs,
-        SETTINGS_BOUNDS.maxWebSearchTimeoutMs,
-      ),
-    },
+    webSearch: groups.webSearch as ResolvedPluginConfig['webSearch'],
     debugTrace: groups.debugTrace as ResolvedPluginConfig['debugTrace'],
     billing: groups.billing as ResolvedPluginConfig['billing'],
   };
@@ -551,9 +410,11 @@ export function settingsSnapshotOf(rawConfig: unknown): PluginSettingsSnapshot {
   const cfg = readPluginConfig(rawConfig);
   const out: Record<string, number | boolean | string> = {};
   for (const spec of SETTING_SPECS) {
+    const key = spec.snapshotKey;
+    if (key === undefined) continue;
     const rawVal = (cfg[spec.group] as Record<string, number | boolean | string>)[spec.configKey]!;
-    out[spec.snapshotKey] =
-      spec.kind === 'int' && spec.scale > 1 ? Math.round((rawVal as number) / spec.scale) : rawVal;
+    const scale = spec.scale ?? 1;
+    out[key] = spec.kind === 'int' && scale > 1 ? Math.round((rawVal as number) / scale) : rawVal;
   }
   return out as unknown as PluginSettingsSnapshot;
 }
@@ -574,7 +435,7 @@ export function validateSettingsPatch(
 
   for (const spec of SETTING_SPECS) {
     const key = spec.snapshotKey;
-    if (!(key in rec)) continue;
+    if (key === undefined || !(key in rec)) continue;
     const val = rec[key];
 
     if (spec.kind === 'mergeMode') {
@@ -602,7 +463,7 @@ export function validateSettingsPatch(
       }
       if (spec.allowZero && val === 0) {
         patch[key] = 0;
-      } else if (val < spec.min || val > spec.max) {
+      } else if (val < (spec.min ?? 0) || val > (spec.max ?? 0)) {
         return {
           ok: false,
           error: `${key} 必须在 ${spec.min} 到 ${spec.max} 之间${spec.allowZero ? '（或 0）' : ''}。`,
@@ -632,9 +493,11 @@ export function nextSettingsRawConfig(
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...current };
   for (const spec of SETTING_SPECS) {
-    const val = patch[spec.snapshotKey];
+    const key = spec.snapshotKey;
+    if (key === undefined) continue;
+    const val = patch[key];
     if (val === undefined) continue;
-    const rawValue = spec.kind === 'int' ? (val as number) * spec.scale : val;
+    const rawValue = spec.kind === 'int' ? (val as number) * (spec.scale ?? 1) : val;
     next[spec.group] = { ...asPlainRecord(next[spec.group]), [spec.configKey]: rawValue };
   }
   return next;

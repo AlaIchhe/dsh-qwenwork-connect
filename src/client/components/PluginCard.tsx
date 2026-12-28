@@ -10,9 +10,8 @@ import {
   Text,
   useOptimisticSettings,
 } from 'dsh-provider-ui';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
 import {
-  type CardModelItem,
   type DataPolicyState,
   MODELS_TOGGLE_PATH,
   type PluginSettingsSnapshot,
@@ -30,65 +29,54 @@ import { SettingsSection, type UiSettings, useGlobalSettings } from './SettingsS
 
 type Tab = 'account' | 'models' | 'advanced';
 
+const TAB_ICON_PROPS = {
+  width: 14,
+  height: 14,
+  viewBox: '0 0 16 16',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.6,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+} as const;
+
+function TabIcon({ children }: { readonly children: ReactNode }) {
+  return (
+    <svg {...TAB_ICON_PROPS} aria-hidden="true">
+      {children}
+    </svg>
+  );
+}
+
 function AccountTabIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <TabIcon>
       <circle cx="8" cy="5.25" r="2.75" />
       <path d="M2.75 13.5c.6-2.4 2.65-3.75 5.25-3.75s4.65 1.35 5.25 3.75" />
-    </svg>
+    </TabIcon>
   );
 }
 
 function ModelsTabIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <TabIcon>
       <path d="M8 2.25L13.75 5.25L8 8.25L2.25 5.25L8 2.25Z" />
       <path d="M2.25 8L8 11L13.75 8" />
       <path d="M2.25 10.75L8 13.75L13.75 10.75" />
-    </svg>
+    </TabIcon>
   );
 }
 
 function AdvancedTabIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <TabIcon>
       <path d="M2.5 4.25h1.5m3 0h6.5" />
       <circle cx="5.5" cy="4.25" r="1.5" />
       <path d="M2.5 8h6.5m3 0h1.5" />
       <circle cx="10.5" cy="8" r="1.5" />
       <path d="M2.5 11.75h2.5m3 0h5.5" />
       <circle cx="6.5" cy="11.75" r="1.5" />
-    </svg>
+    </TabIcon>
   );
 }
 
@@ -218,10 +206,6 @@ function SitePanel(props: {
 
   const failedToggle = Object.entries(modelToggles.errors).find(([, err]) => err !== undefined);
 
-  const handleToggleModel = (model: CardModelItem, enabled: boolean) => {
-    void modelToggles.setField(model.id, enabled);
-  };
-
   const refreshStatus = useCallback(
     () => fetchSiteStatus(activeSite, { force: true, errorPrefix: t('requestFailed') }),
     [activeSite, t],
@@ -238,13 +222,12 @@ function SitePanel(props: {
   }, [refreshBusy, refreshStatus, actions]);
 
   const accountId = state?.activeAccountId;
-  const handleDataPolicyChanged = (nextPolicy: DataPolicyState) => {
+  const handleDataPolicyChanged = (nextPolicy: DataPolicyState) =>
     patchSiteStatus(activeSite, (prev) =>
       prev?.status === 'signed-in' && prev.activeAccountId === accountId
         ? { ...prev, dataPolicy: nextPolicy }
         : prev,
     );
-  };
 
   const signedIn = state?.status === 'signed-in';
   const activeAccountLabel =
@@ -259,9 +242,7 @@ function SitePanel(props: {
         state={state}
         refreshBusy={refreshBusy}
         externalBusy={identitiesBusy}
-        onRefresh={() => {
-          void handleRefresh();
-        }}
+        onRefresh={() => void handleRefresh()}
         onAccountChanged={refreshStatus}
         onLogoutBusyChange={setLogoutBusy}
         t={t}
@@ -289,13 +270,7 @@ function SitePanel(props: {
           dismissible
           onDismiss={() => modelToggles.clearError()}
           action={
-            <Button
-              size="sm"
-              variant="subtle"
-              onClick={() => {
-                void modelToggles.retry();
-              }}
-            >
+            <Button size="sm" variant="subtle" onClick={() => void modelToggles.retry()}>
               {t('retry')}
             </Button>
           }
@@ -308,10 +283,8 @@ function SitePanel(props: {
         models={models}
         loading={state === null}
         refreshing={refreshBusy}
-        onRefresh={() => {
-          void handleRefresh();
-        }}
-        onToggle={handleToggleModel}
+        onRefresh={() => void handleRefresh()}
+        onToggle={(model, enabled) => void modelToggles.setField(model.id, enabled)}
         t={t}
       />
     </Stack>
