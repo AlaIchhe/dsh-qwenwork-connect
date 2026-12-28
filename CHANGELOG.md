@@ -2,12 +2,28 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
-## 未发布
+## [v4.0.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.7.0...v4.0.0)
 
-- **破坏性变更**：最低宿主版本提升至 DSH `0.4.0-rc.1`，对齐 Cordis `4.3.0`、Schemastery `3.21.0` 和 `dsh-provider-ui@2.0.1`。移除旧版生命周期、轮次数据及同步会话读取兼容分支。首次子任务请求等待自身事件读取完成后再绑定账单，不使用继承的父级描述。
-- 整合 [#37](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/37)：保持 `readBillingLedgers()` 的 Map 返回类型，新增详细读取结果、脱敏日志、权限拒绝处理与限流退避。提供独立的历史轮次只读核验脚本，不改变生产接口。
-- 修复多账号或子任务读账失败时，空账本或旧缓存掩盖失败、误显示零消费的问题。保留可读金额并标注账单不完整；不足 0.01 的非零积分不再显示为 0.00（[#35](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/35)）。
-- 按 DSH 0.4 升级指南迁移停滞续写消息的类型声明，不改变运行时行为（[#36](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/36)）。
+### 破坏性变更：要求 DSH `^0.4.0-rc.1` 与 `dsh-provider-ui@2.0.1`
+
+- **最低宿主与生态版本提升**：`engines.dsh` 与全部 `@deepseek-ai/dsh-*` peer 依赖收口至 `^0.4.0-rc.1`，对齐 `@deepseek-ai/cordis@^4.3.0`、`@deepseek-ai/schemastery@^3.21.0` 与 `dsh-provider-ui@2.0.1`，不再兼容 DSH `0.3.x` 与 `0.4.0-alpha.*`。
+- **宿主侧全面切换原生 DSH RC1 契约**：
+  - 移除已弃用的同步会话事件读取（`snapshotEvents` / `eventAt`）与同步 `sessionProjections.register` 兼容，全面改用异步 `session.readEvents(session.inheritedEventCount)`；
+  - [dsh-services.ts](src/host/dsh-services.ts) 收口为纯类型模块扩展聚合，移除手写 `Optional*` / `*Like` 结构包装与宽松 `HostContext` 覆写，宿主路由、凭据存储、附件管道、联网搜索、停滞续跑与会话标题同步全部直接对齐 DSH RC1 原生接口与事件联合（移除 RC1 不存在的 `turn/abort` / `turn/error` 事件分支）；
+  - 首次子任务请求等待自身事件读取完成后再绑定账单，且支持取消信号中断、`auto-review` 跳过多余读取、`activeTurn()` 复用单次日志读取、无标题根会话在 `sessionTitle` 在线时跳过多余 `readEvents()`；
+  - 按 DSH 0.4 升级指南将停滞续写消息的 `MessageSourceMap` 声明迁移至 `@deepseek-ai/dsh-llm/types`（[#36](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/36)）。
+- **客户端侧迁移至 `dsh-provider-ui@2.0.1` 与 DSH 原生槽位契约**：
+  - 全部客户端槽位改用 DSH 原生 `locale: 'settings.qwenwork'` 注入响应式 `props.t`，移除模块级可变全局翻译器单例与 `ctx.effect?.` / `ctx.get?.` 兼容；
+  - `PluginCard`、`TurnBillingBadge`、`ComposerCredits` 收紧至原生 `DshSettingsPageProps`、`DshTurnTailSlotProps` 与必填 `useProjection`，并精简 `buildUiMessages()` 为仅保留 3 项插件差异文案，其余复用 `dsh-provider-ui@2.0.1` 内置中/英文案。
+
+### 每轮积分账单读取修复（[#35](https://github.com/AlaIchhe/dsh-qwenwork-connect/issues/35)、[#37](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/37)）
+
+- **修复多账号/子任务读账失败被误显示为 0 积分**：当任一账号或子任务账单读取失败时，不再被其他账号的空账本或旧缓存掩盖为已确认的零消费；保留已成功读取的金额并显式标记账单不完整（`incomplete` / `LEDGER_UNAVAILABLE` / `LEDGER_DENIED`），不足 `0.01` 的非零积分不再格式化为 `0.00`。
+- **整合 [#37](https://github.com/AlaIchhe/dsh-qwenwork-connect/pull/37)**：保持 `readBillingLedgers()` 的 `Map` 公开返回类型，新增详细读取结果（`readBillingLedgersDetailed()`）、脱敏日志、按凭证隔离的 401/403 权限拒绝处理与 429 冷却退避，并提供独立的历史轮次只读核验脚本 [check-turn-credit.ts](scripts/check-turn-credit.ts)。
+
+### 工程与测试
+
+- `devDependencies` 中 47 个 `@deepseek-ai/dsh-*` 统一锁在 `0.4.0-rc.1`、`zod` 统一去重至 `4.6.6`，补齐子任务异步读取竞态/中止与客户端原生槽位 `locale` 契约测试（213/213 通过）。
 
 ## [v3.7.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.6.0...v3.7.0)
 
