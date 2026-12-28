@@ -290,6 +290,8 @@ export interface TurnBillingResponse {
     readonly credits: number;
     readonly rows: number;
   };
+  /** `false` when the native per-turn contract cannot provide a session-wide total. */
+  readonly sessionTotalAvailable?: boolean;
   readonly fetchedAt: number;
   readonly error?: StatusErrorPayload;
 }

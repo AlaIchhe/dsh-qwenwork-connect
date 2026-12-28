@@ -104,6 +104,32 @@ function ledgerResponse(
   );
 }
 
+function turnCreditResponse(
+  sessionId: string,
+  turnId: string,
+  amount: string | number,
+  transactions = 0,
+) {
+  return Response.json({
+    code: 'ok',
+    data: {
+      session_id: sessionId,
+      turn_id: turnId,
+      transaction_amount: amount,
+      ...(transactions > 0
+        ? {
+            details: [{ transaction_count: transactions }],
+            details_pagination: {
+              transaction_count: transactions,
+              total_transactions: transactions,
+              has_more: false,
+            },
+          }
+        : {}),
+    },
+  });
+}
+
 test('fetchBillingLedger paginates, deduplicates, respects olderThanMs, and avoids false truncation', async () => {
   const urls: string[] = [];
   const headersSeen: Record<string, string>[] = [];
@@ -393,9 +419,11 @@ test('attributeTurn clamps trailing slack, folds subtasks, supports free turns a
   assert.equal(nonQwInMixed.match, 'none');
 });
 
-test('complete span beats a partial exact match, but an empty site cannot mask known charges', async () => {
+test('a complete native turn beats partial failures, and an empty site cannot mask known charges', async () => {
   const sessionId = 'cross-site-coverage';
   const subtask = '11111111-2222-4333-8444-555555555555';
+  const vendorRoot = normalizeDesktopSessionUuid(sessionId)!;
+  const vendorSub = normalizeDesktopSessionUuid(subtask)!;
   let empty = false;
   const runtimeFor = (siteId: 'cn' | 'intl') =>
     new SiteRuntime({
@@ -403,23 +431,17 @@ test('complete span beats a partial exact match, but an empty site cannot mask k
       store: createMemoryStore(credFor(siteId)),
       rawConfig: {},
       fetchImpl: async (url) => {
-        if (String(url).includes(subtask))
-          return siteId === 'cn' ? new Response(null, { status: 503 }) : ledgerResponse([]);
-        if (siteId === 'intl' && empty) return ledgerResponse([]);
-        const amount = siteId === 'cn' ? -1 : -2;
-        return ledgerResponse(
-          [
-            {
-              turn_id:
-                siteId === 'cn'
-                  ? deterministicTurnRequestId('cn', sessionId, sessionId, 1)
-                  : 'historical',
-              turn_time: new Date(T0 + 500).toISOString(),
-              amount,
-            },
-          ],
-          { sessionAmount: amount },
-        );
+        const target = String(url);
+        const rootTurn = deterministicTurnRequestId(siteId, sessionId, sessionId, 1)!;
+        const subtaskTurn = deterministicTurnRequestId(siteId, subtask, sessionId, 1)!;
+        if (target.includes(`/sessions/${vendorSub}/turns/${subtaskTurn}/details`)) {
+          return new Response(null, { status: siteId === 'cn' ? 503 : 404 });
+        }
+        if (target.includes(`/sessions/${vendorRoot}/turns/${rootTurn}/details`)) {
+          if (siteId === 'intl' && empty) return new Response(null, { status: 404 });
+          return turnCreditResponse(vendorRoot, rootTurn, siteId === 'cn' ? '-1' : '-2', 1);
+        }
+        return new Response(null, { status: 404 });
       },
     });
   const cn = runtimeFor('cn');
@@ -442,8 +464,9 @@ test('complete span beats a partial exact match, but an empty site cannot mask k
   try {
     const complete = await read();
     assert.equal(complete.siteId, 'intl');
-    assert.equal(complete.match, 'span');
+    assert.equal(complete.match, 'exact');
     assert.equal(complete.credits, 2);
+    assert.equal(complete.sessionTotalAvailable, false);
     assert.equal(complete.incomplete, undefined);
     empty = true;
     const partial = await read();
@@ -451,13 +474,174 @@ test('complete span beats a partial exact match, but an empty site cannot mask k
     assert.equal(partial.match, 'exact');
     assert.equal(partial.credits, 1);
     assert.equal(partial.incomplete, true);
+    assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
   } finally {
     cn.dispose();
     intl.dispose();
   }
 });
 
-test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-out intl overwrite it', async () => {
+test('child turn 1 is charged once to parent turn 6, never parent turn 1', async () => {
+  const parent = {
+    id: 'parent',
+    header: { origin: 'root' },
+    inheritedEventCount: 0,
+    readEvents: async () => [{ type: 'turn/start', data: { turn: 6 } }],
+  };
+  const child = {
+    id: 'child',
+    header: { origin: 'subagent', parentSession: 'parent' },
+    inheritedEventCount: 0,
+    readEvents: async () => [{ type: 'subagent/descriptor', data: { label: 'research' } }],
+  };
+  const ctx = {
+    get: (name: string) =>
+      name === 'sessions' ? { get: (id: string) => (id === 'parent' ? parent : child) } : undefined,
+    on: () => () => undefined,
+  } as unknown as HostContext;
+  let childUrl = '';
+  const urls: string[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store: createMemoryStore(credFor('cn')),
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      const [, session, turn] = String(url).match(/sessions\/([^/]+)\/turns\/([^/]+)/)!;
+      return turnCreditResponse(session!, turn!, String(url) === childUrl ? '-3' : '-1', 1);
+    },
+  });
+  const runtimes = new Map([['cn' as const, runtime]]);
+  const sync = installSessionTitleSync(ctx, { runtimes });
+  try {
+    await sync.remember('cn', 'parent');
+    const billingId = await sync.remember('cn', 'child', undefined, undefined, undefined, 1);
+    await sync.remember('cn', 'child', undefined, undefined, undefined, 1);
+    childUrl = `${siteOf('cn').billing}/user/billings/sessions/${normalizeDesktopSessionUuid(billingId)}/turns/${deterministicTurnRequestId('cn', billingId, 'child', 1)}/details`;
+    const read = (turn: number) =>
+      readTurnBilling(
+        {
+          runtimes,
+          billingIds: sync.billingIds,
+          turnHistory: async () => ({ spans: [], turnCount: 6 }),
+        },
+        { sessionId: 'parent', turn },
+      );
+    assert.equal((await read(1)).credits, 1);
+    assert.equal(urls.length, 1);
+    const result = await read(6);
+    assert.equal(result.credits, 4);
+    assert.equal(result.subtaskCount, 1);
+    assert.equal(urls.filter((url) => url === childUrl).length, 1);
+  } finally {
+    sync.dispose();
+    runtime.dispose();
+  }
+});
+
+test('a recent native 404 keeps polling until settlement, but an old missing turn stops', async () => {
+  const sessionId = 'recent-turn';
+  let ready = false;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store: createMemoryStore(credFor('cn')),
+    fetchImpl: async () =>
+      ready
+        ? turnCreditResponse(
+            normalizeDesktopSessionUuid(sessionId)!,
+            deterministicTurnRequestId('cn', sessionId, sessionId, 1)!,
+            '-2',
+            1,
+          )
+        : new Response(null, { status: 404 }),
+  });
+  const read = (age: number) =>
+    readTurnBilling(
+      {
+        runtimes: new Map([['cn', runtime]]),
+        billingIds: () => ({ root: sessionId, subtasks: [] }),
+        turnHistory: async () => ({
+          turnCount: 1,
+          spans: [{ turn: 1, startedAt: Date.now() - age - 1000, endedAt: Date.now() - age }],
+        }),
+      },
+      { sessionId, turn: 1, force: true },
+    );
+  try {
+    assert.equal((await read(200000)).error?.code, 'NOT_BILLED');
+    const pending = await read(1000);
+    assert.equal(pending.error, undefined);
+    assert.equal(pending.settling, true);
+    assert.equal(pending.match, 'none');
+    ready = true;
+    const settled = await read(31000);
+    assert.equal(settled.credits, 2);
+    assert.equal(settled.settling, false);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('a late sibling response cannot cancel an account-wide Retry-After', async () => {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store: createMemoryStore(credFor('cn')),
+    fetchImpl: async (url) => {
+      calls++;
+      if (String(url).endsWith('/slow/details')) {
+        started.resolve();
+        await gate.promise;
+        return new Response(null, { status: 404 });
+      }
+      return new Response('rate limit', { status: 429, headers: { 'Retry-After': '60' } });
+    },
+  });
+  try {
+    const slow = runtime.readTurnCreditUsage('root', 'slow');
+    await started.promise;
+    await assert.rejects(runtime.readTurnCreditUsage('root', 'limited'), { status: 429 });
+    gate.resolve();
+    await slow;
+    await assert.rejects(runtime.readTurnCreditUsage('root', 'next', undefined, true), {
+      status: 429,
+    });
+    assert.equal(calls, 2);
+  } finally {
+    gate.resolve();
+    runtime.dispose();
+  }
+});
+
+test('native transaction total takes precedence over page subtotal', async () => {
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store: createMemoryStore(credFor('cn')),
+    fetchImpl: async () =>
+      Response.json({
+        code: 'ok',
+        data: {
+          session_id: normalizeDesktopSessionUuid('root'),
+          turn_id: 'turn',
+          transaction_amount: '-3',
+          details: [{ transaction_count: 10 }],
+          details_pagination: { has_more: true, total_transactions: 34 },
+        },
+      }),
+  });
+  try {
+    assert.equal((await runtime.readTurnCreditUsage('root', 'turn'))?.transactions, 34);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('readTurnBilling keeps a valid empty cn turn instead of letting signed-out intl overwrite it', async () => {
   const cnUrls: string[] = [];
   const cnRuntime = new SiteRuntime({
     siteId: 'cn',
@@ -465,7 +649,7 @@ test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-ou
     rawConfig: {},
     fetchImpl: async (url) => {
       cnUrls.push(String(url));
-      return ledgerResponse([], { sessionAmount: 0 });
+      return new Response(null, { status: 404 });
     },
   });
   const intlRuntime = new SiteRuntime({
@@ -479,56 +663,32 @@ test('readTurnBilling keeps a valid empty cn ledger instead of letting signed-ou
 
   try {
     const sessionId = 'session-c27a1a12-694e-4b95-9dd7-965bb664410e';
-    const result = await readTurnBilling(
-      {
-        runtimes: new Map([
-          ['cn', cnRuntime],
-          ['intl', intlRuntime],
-        ]),
-        billingIds: () => ({ root: sessionId, subtasks: [] }),
-        turnHistory: async () => ({
-          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
-          turnCount: 1,
-        }),
-      },
-      { sessionId, turn: 1 },
-    );
-
+    const deps = {
+      runtimes: new Map([
+        ['cn' as const, cnRuntime],
+        ['intl' as const, intlRuntime],
+      ]),
+      billingIds: () => ({ root: sessionId, subtasks: [] }),
+      turnHistory: async () => ({
+        spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
+        turnCount: 1,
+      }),
+    };
+    const result = await readTurnBilling(deps, { sessionId, turn: 1 });
+    const turnId = deterministicTurnRequestId('cn', sessionId, sessionId, 1)!;
     assert.equal(cnUrls.length, 1);
-    assert.match(
-      cnUrls[0] ?? '',
-      new RegExp(`/user/billings/sessions/${normalizeDesktopSessionUuid(sessionId)}\\?`),
+    assert.equal(
+      cnUrls[0],
+      `${siteOf('cn').billing}/user/billings/sessions/${normalizeDesktopSessionUuid(sessionId)}/turns/${turnId}/details`,
     );
     assert.equal(result.siteId, 'cn');
-    assert.equal(result.match, 'span');
-    assert.equal(result.credits, 0);
-    assert.equal(result.transactions, 0);
-    assert.equal(result.error, undefined);
+    assert.equal(result.match, 'none');
+    assert.equal(result.error?.code, 'NOT_BILLED');
 
-    // Calling again inside TTL reuses cache; force=true bypasses it.
-    await readTurnBilling(
-      {
-        runtimes: new Map([['cn', cnRuntime]]),
-        billingIds: () => ({ root: sessionId, subtasks: [] }),
-        turnHistory: async () => ({
-          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
-          turnCount: 1,
-        }),
-      },
-      { sessionId, turn: 1 },
-    );
+    // Calling again inside TTL reuses the cached empty result; force=true bypasses it.
+    await readTurnBilling(deps, { sessionId, turn: 1 });
     assert.equal(cnUrls.length, 1);
-    await readTurnBilling(
-      {
-        runtimes: new Map([['cn', cnRuntime]]),
-        billingIds: () => ({ root: sessionId, subtasks: [] }),
-        turnHistory: async () => ({
-          spans: [{ turn: 1, startedAt: T0, endedAt: T0 + 10_000 }],
-          turnCount: 1,
-        }),
-      },
-      { sessionId, turn: 1, force: true },
-    );
+    await readTurnBilling(deps, { sessionId, turn: 1, force: true });
     assert.equal(cnUrls.length, 2);
   } finally {
     cnRuntime.dispose();
@@ -658,8 +818,15 @@ test('installSessionTitleSync prefers readEvents, tracks per-turn QwenWork sites
   const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
   try {
     // Restored top-level session resolves lazily; delegated session stays unbound.
-    assert.deepEqual(await sync.billingIds('root-1'), { root: 'root-1', subtasks: [] });
-    assert.deepEqual(await sync.billingIds('sub-1'), { subtasks: [] });
+    assert.deepEqual(await sync.billingIds('root-1'), {
+      root: 'root-1',
+      subtasks: [],
+      native: { rootSessionId: 'root-1', subtasks: [] },
+    });
+    assert.deepEqual(await sync.billingIds('sub-1'), {
+      subtasks: [],
+      native: { rootSessionId: 'sub-1', subtasks: [] },
+    });
 
     const first = await sync.turnHistory('root-1');
     assert.equal(readCalls, 1);
@@ -752,13 +919,21 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
   const sync = installSessionTitleSync(ctx, { runtimes: new Map() });
   try {
     // Sequential billingIds + turnHistory + repeats share ONE readSession call.
-    assert.deepEqual(await sync.billingIds('cold-1'), { root: 'cold-1', subtasks: [] });
+    assert.deepEqual(await sync.billingIds('cold-1'), {
+      root: 'cold-1',
+      subtasks: [],
+      native: { rootSessionId: 'cold-1', subtasks: [] },
+    });
     const history = await sync.turnHistory('cold-1');
     assert.equal(readCounts.get('cold-1'), 1);
     assert.deepEqual(history?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
     assert.deepEqual([...(history?.turnSites?.entries() ?? [])], [[1, ['cn']]]);
 
-    assert.deepEqual(await sync.billingIds('cold-1'), { root: 'cold-1', subtasks: [] });
+    assert.deepEqual(await sync.billingIds('cold-1'), {
+      root: 'cold-1',
+      subtasks: [],
+      native: { rootSessionId: 'cold-1', subtasks: [] },
+    });
     const cached = await sync.turnHistory('cold-1');
     assert.equal(readCounts.get('cold-1'), 1);
     assert.deepEqual(cached, history);
@@ -768,7 +943,11 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
       sync.billingIds('cold-concurrent'),
       sync.turnHistory('cold-concurrent'),
     ]);
-    assert.deepEqual(concurrentIds, { root: 'cold-concurrent', subtasks: [] });
+    assert.deepEqual(concurrentIds, {
+      root: 'cold-concurrent',
+      subtasks: [],
+      native: { rootSessionId: 'cold-concurrent', subtasks: [] },
+    });
     assert.deepEqual(concurrentHistory?.spans, [{ turn: 1, startedAt: T0, endedAt: T0 + 5_000 }]);
     assert.equal(readCounts.get('cold-concurrent'), 1);
 
@@ -780,7 +959,10 @@ test('installSessionTitleSync resolves cold historical sessions through sessionQ
     await sync.turnHistory('cold-1');
     assert.equal(readCounts.get('cold-1'), 2);
 
-    assert.deepEqual(await sync.billingIds('cold-sub'), { subtasks: [] });
+    assert.deepEqual(await sync.billingIds('cold-sub'), {
+      subtasks: [],
+      native: { rootSessionId: 'cold-sub', subtasks: [] },
+    });
     assert.equal(await sync.turnHistory('missing'), undefined);
   } finally {
     sync.dispose();
@@ -1021,24 +1203,14 @@ test('attributeTurn and readTurnBilling match deterministic turn_id exactly and 
     siteId: 'cn',
     store: createMemoryStore(credFor('cn')),
     rawConfig: {},
-    fetchImpl: async () =>
-      ledgerResponse(
-        [
-          {
-            turn_id: turn2Id,
-            turn_time: new Date(T0 + min(50)).toISOString(),
-            amount: -4.1467,
-            details: [{ transaction_count: 16 }],
-          },
-          {
-            turn_id: turn1Id,
-            turn_time: new Date(T0 + 54_000).toISOString(),
-            amount: -5.9405,
-            details: [{ transaction_count: 31 }],
-          },
-        ],
-        { sessionAmount: -10.0872 },
-      ),
+    fetchImpl: async (url) => {
+      const target = String(url);
+      const vendorId = normalizeDesktopSessionUuid(sessionId)!;
+      if (target.endsWith(`/sessions/${vendorId}/turns/${turn1Id}/details`)) {
+        return turnCreditResponse(vendorId, turn1Id!, '-5.9405', 31);
+      }
+      return new Response(null, { status: 404 });
+    },
   });
   try {
     const res = await readTurnBilling(
@@ -1059,7 +1231,8 @@ test('attributeTurn and readTurnBilling match deterministic turn_id exactly and 
     assert.equal(res.match, 'exact');
     assert.equal(Number(res.credits.toFixed(4)), 5.9405);
     assert.equal(res.transactions, 31);
-    assert.equal(Number(res.session.credits.toFixed(4)), 10.0872);
+    assert.equal(res.sessionTotalAvailable, false);
+    assert.deepEqual(res.session, { credits: 0, rows: 0 });
   } finally {
     cnRuntime.dispose();
   }

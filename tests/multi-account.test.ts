@@ -32,6 +32,7 @@ import {
   LOGIN_PAT_PATH,
   LOGIN_START_PATH,
   LOGOUT_PATH,
+  normalizeDesktopSessionUuid,
   normalizeSiteVault,
   type SiteId,
   SiteRuntime,
@@ -655,7 +656,7 @@ test('in-flight stream stays pinned to its starting account and 429 pacing is is
   }
 });
 
-test('readTurnBilling attributes historical turns across accounts on the same site', async () => {
+test('readTurnBilling combines native per-turn credits across accounts on the same site', async () => {
   const dsh = createFakeDshCredentials();
   const store = new DshCredentialStore(() => dsh.service);
   const credA = makeCredential({
@@ -687,49 +688,42 @@ test('readTurnBilling attributes historical turns across accounts on the same si
   const turn2Id = deterministicTurnRequestId('cn', sessionId, sessionId, 2)!;
   const t1 = Date.parse('2026-12-24T10:00:00Z');
   const t2 = Date.parse('2026-12-24T10:05:00Z');
+  const vendorId = normalizeDesktopSessionUuid(sessionId)!;
   let sharedTurn = false;
   let unavailableA = false;
 
-  const fetchImpl: typeof fetch = async (url, init) => {
-    const u = String(url);
-    const auth = new Headers(init?.headers).get('authorization') ?? '';
-    if (u.includes('/user/billings/sessions/')) {
-      if (auth.includes(credA.token)) {
-        if (unavailableA) return new Response(null, { status: 503 });
-        return Response.json({
-          code: 0,
-          data: {
-            session_amount: -12.5,
-            items: [
-              {
-                turn_id: sharedTurn ? turn2Id : turn1Id,
-                // A previous charge may settle inside a later turn's window.
-                turn_time: new Date(t2 + 5000).toISOString(),
-                amount: -12.5,
-                details: [{ transaction_count: 2 }],
-              },
-            ],
-            has_more: false,
-          },
-        });
-      }
-      return Response.json({
-        code: 0,
-        data: {
-          session_amount: -4.25,
-          items: [
-            {
-              turn_id: turn2Id,
-              turn_time: new Date(t2 + 5000).toISOString(),
-              amount: -4.25,
-              details: [{ transaction_count: 1 }],
-            },
-          ],
+  const nativeReply = (turnId: string, amount: string, transactions: number) =>
+    Response.json({
+      code: 'ok',
+      data: {
+        session_id: vendorId,
+        turn_id: turnId,
+        transaction_amount: amount,
+        details: [{ transaction_count: transactions }],
+        details_pagination: {
+          transaction_count: transactions,
+          total_transactions: transactions,
           has_more: false,
         },
-      });
+      },
+    });
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const target = String(url);
+    const auth = new Headers(init?.headers).get('authorization') ?? '';
+    const requestedTurn = target.match(/\/turns\/([^/]+)\/details$/)?.[1];
+    if (!requestedTurn || !target.includes(`/sessions/${vendorId}/turns/`)) {
+      return new Response(null, { status: 404 });
     }
-    return Response.json({ code: 0, data: {} });
+    if (auth.includes(credA.token)) {
+      if (unavailableA) return new Response(null, { status: 503 });
+      const chargedTurn = sharedTurn ? turn2Id : turn1Id;
+      return requestedTurn === chargedTurn
+        ? nativeReply(chargedTurn, '-12.5', 2)
+        : new Response(null, { status: 404 });
+    }
+    return requestedTurn === turn2Id
+      ? nativeReply(turn2Id, '-4.25', 1)
+      : new Response(null, { status: 404 });
   };
 
   const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
@@ -755,7 +749,8 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(res1.credits, 12.5);
     assert.equal(res1.accountId, 'acc-aaaa1111');
     assert.equal(res1.accountLabel, '旧账号A');
-    assert.deepEqual(res1.session, { credits: 16.75, rows: 2 });
+    assert.equal(res1.sessionTotalAvailable, false);
+    assert.deepEqual(res1.session, { credits: 0, rows: 0 });
 
     // The first account checked has only a timestamp hit, not this turn's ID.
     await runtime.activateAccount('acc-aaaa1111');
@@ -772,13 +767,16 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(combined.transactions, 3);
     assert.equal(combined.accountId, undefined);
     assert.equal(combined.accountLabel, '旧账号A + 新账号B');
-    assert.deepEqual(combined.session, { credits: 16.75, rows: 2 });
+    assert.equal(combined.sessionTotalAvailable, false);
+    assert.deepEqual(combined.session, { credits: 0, rows: 0 });
     assert.equal(combined.error, undefined);
 
     unavailableA = true;
     const stale = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2, force: true });
-    assert.equal(stale.credits, 16.75);
+    assert.equal(stale.credits, 4.25);
+    assert.equal(stale.accountId, 'acc-bbbb2222');
     assert.equal(stale.incomplete, true);
+    assert.equal(stale.error?.code, 'LEDGER_UNAVAILABLE');
     assert.equal(stale.error?.retryable, true);
     assert.equal(
       (await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 2 })).incomplete,
@@ -791,20 +789,24 @@ test('readTurnBilling attributes historical turns across accounts on the same si
     assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
     assert.equal(partial.error?.retryable, true);
     assert.equal(partial.incomplete, true);
+    unavailableA = false;
+    sharedTurn = false;
     const historical = await readTurnBilling(deps, {
       siteId: 'cn',
       sessionId,
       turn: 1,
       force: true,
     });
-    assert.equal(historical.match, 'none');
-    assert.deepEqual(historical.session, { credits: 4.25, rows: 1 });
+    assert.equal(historical.match, 'exact');
+    assert.equal(historical.credits, 12.5);
+    assert.equal(historical.accountId, 'acc-aaaa1111');
+    assert.equal(historical.sessionTotalAvailable, false);
   } finally {
     runtime.dispose();
   }
 });
 
-test('readTurnBilling marks an unproven zero as incomplete instead of a confirmed 0.00', async () => {
+test('readTurnBilling surfaces native ledger failures without snapshot fallback', async () => {
   const dsh = createFakeDshCredentials();
   const store = new DshCredentialStore(() => dsh.service);
   const credA = makeCredential({
@@ -830,34 +832,50 @@ test('readTurnBilling marks an unproven zero as incomplete instead of a confirme
   });
 
   const sessionId = 'session-partial-gap';
+  const gapSubtaskId = '11111111-2222-4333-8444-555555555555';
+  const vendorRoot = normalizeDesktopSessionUuid(sessionId)!;
+  const vendorSub = normalizeDesktopSessionUuid(gapSubtaskId)!;
+  const rootTurn = deterministicTurnRequestId('cn', sessionId, sessionId, 1)!;
+  const subTurn = deterministicTurnRequestId('cn', gapSubtaskId, sessionId, 1)!;
   const t1 = Date.parse('2026-12-27T09:00:00Z');
   let failureStatus = 0;
   let failedRequests = 0;
   let deniedSubtaskA = false;
-  const gapSubtaskId = '11111111-2222-4333-8444-555555555555';
   const subtasks: string[] = [];
-  const emptyLedger = { code: 0, data: { session_amount: 0, items: [], has_more: false } };
+  const nativeSubtasks: Array<{
+    billingId: string;
+    siteId: SiteId;
+    sessionId: string;
+    turn: number;
+    rootTurn: number;
+  }> = [];
   const warnings: unknown[] = [];
 
+  const nativeZero = (session: string, turn: string) =>
+    Response.json({
+      code: 'ok',
+      data: { session_id: session, turn_id: turn, transaction_amount: '0' },
+    });
+
   const fetchImpl: typeof fetch = async (url, init) => {
-    const u = String(url);
+    const target = String(url);
     const auth = new Headers(init?.headers).get('authorization') ?? '';
-    if (u.includes('/user/billings/sessions/')) {
-      if (auth.includes(credA.token) && deniedSubtaskA && u.includes(gapSubtaskId)) {
-        return new Response(null, { status: 503 });
-      }
-      // A owns the spend, yet its billing read is denied (the upstream behaviour in #35).
-      if (auth.includes(credA.token) && failureStatus) {
+    const isRoot = target.includes(`/sessions/${vendorRoot}/turns/${rootTurn}/details`);
+    const isSub = target.includes(`/sessions/${vendorSub}/turns/${subTurn}/details`);
+    if (!isRoot && !isSub) return new Response(null, { status: 404 });
+    if (auth.includes(credA.token)) {
+      if (failureStatus) {
         failedRequests++;
         return new Response(JSON.stringify({ code: 'forbidden', msg: 'Access denied' }), {
           status: failureStatus,
           headers: { 'content-type': 'application/json', 'retry-after': '60' },
         });
       }
-      // B answers 200 with a ledger it owns nothing of.
-      return Response.json(emptyLedger);
+      if (isSub && deniedSubtaskA) return new Response(null, { status: 503 });
+      return isSub ? nativeZero(vendorSub, subTurn) : nativeZero(vendorRoot, rootTurn);
     }
-    return Response.json({ code: 0, data: {} });
+    if (isSub) return new Response(null, { status: 404 });
+    return nativeZero(vendorRoot, rootTurn);
   };
 
   const runtime = new SiteRuntime({ siteId: 'cn', store, rawConfig: {}, fetchImpl });
@@ -868,12 +886,16 @@ test('readTurnBilling marks an unproven zero as incomplete instead of a confirme
       spans: [{ turn: 1, startedAt: t1, endedAt: t1 + 10_000 }],
       turnSites: new Map([[1, ['cn' as const]]]),
     }),
-    billingIds: () => ({ siteId: 'cn' as const, root: sessionId, subtasks }),
+    billingIds: () => ({
+      siteId: 'cn' as const,
+      root: sessionId,
+      subtasks,
+      native: { rootSessionId: sessionId, subtasks: nativeSubtasks },
+    }),
     logger: { warn: (...args: unknown[]) => warnings.push(args) },
   };
 
   try {
-    // Every account readable and empty: a zero the plugin may state as 0.00.
     const confirmed = await readTurnBilling(deps, {
       siteId: 'cn',
       sessionId,
@@ -883,55 +905,55 @@ test('readTurnBilling marks an unproven zero as incomplete instead of a confirme
     assert.equal(confirmed.incomplete, undefined);
     assert.equal(confirmed.error, undefined);
     assert.equal(confirmed.credits, 0);
+    assert.equal(confirmed.match, 'exact');
+    assert.equal(confirmed.sessionTotalAvailable, false);
 
-    // A now fails while B's empty ledger still looks successful. The cached fallback must
-    // not read as a fresh hit, so this turn's zero becomes unproven.
     failureStatus = 503;
-    const cached = await readTurnBilling(deps, {
+    const partial = await readTurnBilling(deps, {
       siteId: 'cn',
       sessionId,
       turn: 1,
       force: true,
     });
-    assert.equal(cached.incomplete, true);
-    assert.equal(cached.match, 'none');
-    assert.equal(cached.error?.code, 'LEDGER_UNAVAILABLE');
-    assert.equal(cached.error?.retryable, true);
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.match, 'exact');
+    assert.equal(partial.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(partial.error?.retryable, true);
     assert.ok(
       warnings.some((entry) => String((entry as unknown[])[0]).includes('账单实时读取失败')),
-      'a swallowed billing read must leave a log line',
-    );
-    assert.ok(
-      warnings.some((entry) => ((entry as unknown[])[1] as { fallback: boolean }).fallback),
-      'falling back to a cached snapshot must be logged',
+      'a native billing read failure must leave a log line',
     );
 
-    // A denied refresh invalidates the prior snapshot and stops automatic retries.
     for (const status of [401, 403]) {
       failureStatus = status;
       const denied = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
       assert.equal(denied.error?.code, 'LEDGER_DENIED');
       assert.equal(denied.error?.retryable, false);
-      assert.equal(denied.settling, false);
-      assert.equal(denied.match, 'none');
-      assert.equal(runtime.cachedBillingLedger(sessionId, 'acc-aaaa1111'), undefined);
+      assert.equal(denied.incomplete, true);
       const previous = failedRequests;
       await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1 });
       assert.equal(failedRequests, previous);
     }
-    // The same gap with no cached snapshot behind it: exactly what #35 reported.
+
     warnings.length = 0;
     runtime.invalidateCaches();
-    const cold = await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1, force: true });
+    failureStatus = 403;
+    const cold = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
     assert.equal(cold.incomplete, true);
     assert.equal(cold.credits, 0);
     assert.equal(cold.error?.code, 'LEDGER_DENIED');
     assert.deepEqual(warnings, [
       [
         'dsh-qwenwork-connect: 账单实时读取失败',
-        { siteId: 'cn', scope: 'root', status: 403, fallback: false, retryable: false },
+        { siteId: 'cn', scope: 'root', status: 403, retryable: false },
       ],
     ]);
+
     failureStatus = 0;
     const recovered = await readTurnBilling(deps, {
       siteId: 'cn',
@@ -940,22 +962,27 @@ test('readTurnBilling marks an unproven zero as incomplete instead of a confirme
       force: true,
     });
     assert.equal(recovered.incomplete, undefined);
-    assert.equal(recovered.match, 'span');
-    failureStatus = 429;
-    const limited = await runtime.readBillingLedgersDetailed(
-      [sessionId],
-      { force: true },
-      'acc-aaaa1111',
-    );
-    assert.equal(limited.failures.get(sessionId)?.retryable, true);
-    const before = failedRequests;
-    await runtime.readBillingLedgers([sessionId], { force: true }, 'acc-aaaa1111');
-    assert.equal(failedRequests, before);
+    assert.equal(recovered.match, 'exact');
+    assert.equal(recovered.credits, 0);
 
-    // Root reads succeed live, but A's subtask ledger fails: still incomplete.
+    failureStatus = 429;
+    const limited = await readTurnBilling(deps, {
+      siteId: 'cn',
+      sessionId,
+      turn: 1,
+      force: true,
+    });
+    assert.equal(limited.incomplete, true);
+    assert.equal(limited.error?.code, 'LEDGER_UNAVAILABLE');
+    assert.equal(limited.error?.retryable, true);
+    const limitedFetches = failedRequests;
+    await readTurnBilling(deps, { siteId: 'cn', sessionId, turn: 1 });
+    assert.equal(failedRequests, limitedFetches);
+
     failureStatus = 0;
     deniedSubtaskA = true;
     subtasks.push(gapSubtaskId);
+    nativeSubtasks.push({ billingId: gapSubtaskId, siteId: 'cn', sessionId, turn: 1, rootTurn: 1 });
     warnings.length = 0;
     runtime.invalidateCaches();
     const subtaskGap = await readTurnBilling(deps, {

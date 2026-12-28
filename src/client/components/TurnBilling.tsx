@@ -120,6 +120,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
     const unavailable = unknown && data.session.rows === 0;
     const estimated = data.match !== 'exact' && data.match !== 'span';
+    const sessionTotalAvailable = data.sessionTotalAvailable !== false;
     const hint = tooltipOf(data, t);
     leadingSiteId = data.siteId;
     tooltip = hint;
@@ -144,7 +145,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       {
         id: 'total',
         label: `${t('billingSessionTotal')}:`,
-        value: unavailable ? '--' : formatCredits(data.session.credits),
+        value: unavailable || !sessionTotalAvailable ? '--' : formatCredits(data.session.credits),
       },
     ];
     if (incomplete && !unavailable) {

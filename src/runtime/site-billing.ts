@@ -7,6 +7,8 @@ import {
   BILLING_MAX_PAGES,
   type BillingLedger,
   fetchBillingLedger,
+  fetchTurnCreditUsage,
+  type TurnCreditUsage,
 } from '../protocol/account/billing-api.js';
 import { QwenError, QwenErrorCode } from '../protocol/errors.js';
 import { normalizeDesktopSessionUuid } from '../protocol/maas/session-broker.js';
@@ -23,8 +25,12 @@ export interface LedgerRead {
 
 /** Keep upstream text, tokens and request URLs out of diagnostics. */
 export function ledgerFailure(error: unknown) {
-  const cause = error instanceof QwenError ? error : undefined;
-  const status = cause?.status;
+  // Errors may cross a bundle boundary, where `instanceof` would lose the class.
+  const cause =
+    error instanceof QwenError || (typeof error === 'object' && error !== null)
+      ? (error as Partial<QwenError>)
+      : undefined;
+  const status = typeof cause?.status === 'number' ? cause.status : undefined;
   const denied = status === 401 || status === 403 || cause?.code === QwenErrorCode.API_UNAUTHORIZED;
   const retryable =
     !denied &&
@@ -50,6 +56,12 @@ interface Entry {
   blocked?: { until: number; error: QwenError };
 }
 
+interface TurnEntry {
+  fetchedAt: number;
+  value: TurnCreditUsage | null;
+  pending?: Promise<TurnCreditUsage | null>;
+}
+
 function covers(ledger: BillingLedger, maxPages?: number): boolean {
   if (!ledger.truncated) return true;
   // The vendor returns ledger pages oldest-first, so pagination only stops
@@ -61,6 +73,8 @@ function covers(ledger: BillingLedger, maxPages?: number): boolean {
 
 export class SiteBilling {
   private readonly entries = new Map<string, Entry>();
+  private readonly turnEntries = new Map<string, TurnEntry>();
+  private turnBlocked?: { until: number; error: QwenError };
   private readonly scope = new AbortController();
 
   constructor(
@@ -73,6 +87,8 @@ export class SiteBilling {
     this.scope.abort();
     for (const entry of this.entries.values()) entry.controller?.abort();
     this.entries.clear();
+    this.turnEntries.clear();
+    this.turnBlocked = undefined;
   }
 
   last(billingSessionId: string): BillingLedger | undefined {
@@ -183,5 +199,70 @@ export class SiteBilling {
       }),
     );
     return { ledgers: new Map(entries), failures };
+  }
+
+  async turnUsage(
+    billingSessionId: string,
+    turnId: string,
+    read: { readonly force?: boolean } = {},
+  ): Promise<TurnCreditUsage | null> {
+    const vendorId = normalizeDesktopSessionUuid(billingSessionId) ?? billingSessionId;
+    const key = `${vendorId}\n${turnId}`;
+    let entry = this.turnEntries.get(key);
+    if (entry === undefined) {
+      entry = { fetchedAt: 0, value: null };
+      this.turnEntries.set(key, entry);
+    }
+    if (entry.pending !== undefined) return entry.pending;
+    if (
+      this.turnBlocked !== undefined &&
+      this.turnBlocked.until > Date.now() &&
+      (!read.force || this.turnBlocked.error.status === 429)
+    ) {
+      throw this.turnBlocked.error;
+    }
+    if (!read.force && Date.now() - entry.fetchedAt < this.ttlMs) return entry.value;
+    this.turnBlocked = undefined;
+    const task = (async (): Promise<TurnCreditUsage | null> => {
+      const credential = await this.credentials.getValidCredential();
+      this.scope.signal.throwIfAborted();
+      return fetchTurnCreditUsage(
+        {
+          origin: this.site.billing,
+          site: this.site,
+          token: credential.token,
+          fetchImpl: this.credentials.fetchAt(this.site.billing),
+          signal: this.scope.signal,
+        },
+        vendorId,
+        turnId,
+      );
+    })();
+    entry.pending = task;
+    try {
+      const value = await task;
+      entry.value = value;
+      entry.fetchedAt = Date.now();
+      return value;
+    } catch (error) {
+      const failure = ledgerFailure(error);
+      if (failure.retryable) entry.fetchedAt = 0;
+      else this.turnEntries.delete(key);
+      if (error instanceof QwenError && (failure.denied || error.status === 429)) {
+        this.blockTurnReads(error);
+      }
+      throw error;
+    } finally {
+      if (entry.pending === task) entry.pending = undefined;
+    }
+  }
+
+  private blockTurnReads(error: QwenError) {
+    const current = this.turnBlocked;
+    const until = Math.max(
+      current?.until ?? 0,
+      Date.now() + Math.max(30_000, error.retryAfterMs ?? 0),
+    );
+    this.turnBlocked = { until, error: current?.error.status === 429 ? current.error : error };
   }
 }

@@ -1,6 +1,6 @@
 /** Public per-site facade. Owns multi-account lifecycle, login transitions, and active-account coordination. */
 import type { AccountOverview } from '../protocol/account/account-api.js';
-import type { BillingLedger } from '../protocol/account/billing-api.js';
+import type { BillingLedger, TurnCreditUsage } from '../protocol/account/billing-api.js';
 import {
   activateAccountInVault,
   activeAccountOf,
@@ -1057,6 +1057,22 @@ export class SiteRuntime {
   cachedBillingLedger(billingSessionId: string, accountId?: string): BillingLedger | undefined {
     const runtime = accountId ? this.accountRuntimes.get(accountId) : this.activeRuntimeSync();
     return runtime?.cachedBillingLedger(billingSessionId);
+  }
+
+  async readTurnCreditUsage(
+    billingSessionId: string,
+    turnId: string,
+    accountId?: string,
+    force = false,
+  ): Promise<TurnCreditUsage | null> {
+    const runtime = await this.resolveAccountRuntime(accountId);
+    if (!runtime) {
+      throw new QwenError(
+        QwenErrorCode.CREDENTIALS_MISSING,
+        `未找到 ${this.site.label} 登录凭据。`,
+      );
+    }
+    return runtime.turnCreditUsage(billingSessionId, turnId, force);
   }
 
   invalidateCaches(): void {

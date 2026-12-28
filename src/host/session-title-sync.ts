@@ -56,6 +56,7 @@ export interface SessionTitleSyncHandle {
     purpose?: string,
     accountId?: string,
     signal?: AbortSignal,
+    turn?: number,
   ): Promise<string>;
   activeTurn(sessionId: string): Promise<number | undefined>;
   /** Closed turn windows and turn count read from the session's own event log (memoized by seq). */
@@ -204,6 +205,9 @@ export function installSessionTitleSync(
   const rawTitles = new Map<string, RawTitleState>();
   const bindings = new Map<string, BillingBinding>();
   const children = new Map<string, Set<string>>();
+  // A child may be disposed or renamed before the parent closes its turn.
+  type Charge = NonNullable<BillingIds['native']>['subtasks'][number] & { epoch: number };
+  const charges = new Map<string, Map<string, Charge>>();
   // Session objects change on restore. Never reuse the previous object's live turn.
   const turns = new WeakMap<Session, number | undefined>();
   const histories = new WeakMap<Session, { seq: number; value: TurnHistory }>();
@@ -497,14 +501,15 @@ export function installSessionTitleSync(
   const offDisposed = ctx.on('session/disposed', (session) => {
     const id = session.id;
     turns.delete(session);
+    charges.delete(id);
     rawTitles.delete(id);
     clearCold(id);
     forget(id);
     for (const child of children.get(id) ?? []) forget(child);
   });
 
-  return {
-    async remember(siteId, sessionId, purpose, accountId, signal) {
+  const handle: SessionTitleSyncHandle = {
+    async remember(siteId, sessionId, purpose, accountId, signal, turn) {
       if (disposed || signal?.aborted) return sessionId;
       clearCold(sessionId);
       // Resolve a restored child's own descriptor before pinning its first billing ID.
@@ -521,7 +526,21 @@ export function installSessionTitleSync(
         )
           return sessionId;
       }
-      return attach(siteId, sessionId, purpose === 'auto-review', accountId);
+      const review = purpose === 'auto-review';
+      const billingId = attach(siteId, sessionId, review, accountId);
+      const binding = bindings.get(review ? billingId : sessionId);
+      const rootId = binding?.rootId;
+      if (turn === undefined || !binding || !rootId) return billingId;
+      const rootTurn = rootId === sessionId ? turn : await handle.activeTurn(rootId);
+      if (rootTurn !== undefined && !disposed && !signal?.aborted) {
+        const rows = charges.get(rootId) ?? new Map<string, Charge>();
+        // A single vendor charge must never be counted in two parent turns.
+        const key = JSON.stringify([siteId, billingId, sessionId, turn]);
+        if (rows.get(key)?.epoch !== binding.epoch)
+          rows.set(key, { siteId, billingId, sessionId, turn, rootTurn, epoch: binding.epoch });
+        charges.set(rootId, rows);
+      }
+      return billingId;
     },
     async activeTurn(sessionId) {
       if (disposed) return undefined;
@@ -595,6 +614,12 @@ export function installSessionTitleSync(
         ...(self?.accountId === undefined ? {} : { accountId: self.accountId }),
         ...(root === undefined ? {} : { root }),
         subtasks,
+        native: {
+          rootSessionId: sessionId,
+          subtasks: [...(charges.get(sessionId)?.values() ?? [])].filter(
+            (row) => options.runtimes.get(row.siteId)?.identityEpoch === row.epoch,
+          ),
+        },
       };
     },
     dispose() {
@@ -605,8 +630,10 @@ export function installSessionTitleSync(
       rawTitles.clear();
       bindings.clear();
       children.clear();
+      charges.clear();
       coldSessions.clear();
       coldReads.clear();
     },
   };
+  return handle;
 }

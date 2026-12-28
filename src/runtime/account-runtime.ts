@@ -1,6 +1,6 @@
 /** Per-account runtime container isolating credentials, MaaS sessions, catalog, overview, billing, perf, and title sync. */
 import { createHash } from 'node:crypto';
-import type { BillingLedger } from '../protocol/account/billing-api.js';
+import type { BillingLedger, TurnCreditUsage } from '../protocol/account/billing-api.js';
 import {
   type CredentialStore,
   deriveIdentityScopeKey,
@@ -173,6 +173,12 @@ export class AccountRuntime {
   ): Promise<LedgerReadResult> => this.billing.ledgersDetailed(billingSessionIds, read);
 
   cachedBillingLedger = (billingSessionId: string) => this.billing.last(billingSessionId);
+
+  turnCreditUsage = (
+    billingSessionId: string,
+    turnId: string,
+    force = false,
+  ): Promise<TurnCreditUsage | null> => this.billing.turnUsage(billingSessionId, turnId, { force });
 
   invalidateTitleBindings(): void {
     const previous = this.titleController;

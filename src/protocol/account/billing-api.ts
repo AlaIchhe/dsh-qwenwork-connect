@@ -12,6 +12,7 @@
  */
 
 import type { SitePreset } from '../../shared/sites.js';
+import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
 import { asFiniteNumber, isRecord, unwrapAdapterData } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
@@ -48,6 +49,16 @@ export interface BillingLedger {
   readonly rows: readonly BillingLedgerRow[];
   readonly pages: number;
   readonly truncated: boolean;
+}
+
+export interface TurnCreditUsage {
+  readonly billingSessionId: string;
+  readonly turnId: string;
+  /** Net credits consumed by this vendor turn (positive = spent). */
+  readonly credits: number;
+  readonly transactions: number;
+  /** True while upstream still reports a zero/non-negative placeholder amount. */
+  readonly pending: boolean;
 }
 
 export interface FetchLedgerOptions {
@@ -171,4 +182,80 @@ export async function fetchBillingLedger(
 
   rows.sort((a, b) => b.epochMs - a.epochMs);
   return { billingSessionId, sessionAmount, rows, pages, truncated };
+}
+
+/**
+ * Native QwenWork per-turn credit contract:
+ * GET {siteOrigin}/user/billings/sessions/{sessionUuid}/turns/{turnId}/details
+ *
+ * `transaction_amount` is a signed decimal string; negative with a non-zero
+ * absolute value means settled spend, while 404/zero/positive means pending.
+ */
+export async function fetchTurnCreditUsage(
+  options: BillingApiOptions,
+  billingSessionId: string,
+  turnId: string,
+): Promise<TurnCreditUsage | null> {
+  const path = `${billingSessionPath(billingSessionId)}/turns/${encodeURIComponent(turnId)}/details`;
+  let data: unknown;
+  try {
+    ({ data } = await requestJson({
+      label: `GET ${path}`,
+      operation: `读取按轮积分 ${path}`,
+      url: `${options.origin}${path}`,
+      init: {
+        method: 'GET',
+        headers: billingHeaders(options.site, options.token),
+        redirect: 'error',
+      },
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs ?? 10_000,
+      signal: options.signal,
+    }));
+  } catch (error) {
+    if (error instanceof QwenError && error.status === 404) return null;
+    throw error;
+  }
+  const payload = unwrapAdapterData(data, 'billing.turnCredit');
+  if (payload.session_id !== billingSessionId || payload.turn_id !== turnId) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '按轮积分响应身份不匹配。');
+  }
+  const raw = payload.transaction_amount;
+  if (
+    (typeof raw !== 'string' && typeof raw !== 'number') ||
+    String(raw).length > 64 ||
+    !/^-?\d+(?:\.\d+)?$/.test(String(raw))
+  ) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '按轮积分交易金额格式无效。');
+  }
+  const amount = Number(raw);
+  const settled = String(raw).startsWith('-') && /[1-9]/.test(String(raw));
+  const credits = settled ? -amount : 0;
+  let transactions = 0;
+  if (Array.isArray(payload.details)) {
+    for (const entry of payload.details) {
+      if (!isRecord(entry)) continue;
+      transactions += asFiniteNumber(entry.transaction_count ?? entry.transactionCount) ?? 0;
+    }
+  }
+  const pagination = isRecord(payload.details_pagination)
+    ? payload.details_pagination
+    : isRecord(payload.detailsPagination)
+      ? payload.detailsPagination
+      : null;
+  const totalTransactions =
+    pagination === null
+      ? null
+      : asFiniteNumber(pagination.total_transactions ?? pagination.totalTransactions);
+  if (totalTransactions !== null && totalTransactions >= 0) {
+    transactions = totalTransactions;
+  }
+  if (transactions === 0 && credits > 0) transactions = 1;
+  return {
+    billingSessionId,
+    turnId,
+    credits,
+    transactions: Math.max(0, Math.round(transactions)),
+    pending: !settled,
+  };
 }

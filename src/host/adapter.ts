@@ -149,6 +149,7 @@ export interface QwenWorkAdapterOptions {
     purpose?: string,
     accountId?: string,
     signal?: AbortSignal,
+    turn?: number,
   ) => Promise<string>;
   readonly getActiveTurn?: (sessionId: string) => Promise<number | undefined>;
 }
@@ -442,6 +443,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
             options.purpose,
             activeAccountId,
             options.signal,
+            turn,
           )) ?? sessionId)
         : sessionId;
       checkAbort(options.signal);
