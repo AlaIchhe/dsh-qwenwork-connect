@@ -2,6 +2,18 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v4.0.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.0.1...v4.0.2)
+
+### 修复
+
+- **按轮积分改用千问办公原生按轮详情接口**：每轮回答末尾的积分读取切换到 `/user/billings/sessions/{sessionId}/turns/{turnId}/details`，使用与请求相同的确定性 `x-mm-client-request-id` 查询，解决旧会话账单接口对真实会话返回 403 导致的 `LEDGER_DENIED` 与积分不可读问题。
+- **多账号与子任务按轮归集**：按账号分别查询根会话与已登记子任务的按轮金额、交易次数并合并展示；原生接口不返回会话级汇总，`sessionTotalAvailable` 标记为 `false`，客户端「会话累计」显示 `--`。
+- **不再回退旧会话账本**：根会话或子任务按轮读取失败时只展示已成功读取的部分并标记 `incomplete`；401/403/429 后按账号暂停自动读取（429 遵守 `Retry-After`），可手动刷新。
+
+### 文档与测试
+
+- 更新 [配置文档](docs/configuration.md) 与 [README](README.md) 的按轮积分说明；按轮读取测试改为原生接口语义，覆盖跨站点、多账号、父子轮次不同、延迟结算、分页交易总数、权限拒绝与并发 429 冷却。
+
 ## [v4.0.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.0.0...v4.0.1)
 
 ### 内部实现精简
