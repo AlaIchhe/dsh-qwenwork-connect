@@ -2,6 +2,17 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v4.0.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.0.0...v4.0.1)
+
+### 内部实现精简
+
+- **保持千问办公原生契约语义，精简插件实现**：以行为等价为前提收敛协议目录解析、四协议驱动公共逻辑、鉴权/账户/HTTP 公共实现、runtime 配置与状态构造、宿主路由/适配器/标题同步/图片/账单逻辑以及客户端组件重复代码，移除未引用导出与零引用文案。
+- 源码由 18,586 行降至 17,366 行（净减少 1,220 行）；不改变公开 API、请求头/协议路径、错误分类与响应文案。
+
+### 工程与测试
+
+- 全量 `npm run check` 通过（lint、typecheck、build、verify 与离线测试 213/213 通过）；`chat-modes-v2` 解析器另通过新旧实现 8,000 组随机载荷差分校验。
+
 ## [v4.0.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v3.7.0...v4.0.0)
 
 ### 破坏性变更：要求 DSH `^0.4.0-rc.1` 与 `dsh-provider-ui@2.0.1`
