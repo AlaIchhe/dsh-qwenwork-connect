@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { QwenWorkLlmAdapter, SiteRuntime } from 'dsh-qwenwork-connect';
-import { normalizeCredential, normalizeDesktopSessionUuid } from 'dsh-qwenwork-connect/core';
+import {
+  normalizeCredential,
+  normalizeDesktopSessionUuid,
+  turnTransportContext,
+} from 'dsh-qwenwork-connect/core';
 import type { HostContext } from '../src/host/dsh-services.ts';
 import { installSessionTitleSync } from '../src/host/session-title-sync.ts';
 import { createMemoryStore, fakeJwt } from './helpers/fixtures.ts';
@@ -343,7 +347,54 @@ test('syncSessionTitle fails closed on external credential replacement within an
   }
 });
 
+test('search only inherits explicit turn context matching the account, site and billing session', async () => {
+  let sent = 0;
+  const seen: Headers[] = [];
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    rawConfig: {},
+    store: createMemoryStore(credential()),
+    fetchImpl: async (url, init) => {
+      sent++;
+      if (String(url).endsWith('/api/desktop-sessions'))
+        return Response.json(
+          {
+            access_token: 'test',
+            base_url: 'https://api9.qwenwork.cn',
+            session_id: JSON.parse(String(init?.body)).session_id,
+            ttl_ms: 3600000,
+            expires_at_ms: Date.now() + 3600000,
+          },
+          { status: 201 },
+        );
+      seen.push(new Headers(init?.headers));
+      return Response.json({ results: [{ url: 'https://example.invalid', summary: 'test' }] });
+    },
+  });
+  try {
+    await runtime.hasCredential();
+    const ctx = turnTransportContext('cn', 'billing', 'session', 3, runtime.activeAccountId()!)!;
+    for (const bad of [
+      { ...ctx, siteId: 'intl' as const },
+      { ...ctx, accountId: 'other' },
+    ])
+      await assert.rejects(runtime.runWebSearch({ query: 'test', turnContext: bad }));
+    await assert.rejects(
+      runtime.runWebSearch({ query: 'test', sessionId: 'other', turnContext: ctx }),
+    );
+    assert.equal(sent, 0);
+    const res = await runtime.runWebSearch({ query: 'test', turnContext: ctx });
+    assert.equal(res.results[0]?.snippet, 'test');
+    assert.equal(seen[0]?.get('x-mm-client-request-id'), ctx.requestId);
+    assert.equal(seen[0]?.get('x-mm-request-set'), ctx.requestSetId);
+    assert.equal(seen[0]?.get('x-session-id'), normalizeDesktopSessionUuid('billing'));
+  } finally {
+    runtime.dispose();
+  }
+});
+
 test('adapter separates real turns, fixed windows and ungrouped calls', async () => {
+  const sets: Array<string | null> = [];
   const requestIds: Array<string | null> = [];
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url);
@@ -365,6 +416,7 @@ test('adapter separates real turns, fixed windows and ungrouped calls', async ()
     }
     if (target.endsWith('/v1/chat/completions')) {
       const headers = new Headers(init?.headers);
+      sets.push(headers.get('x-mm-request-set'));
       requestIds.push(headers.get('x-mm-client-request-id'));
       return new Response(
         'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
@@ -421,6 +473,11 @@ test('adapter separates real turns, fixed windows and ungrouped calls', async ()
     turn = 2;
     await send(base + 1_800_002);
     assert.notEqual(requestIds[4], requestIds[5]);
+    assert.deepEqual(sets.slice(0, 3), [null, null, null]);
+    assert.ok(sets[3]);
+    assert.equal(sets[3], sets[4]);
+    assert.notEqual(sets[4], sets[5]);
+    assert.notEqual(sets[3], requestIds[3]);
     await send(base + 1_800_003, 'session-title');
     await send(base + 1_800_003, 'session-title');
     turn = undefined;

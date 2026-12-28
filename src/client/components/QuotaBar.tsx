@@ -17,7 +17,7 @@ function formatResetTime(raw: string): string {
 
 export function QuotaBar(props: { readonly status: QuotaDisplayLike; readonly t: TranslateFn }) {
   const { status, t } = props;
-  const { wallets, nextResetAt } = status;
+  const { wallets, nextResetAt, enterpriseQuota: enterprise } = status;
   const { remaining, total, percent, usedPercent } = quotaView(status);
   const hasRemaining = remaining !== undefined;
   const hasTotal = total !== undefined;
@@ -67,6 +67,27 @@ export function QuotaBar(props: { readonly status: QuotaDisplayLike; readonly t:
       />
       {walletSegments.length >= 2 ? (
         <SegmentedQuotaBar label={t('walletsHeading')} segments={walletSegments} showLegend />
+      ) : null}
+      {enterprise?.exceeded ||
+      enterprise?.organizationStatus === 'exhausted' ||
+      enterprise?.organizationStatus === 'limited' ? (
+        <Text as="div" size="xs" tone="warn">
+          {enterprise.organizationStatus === 'exhausted'
+            ? t('orgExhausted')
+            : enterprise.exceeded
+              ? t('quotaExceeded')
+              : t('orgLimited', { amount: formatNumber(enterprise.organizationRemaining!) })}
+        </Text>
+      ) : null}
+      {enterprise?.addOnRemaining != null ? (
+        <Text as="div" size="xs" tone="muted">
+          {t('addOnRemaining', { amount: formatNumber(enterprise.addOnRemaining) })}
+        </Text>
+      ) : null}
+      {enterprise?.sharedRemaining != null ? (
+        <Text as="div" size="xs" tone="muted">
+          {t('sharedRemaining', { amount: formatNumber(enterprise.sharedRemaining) })}
+        </Text>
       ) : null}
       {nextResetAt ? (
         <Text as="div" size="xs" tone="muted">

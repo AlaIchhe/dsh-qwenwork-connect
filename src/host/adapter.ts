@@ -36,8 +36,8 @@ import {
 } from '../protocol/errors.js';
 import { readResponseText } from '../protocol/http.js';
 import {
-  deterministicTurnRequestId,
   deterministicWindowRequestId,
+  turnTransportContext,
 } from '../protocol/maas/session-broker.js';
 import { DEFAULT_RETRY_MAX_DELAY_MS } from '../runtime/config.js';
 import {
@@ -450,17 +450,20 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
       if (account?.isDisposed) throw missingCredential(runtime);
       // Turn numbers are local to the executing session. Two delegated tasks can
       // share a billing row without their independent first turns colliding.
-      const mergeRequestId =
+      const context =
         turn !== undefined
-          ? deterministicTurnRequestId(runtime.siteId, billingSessionId, sessionId, turn)
-          : mergeable && mergeMode === 'window' && mergeWindowMs > 0
-            ? deterministicWindowRequestId(
-                runtime.siteId,
-                billingSessionId,
-                mergeWindowMs,
-                Math.floor(Date.now() / mergeWindowMs),
-              )
-            : undefined;
+          ? turnTransportContext(runtime.siteId, billingSessionId, sessionId, turn, activeAccountId)
+          : undefined;
+      const mergeRequestId =
+        context?.requestId ??
+        (mergeable && mergeMode === 'window' && mergeWindowMs > 0
+          ? deterministicWindowRequestId(
+              runtime.siteId,
+              billingSessionId,
+              mergeWindowMs,
+              Math.floor(Date.now() / mergeWindowMs),
+            )
+          : undefined);
       startedAt = Date.now();
       const streamOptions = {
         protocol: effectiveProtocol,
@@ -486,6 +489,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         // keeps the real DSH session ID for the model prompt cache.
         sessionId: billingSessionId,
         ...(mergeRequestId !== undefined ? { requestId: mergeRequestId } : {}),
+        ...(context ? { requestSetId: context.requestSetId } : {}),
         taskType: options.purpose,
         signal: options.signal,
         headerTimeoutMs: cfg.timeouts.headerMs,

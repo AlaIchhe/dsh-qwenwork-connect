@@ -9,7 +9,13 @@ import type { TranslateFn } from './i18n.js';
 
 export type QuotaDisplayLike = Pick<
   SiteStatusResponse | SiteAccountItem,
-  'remaining' | 'total' | 'usedPercentage' | 'creditBaseline' | 'wallets' | 'nextResetAt'
+  | 'remaining'
+  | 'total'
+  | 'usedPercentage'
+  | 'creditBaseline'
+  | 'wallets'
+  | 'nextResetAt'
+  | 'enterpriseQuota'
 > & {
   readonly wallets?: WalletBreakdown;
 };

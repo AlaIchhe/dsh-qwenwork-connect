@@ -6,6 +6,7 @@
 import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildMaasRequestHeaders } from '../headers.js';
 import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
+import { normalizeDesktopSessionUuid, type TurnTransportContext } from '../maas/session-broker.js';
 import { type FetchLike, requestJson } from '../request.js';
 
 export const MAAS_WEB_SEARCH_PATH = '/v1/tools/web-search';
@@ -40,6 +41,7 @@ export async function runMaasWebSearch(options: {
   readonly maasBaseUrl: string;
   readonly accessToken: string;
   readonly sessionId: string;
+  readonly turnContext?: TurnTransportContext;
   readonly query: string;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
@@ -48,6 +50,10 @@ export async function runMaasWebSearch(options: {
   readonly signal?: AbortSignal;
 }): Promise<WebSearchResponse> {
   const query = Array.from(options.query.trim()).slice(0, 70).join('');
+  const context = options.turnContext;
+  if (context && normalizeDesktopSessionUuid(context.billingSessionId) !== options.sessionId) {
+    throw new QwenError(QwenErrorCode.API_ERROR, '搜索轮次与计费会话不匹配。');
+  }
   if (query === '') {
     throw new QwenError(QwenErrorCode.API_ERROR, '搜索关键词不能为空。');
   }
@@ -65,6 +71,8 @@ export async function runMaasWebSearch(options: {
       headers: buildMaasRequestHeaders({
         token: options.accessToken,
         sessionId: options.sessionId,
+        requestId: context?.requestId,
+        requestSetId: context?.requestSetId,
         accept: 'application/json',
         userAgent: 'QwenWork WebSearch',
       }),
@@ -90,7 +98,7 @@ export async function runMaasWebSearch(options: {
     const itemUrl = asNonEmptyString(item.url);
     if (itemUrl === null) continue;
     const content = asNonEmptyString(item.content) ?? asNonEmptyString(item.mainBody);
-    const snippet = asNonEmptyString(item.snippet);
+    const snippet = asNonEmptyString(item.snippet) ?? asNonEmptyString(item.summary);
     const publishedAt = asNonEmptyString(item.published_at);
     const siteName = asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name);
     const score = asFiniteNumber(item.score);

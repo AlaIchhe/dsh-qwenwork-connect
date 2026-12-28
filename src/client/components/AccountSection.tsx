@@ -70,6 +70,7 @@ function synthesizeAccountList(state: SiteStatusResponse | null): readonly SiteA
       ...(state.nextDueDate ? { nextDueDate: state.nextDueDate } : {}),
       ...(state.nextResetAt ? { nextResetAt: state.nextResetAt } : {}),
       ...(state.wallets ? { wallets: state.wallets } : {}),
+      ...(state.enterpriseQuota ? { enterpriseQuota: state.enterpriseQuota } : {}),
       ...(state.creditBaseline !== undefined ? { creditBaseline: state.creditBaseline } : {}),
       ...(state.error ? { error: state.error } : {}),
     },

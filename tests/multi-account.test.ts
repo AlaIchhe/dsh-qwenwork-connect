@@ -905,6 +905,7 @@ test('readTurnBilling surfaces native ledger failures without snapshot fallback'
     assert.equal(confirmed.incomplete, undefined);
     assert.equal(confirmed.error, undefined);
     assert.equal(confirmed.credits, 0);
+    assert.equal(confirmed.unconfirmed, true);
     assert.equal(confirmed.match, 'exact');
     assert.equal(confirmed.sessionTotalAvailable, false);
 

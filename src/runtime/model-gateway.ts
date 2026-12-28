@@ -30,6 +30,7 @@ export interface OpenModelStreamOptions {
   readonly input: DriverRequestInput;
   readonly sessionId: string;
   readonly requestId?: string;
+  readonly requestSetId?: string;
   readonly taskType?: string;
   readonly signal?: AbortSignal;
   readonly headerTimeoutMs?: number;
@@ -110,6 +111,7 @@ export class ModelGateway {
         token: maas.accessToken,
         sessionId: maas.sessionId,
         requestId: options.requestId,
+        requestSetId: options.requestSetId,
         taskType: options.taskType,
         accept: 'text/event-stream',
         extraHeaders: { ...encoded.headers, ...options.extraHeaders },

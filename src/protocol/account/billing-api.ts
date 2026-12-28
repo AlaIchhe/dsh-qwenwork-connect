@@ -57,6 +57,7 @@ export interface TurnCreditUsage {
   /** Net credits consumed by this vendor turn (positive = spent). */
   readonly credits: number;
   readonly transactions: number;
+  readonly transactionsAvailable: boolean;
   /** True while upstream still reports a zero/non-negative placeholder amount. */
   readonly pending: boolean;
 }
@@ -216,7 +217,10 @@ export async function fetchTurnCreditUsage(
     if (error instanceof QwenError && error.status === 404) return null;
     throw error;
   }
-  const payload = unwrapAdapterData(data, 'billing.turnCredit');
+  if (!isRecord(data) || data.code !== 'ok' || !isRecord(data.data)) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '按轮积分响应格式无效。');
+  }
+  const payload = data.data;
   if (payload.session_id !== billingSessionId || payload.turn_id !== turnId) {
     throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '按轮积分响应身份不匹配。');
   }
@@ -232,10 +236,18 @@ export async function fetchTurnCreditUsage(
   const settled = String(raw).startsWith('-') && /[1-9]/.test(String(raw));
   const credits = settled ? -amount : 0;
   let transactions = 0;
-  if (Array.isArray(payload.details)) {
+  let transactionsAvailable = false;
+  if (Array.isArray(payload.details) && payload.details.length > 0) {
+    transactionsAvailable = true;
     for (const entry of payload.details) {
-      if (!isRecord(entry)) continue;
-      transactions += asFiniteNumber(entry.transaction_count ?? entry.transactionCount) ?? 0;
+      const count = isRecord(entry)
+        ? asFiniteNumber(entry.transaction_count ?? entry.transactionCount)
+        : null;
+      if (count === null || !Number.isSafeInteger(count) || count < 0) {
+        transactionsAvailable = false;
+        break;
+      }
+      transactions += count;
     }
   }
   const pagination = isRecord(payload.details_pagination)
@@ -247,15 +259,26 @@ export async function fetchTurnCreditUsage(
     pagination === null
       ? null
       : asFiniteNumber(pagination.total_transactions ?? pagination.totalTransactions);
-  if (totalTransactions !== null && totalTransactions >= 0) {
+  if (
+    totalTransactions !== null &&
+    Number.isSafeInteger(totalTransactions) &&
+    totalTransactions >= 0
+  ) {
     transactions = totalTransactions;
+    transactionsAvailable = true;
+  } else if (
+    pagination?.has_more === true ||
+    pagination?.hasMore === true ||
+    !Number.isSafeInteger(transactions)
+  ) {
+    transactionsAvailable = false;
   }
-  if (transactions === 0 && credits > 0) transactions = 1;
   return {
     billingSessionId,
     turnId,
     credits,
-    transactions: Math.max(0, Math.round(transactions)),
+    transactions: transactionsAvailable ? transactions : 0,
+    transactionsAvailable,
     pending: !settled,
   };
 }

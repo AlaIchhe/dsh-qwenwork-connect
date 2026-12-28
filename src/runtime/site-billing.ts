@@ -59,7 +59,6 @@ interface Entry {
 interface TurnEntry {
   fetchedAt: number;
   value: TurnCreditUsage | null;
-  pending?: Promise<TurnCreditUsage | null>;
 }
 
 function covers(ledger: BillingLedger, maxPages?: number): boolean {
@@ -74,6 +73,9 @@ function covers(ledger: BillingLedger, maxPages?: number): boolean {
 export class SiteBilling {
   private readonly entries = new Map<string, Entry>();
   private readonly turnEntries = new Map<string, TurnEntry>();
+  private readonly turnPending = new Map<string, Promise<TurnCreditUsage | null>>();
+  private readonly turnQueue: Array<() => void> = [];
+  private turnActive = 0;
   private turnBlocked?: { until: number; error: QwenError };
   private readonly scope = new AbortController();
 
@@ -88,6 +90,8 @@ export class SiteBilling {
     for (const entry of this.entries.values()) entry.controller?.abort();
     this.entries.clear();
     this.turnEntries.clear();
+    this.turnPending.clear();
+    for (const wake of this.turnQueue.splice(0)) wake();
     this.turnBlocked = undefined;
   }
 
@@ -208,25 +212,41 @@ export class SiteBilling {
   ): Promise<TurnCreditUsage | null> {
     const vendorId = normalizeDesktopSessionUuid(billingSessionId) ?? billingSessionId;
     const key = `${vendorId}\n${turnId}`;
-    let entry = this.turnEntries.get(key);
-    if (entry === undefined) {
-      entry = { fetchedAt: 0, value: null };
+    const pending = this.turnPending.get(key);
+    if (pending) return pending;
+    this.checkTurnRead(read.force);
+    const entry = this.turnEntries.get(key);
+    this.turnEntries.delete(key);
+    if (!read.force && entry && Date.now() - entry.fetchedAt < this.ttlMs) {
       this.turnEntries.set(key, entry);
+      return entry.value;
     }
-    if (entry.pending !== undefined) return entry.pending;
-    if (
-      this.turnBlocked !== undefined &&
-      this.turnBlocked.until > Date.now() &&
-      (!read.force || this.turnBlocked.error.status === 429)
-    ) {
-      throw this.turnBlocked.error;
+    const task = this.loadTurn(key, vendorId, turnId);
+    this.turnPending.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.turnPending.delete(key);
     }
-    if (!read.force && Date.now() - entry.fetchedAt < this.ttlMs) return entry.value;
+  }
+
+  private checkTurnRead(force = false) {
+    this.scope.signal.throwIfAborted();
+    const block = this.turnBlocked;
+    if (!block) return;
+    if (block.until > Date.now() && (!force || block.error.status === 429)) throw block.error;
     this.turnBlocked = undefined;
-    const task = (async (): Promise<TurnCreditUsage | null> => {
+  }
+
+  private async loadTurn(key: string, vendorId: string, turnId: string) {
+    // Transfer the slot directly to the oldest waiter; don't race new arrivals.
+    if (this.turnActive < 2) this.turnActive++;
+    else await new Promise<void>((resolve) => this.turnQueue.push(resolve));
+    try {
+      this.checkTurnRead();
       const credential = await this.credentials.getValidCredential();
-      this.scope.signal.throwIfAborted();
-      return fetchTurnCreditUsage(
+      this.checkTurnRead();
+      const value = await fetchTurnCreditUsage(
         {
           origin: this.site.billing,
           site: this.site,
@@ -237,23 +257,25 @@ export class SiteBilling {
         vendorId,
         turnId,
       );
-    })();
-    entry.pending = task;
-    try {
-      const value = await task;
-      entry.value = value;
-      entry.fetchedAt = Date.now();
+      this.scope.signal.throwIfAborted();
+      this.turnEntries.set(key, { value, fetchedAt: Date.now() });
+      if (this.turnEntries.size > 100)
+        this.turnEntries.delete(this.turnEntries.keys().next().value!);
       return value;
     } catch (error) {
-      const failure = ledgerFailure(error);
-      if (failure.retryable) entry.fetchedAt = 0;
-      else this.turnEntries.delete(key);
-      if (error instanceof QwenError && (failure.denied || error.status === 429)) {
+      if (
+        !this.scope.signal.aborted &&
+        error instanceof QwenError &&
+        error !== this.turnBlocked?.error &&
+        (ledgerFailure(error).denied || error.status === 429)
+      ) {
         this.blockTurnReads(error);
       }
       throw error;
     } finally {
-      if (entry.pending === task) entry.pending = undefined;
+      const wake = this.turnQueue.shift();
+      if (wake) wake();
+      else if (!this.scope.signal.aborted) this.turnActive--;
     }
   }
 

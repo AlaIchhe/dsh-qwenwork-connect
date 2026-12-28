@@ -40,7 +40,14 @@ const PROTECTED_KEYS = new Set([
   'stream',
   'stream_options',
   'max_tokens',
+  'max_output_tokens',
 ]);
+
+function positiveTokenLimit(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const limit = Math.floor(value);
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
+}
 
 type OpenAiContentPart =
   { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
@@ -215,7 +222,13 @@ export const openAiChatDriver: ProtocolDriver = {
       }));
     }
 
-    applyMaxTokens(body, 'max_tokens', input.maxOutputTokens);
+    const overrideLimit = positiveTokenLimit(input.modelParams?.max_output_tokens);
+    const requestedLimit = positiveTokenLimit(input.maxOutputTokens);
+    const maxTokens =
+      overrideLimit !== undefined && requestedLimit !== undefined
+        ? Math.min(overrideLimit, requestedLimit)
+        : (overrideLimit ?? requestedLimit);
+    applyMaxTokens(body, 'max_tokens', maxTokens);
     applySampling(body, input, 'stop');
 
     if (input.isReasoning && input.reasoningEffort !== undefined) {

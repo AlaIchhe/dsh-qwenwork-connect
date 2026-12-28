@@ -138,7 +138,18 @@ export class AccountRuntime {
 
   openModelStream = (options: OpenModelStreamOptions) => this.gateway.openModelStream(options);
 
-  runWebSearch = (params: WebSearchOptions) => this.webSearch.execute(params);
+  runWebSearch = (params: WebSearchOptions) => {
+    const context = params.turnContext;
+    if (!context) return this.webSearch.execute(params);
+    if (
+      context.accountId !== this.accountId ||
+      context.siteId !== this.siteId ||
+      (params.sessionId !== undefined && params.sessionId !== context.billingSessionId)
+    ) {
+      return Promise.reject(new Error('搜索轮次与当前账号、站点或会话不匹配。'));
+    }
+    return this.webSearch.execute({ ...params, sessionId: context.billingSessionId });
+  };
 
   reconfigureScheduling = (): void => this.scheduler.reconfigure();
 

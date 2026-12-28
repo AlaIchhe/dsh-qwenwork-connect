@@ -59,11 +59,12 @@ const leadingOf = (siteId?: SiteId): string => (siteId === 'intl' ? 'QwenWork (.
 
 function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   const parts: string[] = [];
+  if (data.sessionTotalAvailable === false) parts.push(t('billingTurnScope'));
   if (data.accountLabel) {
     parts.push(t('billingTurnAccount', { account: data.accountLabel }));
   }
   if (data.match === 'index') parts.push(t('billingTurnOrdered'));
-  else if (data.match === 'none') {
+  else if (data.match === 'none' && !data.unconfirmed) {
     parts.push(
       data.session.rows > 0
         ? t('billingTurnUnknown')
@@ -72,6 +73,7 @@ function tooltipOf(data: TurnBillingResponse, t: TranslateFn): string {
   }
   if (data.mergeMode !== 'turn') parts.push(t('billingTurnWindowHint'));
   if (data.settling) parts.push(t('billingTurnSettling'));
+  else if (data.unconfirmed) parts.push(t('billingTurnUnconfirmed'));
   if (data.subtaskCount > 0) parts.push(t('billingTurnSubtasks', { count: data.subtaskCount }));
   if (data.incomplete) parts.push(t('billingTurnIncomplete'));
   if (data.error !== undefined && !(data.match === 'none' && data.session.rows === 0)) {
@@ -118,6 +120,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       data.error?.code === 'LEDGER_DENIED';
     const unknown =
       data.match === 'none' || (incomplete && data.transactions === 0 && data.credits === 0);
+    const pendingOnly = data.unconfirmed && data.credits === 0;
     const unavailable = unknown && data.session.rows === 0;
     const estimated = data.match !== 'exact' && data.match !== 'span';
     const sessionTotalAvailable = data.sessionTotalAvailable !== false;
@@ -129,16 +132,21 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
       {
         id: 'requests',
         label: `${t('billingTurnRequests')}:`,
-        value: unknown ? '--' : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
+        value:
+          unknown || data.transactionsAvailable === false
+            ? '--'
+            : `${formatNumber(data.transactions)}${t('billingTurnRequestUnit')}`,
       },
       {
         id: 'credits',
         label: `${t('credits')}:`,
-        value: unavailable
-          ? t('billingTurnUnavailable')
-          : unknown
-            ? '--'
-            : formatCredits(data.credits),
+        value: pendingOnly
+          ? t(data.settling ? 'billingTurnPending' : 'billingTurnUnconfirmed')
+          : unavailable
+            ? t('billingTurnUnavailable')
+            : unknown
+              ? '--'
+              : formatCredits(data.credits),
         approximate: !unknown && estimated,
         ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
       },
@@ -148,7 +156,7 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
         value: unavailable || !sessionTotalAvailable ? '--' : formatCredits(data.session.credits),
       },
     ];
-    if (incomplete && !unavailable) {
+    if ((incomplete && !unavailable) || (data.unconfirmed && data.credits > 0)) {
       items.push({ id: 'partial', value: t('billingTurnIncomplete'), tone: 'warn' });
     }
   }

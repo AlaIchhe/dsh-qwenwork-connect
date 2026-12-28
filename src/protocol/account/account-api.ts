@@ -1,11 +1,17 @@
 /**
  * QwenWork account context, 3-bucket wallets, and enterprise quota reset API:
  * - GET /api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing
- * - GET /api/v1/adapter/user/wallets
+ * - GET /api/v1/adapter/user/wallets (personal only)
+ * - GET /api/v2/quota/usage (enterprise only)
  * - GET /api/v1/adapter/biz/settings/enterprise/quota (enterprise accounts only)
  */
 
-import type { DataPolicyMode, DataPolicyState, WalletBreakdown } from '../../shared/contracts.js';
+import type {
+  DataPolicyMode,
+  DataPolicyState,
+  EnterpriseQuota,
+  WalletBreakdown,
+} from '../../shared/contracts.js';
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildGatewayClientHeaders } from '../headers.js';
@@ -18,6 +24,7 @@ export const ACCOUNT_SETTINGS_PATH = '/api/v1/adapter/user/account-settings';
 export const USER_WALLETS_PATH = '/api/v1/adapter/user/wallets';
 export const ENTERPRISE_SETTINGS_PATH = '/api/v1/adapter/biz/settings/enterprise';
 export const ENTERPRISE_QUOTA_PATH = '/api/v1/adapter/biz/settings/enterprise/quota';
+export const ENTERPRISE_USAGE_PATH = '/api/v2/quota/usage';
 export const ENTERPRISE_DATA_SHARING_MODULE = 'data-sharing-mode';
 
 const ENTERPRISE_PLAN_IDS: ReadonlySet<string> = new Set(['qwen-office-enterprise']);
@@ -29,6 +36,7 @@ export interface AccountIdentitySnapshot {
 }
 
 export interface AccountOverview {
+  readonly enterpriseQuota?: EnterpriseQuota;
   readonly user: {
     readonly id: string | null;
     readonly name: string | null;
@@ -234,32 +242,89 @@ export async function fetchAccountIdentity(
   return parseAccountIdentityPayload(await adapterGet(options, ACCOUNT_CONTEXT_PATH));
 }
 
+function enterpriseUsage(payload: unknown, userId: string | null) {
+  const data = unwrapAdapterData(payload, 'account.usage');
+  const raw = data.user_quota !== undefined ? data.user_quota : data.userQuota;
+  if (!userId || (data.user_id ?? data.userId) !== userId || (raw !== null && !isRecord(raw))) {
+    throw new QwenError(QwenErrorCode.SCHEMA_INVALID, '企业额度身份不匹配或响应格式无效。');
+  }
+  const total = asFiniteNumber(raw?.total);
+  const used = asFiniteNumber(raw?.used);
+  const remaining =
+    asFiniteNumber(raw?.remaining) ??
+    (total !== null && used !== null ? Math.max(total - used, 0) : null);
+  const ratio = total !== null && total > 0 && used !== null ? (used / total) * 100 : null;
+  const percent = asFiniteNumber(raw?.percentage);
+  const usedPercentage =
+    ratio ?? (percent === null ? null : percent <= 1 ? percent * 100 : percent);
+  const balance = (pool: unknown) => (isRecord(pool) ? asFiniteNumber(pool.remaining) : null);
+  const org = balance(data.org);
+  const exceeded = data.is_quota_exceeded ?? data.isQuotaExceeded;
+  const shared =
+    data.org_resource_package ?? data.orgResourcePackage ?? data.shared_quota ?? data.sharedQuota;
+  const enterpriseQuota: EnterpriseQuota = {
+    organizationRemaining: org,
+    organizationStatus:
+      org === null
+        ? 'unknown'
+        : org <= 0
+          ? 'exhausted'
+          : remaining === null
+            ? 'unknown'
+            : org < remaining
+              ? 'limited'
+              : 'normal',
+    addOnRemaining: balance(data.add_on_quota ?? data.addOnQuota),
+    sharedRemaining: isRecord(shared) && shared.available === false ? null : balance(shared),
+    ...(typeof exceeded === 'boolean' ? { exceeded } : {}),
+  };
+  return {
+    enterpriseQuota,
+    quota: {
+      total,
+      used,
+      remaining,
+      usedPercentage: usedPercentage === null ? null : Number(usedPercentage.toFixed(2)),
+    },
+  };
+}
+
+async function optionalAccountData<T>(
+  options: AccountRequestOptions,
+  path: string,
+  parse: (payload: unknown) => T,
+) {
+  try {
+    return parse(await adapterGet(options, path));
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    if (!(error instanceof QwenError)) throw error;
+    return null;
+  }
+}
+
 export async function fetchAccountOverview(
   options: AccountRequestOptions,
 ): Promise<AccountOverview> {
-  const [contextPayload, walletsPayload] = await Promise.all([
-    adapterGet(options, ACCOUNT_CONTEXT_PATH),
-    adapterGet(options, USER_WALLETS_PATH),
-  ]);
-
-  const wallets = parseWalletsPayload(walletsPayload);
-  const base = parseAccountContextPayload(contextPayload, wallets);
-
+  const contextPayload = await adapterGet(options, ACCOUNT_CONTEXT_PATH);
+  const base = parseAccountContextPayload(contextPayload, parseWalletsPayload({}));
   if (base.plan.isPersonalVersion) {
-    return base;
+    const wallets = await optionalAccountData(options, USER_WALLETS_PATH, parseWalletsPayload);
+    return wallets ? parseAccountContextPayload(contextPayload, wallets) : base;
   }
-
-  const enterprisePayload = await adapterGet(options, ENTERPRISE_QUOTA_PATH);
-  const enterpriseData = unwrapAdapterData(enterprisePayload, 'account.enterpriseQuota');
-  const nextResetAt = asNonEmptyString(
-    enterpriseData.next_used_reset_at ?? enterpriseData.nextUsedResetAt,
-  );
-
+  const [usage, nextResetAt] = await Promise.all([
+    adapterGet(options, ENTERPRISE_USAGE_PATH).then((payload) =>
+      enterpriseUsage(payload, base.user.id),
+    ),
+    optionalAccountData(options, ENTERPRISE_QUOTA_PATH, (payload) => {
+      const data = unwrapAdapterData(payload, 'account.enterpriseQuota');
+      if (data.user_id !== undefined && data.user_id !== base.user.id) return null;
+      return asNonEmptyString(data.next_used_reset_at ?? data.nextUsedResetAt);
+    }),
+  ]);
   return {
     ...base,
-    quota: {
-      ...base.quota,
-      nextResetAt,
-    },
+    enterpriseQuota: usage.enterpriseQuota,
+    quota: { ...usage.quota, nextResetAt },
   };
 }

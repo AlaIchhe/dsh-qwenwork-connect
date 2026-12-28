@@ -100,6 +100,28 @@ export function deterministicTurnRequestId(
   );
 }
 
+/** Stable across retries and tools in one turn, distinct from the billing row ID. */
+export function turnTransportContext(
+  siteId: SiteId,
+  billingSessionId: string,
+  sessionId: string,
+  turn: number,
+  accountId?: string,
+) {
+  if (!Number.isSafeInteger(turn) || turn <= 0 || !sessionId.trim()) return undefined;
+  const requestId = deterministicTurnRequestId(siteId, billingSessionId, sessionId, turn);
+  if (!requestId) return undefined;
+  return Object.freeze({
+    siteId,
+    accountId,
+    billingSessionId,
+    requestId,
+    requestSetId: deterministicRequestId(`dsh-qwenwork:request-set:${requestId}`),
+  });
+}
+
+export type TurnTransportContext = NonNullable<ReturnType<typeof turnTransportContext>>;
+
 export function deterministicWindowRequestId(
   siteId: SiteId,
   billingSessionId: string,

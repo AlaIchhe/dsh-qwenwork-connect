@@ -1359,6 +1359,29 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
         expectText: /Requests:\s*31.*Credits:\s*5\.94(?!~).*Session total:\s*10\.09/,
       },
       {
+        sessionId: 's-unconfirmed',
+        reply: {
+          ...baseBillingReply,
+          match: 'exact',
+          unconfirmed: true,
+          transactionsAvailable: false,
+          sessionTotalAvailable: false,
+        },
+        expectText: /Requests:\s*--.*Charge unconfirmed.*Session total:\s*--/,
+        expectTitle: /search and other tool charges may be excluded/,
+      },
+      {
+        sessionId: 's-no-count',
+        reply: {
+          ...baseBillingReply,
+          match: 'exact',
+          credits: 1.25,
+          transactionsAvailable: false,
+          sessionTotalAvailable: false,
+        },
+        expectText: /Requests:\s*--.*Credits:\s*1\.25/,
+      },
+      {
         sessionId: 's-native',
         reply: {
           ...baseBillingReply,

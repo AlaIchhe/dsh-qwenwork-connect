@@ -26,7 +26,7 @@ test('legacy organization fields infer identity without changing plan or wallet 
   assert.equal(parseAccountContextPayload(context, zero).quota.remaining, 0);
 });
 
-test('fetchAccountOverview fetches account-context, wallets, and enterprise reset timestamp', async () => {
+test('enterprise uses dedicated usage, not context or personal wallets', async () => {
   const seenPaths: string[] = [];
   const overview = await fetchAccountOverview({
     siteId: 'cn',
@@ -54,24 +54,24 @@ test('fetchAccountOverview fetches account-context, wallets, and enterprise rese
                 is_personal_version: false,
                 next_due_date: '2027-10-28T14:32:44Z',
               },
-              quota: { total: 2000, used: 500, remaining: 1500 },
+              quota: { total: 99, used: 99, remaining: 0 },
             },
           }),
           { status: 200 },
         );
       }
-      if (parsed.pathname === '/api/v1/adapter/user/wallets') {
-        return new Response(
-          JSON.stringify({
-            code: 'ok',
-            data: {
-              daily_credits: { total_balance: 50 },
-              monthly_credits: { total_balance: 400 },
-              longterm_credits: { total_balance: 1050 },
-            },
-          }),
-          { status: 200 },
-        );
+      if (parsed.pathname === '/api/v2/quota/usage') {
+        return Response.json({
+          code: 'ok',
+          data: {
+            user_id: 'u1',
+            user_quota: { total: 2000, used: 500, remaining: 1500, percentage: 0.25 },
+            org: { remaining: 50 },
+            add_on_quota: { remaining: 20 },
+            org_resource_package: { remaining: 100 },
+            is_quota_exceeded: false,
+          },
+        });
       }
       if (parsed.pathname === '/api/v1/adapter/biz/settings/enterprise/quota') {
         return new Response(
@@ -88,21 +88,54 @@ test('fetchAccountOverview fetches account-context, wallets, and enterprise rese
   assert.deepEqual(seenPaths.sort(), [
     '/api/v1/adapter/biz/settings/enterprise/quota',
     '/api/v1/adapter/user/account-context',
-    '/api/v1/adapter/user/wallets',
+    '/api/v2/quota/usage',
   ]);
   assert.equal(overview.user.organizationName, 'HDU');
   assert.equal(overview.plan.isPersonalVersion, false);
   assert.equal(overview.quota.remaining, 1500);
   assert.equal(overview.quota.usedPercentage, 25);
   assert.equal(overview.quota.nextResetAt, '2026-12-27T16:00:00Z');
-  assert.deepEqual(overview.wallets, {
-    dailyBalance: 50,
-    monthlyBalance: 400,
-    longtermBalance: 1050,
+  assert.deepEqual(overview.wallets, parseWalletsPayload({}));
+  assert.deepEqual(overview.enterpriseQuota, {
+    organizationStatus: 'limited',
+    organizationRemaining: 50,
+    addOnRemaining: 20,
+    sharedRemaining: 100,
+    exceeded: false,
   });
 });
 
-test('fetchAccountOverview does NOT call legacy /api/v2/ endpoints on failure', async () => {
+test('optional wallet and reset failures do not mask usage; enterprise identities must match', async () => {
+  const read = (biz: boolean, usage: unknown) =>
+    fetchAccountOverview({
+      siteId: 'cn',
+      endpoint: 'https://gateway.qwenwork.cn',
+      token: 'test',
+      fetchImpl: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith('/account-context'))
+          return Response.json({ user: { id: 'u', is_biz: biz }, quota: { remaining: 123 } });
+        if (path.endsWith('/quota/usage')) return Response.json(usage);
+        return new Response(null, { status: 503 });
+      },
+    });
+  assert.equal((await read(false, null)).quota.remaining, 123);
+  const empty = await read(true, { user_id: 'u', user_quota: null, org: { remaining: 0 } });
+  assert.equal(empty.enterpriseQuota?.organizationStatus, 'exhausted');
+  assert.equal(empty.quota.remaining, null);
+  assert.equal(empty.quota.nextResetAt, null);
+  for (const percentage of [0.25, 25]) {
+    const result = await read(true, { user_id: 'u', user_quota: { remaining: 50, percentage } });
+    assert.equal(result.quota.usedPercentage, 25);
+    assert.equal(result.quota.remaining, 50);
+  }
+  await assert.rejects(read(true, { user_id: 'other', user_quota: { remaining: 100 } }), {
+    code: 'SCHEMA_INVALID',
+  });
+  await assert.rejects(read(true, { user_id: 'u' }), { code: 'SCHEMA_INVALID' });
+});
+
+test('fetchAccountOverview does not query usage before identifying the account', async () => {
   const seenPaths: string[] = [];
   await assert.rejects(
     () =>

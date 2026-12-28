@@ -151,7 +151,17 @@ export interface SettingsResponse {
 
 export type AccountLoginMode = 'add' | 'relogin';
 
+/** Independent pools. Never add these balances to the user's allowance. */
+export interface EnterpriseQuota {
+  readonly organizationRemaining: number | null;
+  readonly organizationStatus: 'limited' | 'exhausted' | 'normal' | 'unknown';
+  readonly addOnRemaining: number | null;
+  readonly sharedRemaining: number | null;
+  readonly exceeded?: boolean;
+}
+
 export interface SiteAccountItem {
+  readonly enterpriseQuota?: EnterpriseQuota;
   readonly id: string;
   readonly alias?: string;
   readonly active: boolean;
@@ -183,6 +193,7 @@ export interface AccountsListResponse {
 }
 
 export interface SiteStatusResponse {
+  readonly enterpriseQuota?: EnterpriseQuota;
   readonly status: 'signed-in' | 'signed-out' | 'unavailable';
   readonly provider: string;
   readonly siteId: SiteId;
@@ -276,14 +287,17 @@ export interface TurnBillingResponse {
   readonly mergeMode: PluginSettingsSnapshot['billingMergeMode'];
   readonly match: TurnBillingMatch;
   /**
-   * `true` when any account's root or subtask ledger could not be read live (including a
-   * fallback to a cached snapshot). The returned amounts may then be unknown or only a
+   * `true` when any account's root or subtask ledger could not be read live.
+   * The returned amounts may then be unknown or only a
    * partial sum, so the client must not present them as confirmed values.
    */
   readonly incomplete?: boolean;
   /** Net credits consumed by this turn (positive = spent). */
   readonly credits: number;
   readonly transactions: number;
+  readonly transactionsAvailable?: boolean;
+  /** A matched charge is still a placeholder or an expected target is missing. */
+  readonly unconfirmed?: boolean;
   readonly subtaskCount: number;
   readonly settling: boolean;
   readonly session: {

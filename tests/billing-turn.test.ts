@@ -556,13 +556,14 @@ test('a recent native 404 keeps polling until settlement, but an old missing tur
           )
         : new Response(null, { status: 404 }),
   });
-  const read = (age: number) =>
+  const read = (age: number, owned = false) =>
     readTurnBilling(
       {
         runtimes: new Map([['cn', runtime]]),
         billingIds: () => ({ root: sessionId, subtasks: [] }),
         turnHistory: async () => ({
           turnCount: 1,
+          ...(owned ? { turnSites: new Map([[1, ['cn' as const]]]) } : {}),
           spans: [{ turn: 1, startedAt: Date.now() - age - 1000, endedAt: Date.now() - age }],
         }),
       },
@@ -570,6 +571,10 @@ test('a recent native 404 keeps polling until settlement, but an old missing tur
     );
   try {
     assert.equal((await read(200000)).error?.code, 'NOT_BILLED');
+    const expired = await read(200000, true);
+    assert.equal(expired.error, undefined);
+    assert.equal(expired.settling, false);
+    assert.equal(expired.unconfirmed, true);
     const pending = await read(1000);
     assert.equal(pending.error, undefined);
     assert.equal(pending.settling, true);
@@ -581,6 +586,29 @@ test('a recent native 404 keeps polling until settlement, but an old missing tur
   } finally {
     runtime.dispose();
   }
+});
+
+test('disposing the account cancels queued turn reads without late sends', async () => {
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async (_url, init) => {
+      if (++calls === 2) started.resolve();
+      return new Promise<Response>((_, reject) =>
+        init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }),
+      );
+    },
+  });
+  const results = Promise.allSettled(
+    ['a', 'b', 'c', 'd'].map((id) => runtime.readTurnCreditUsage('root', id)),
+  );
+  await started.promise;
+  runtime.dispose();
+  assert.ok((await results).every((row) => row.status === 'rejected'));
+  assert.equal(calls, 2);
 });
 
 test('a late sibling response cannot cancel an account-wide Retry-After', async () => {
@@ -613,6 +641,63 @@ test('a late sibling response cannot cancel an account-wide Retry-After', async 
     assert.equal(calls, 2);
   } finally {
     gate.resolve();
+    runtime.dispose();
+  }
+});
+
+test('turn queue deduplicates, caps concurrency and checks cooldown before dispatch', async () => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async () => {
+      if (++calls === 2) started.resolve();
+      await gate.promise;
+      return new Response('rate limit', { status: 429 });
+    },
+  });
+  try {
+    const all = Promise.allSettled(
+      ['a', 'a', 'b', 'c', 'd'].map((id) => runtime.readTurnCreditUsage('root', id)),
+    );
+    await started.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    gate.resolve();
+    const results = await all;
+    assert.ok(results.every((r) => r.status === 'rejected' && r.reason.status === 429));
+    assert.equal(calls, 2);
+  } finally {
+    gate.resolve();
+    runtime.dispose();
+  }
+});
+
+test('native LRU evicts the least recently read turn without inventing counts', async () => {
+  let calls = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store: createMemoryStore(credFor('cn')),
+    rawConfig: {},
+    fetchImpl: async (url) => {
+      calls++;
+      const turn = String(url).split('/').at(-2)!;
+      return turnCreditResponse(normalizeDesktopSessionUuid('root')!, turn, '-1');
+    },
+  });
+  const read = (n: number) => runtime.readTurnCreditUsage('root', String(n));
+  try {
+    for (let i = 0; i < 100; i++) await read(i);
+    assert.equal((await read(0))?.transactionsAvailable, false);
+    await read(100);
+    await read(0);
+    assert.equal(calls, 101);
+    await read(1);
+    assert.equal(calls, 102);
+  } finally {
     runtime.dispose();
   }
 });

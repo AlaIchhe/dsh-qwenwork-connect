@@ -372,17 +372,18 @@ export async function readTurnBilling(
     const errorCode = denied ? 'LEDGER_DENIED' : 'LEDGER_UNAVAILABLE';
     const complete = gaps.length === 0;
     const hasUsage = accounted.length > 0;
-    const rank = (hasUsage ? 5 : 0) + (complete ? 2 : 0);
-    const waiting =
+    const confirmed = accounted.some((entry) => !entry.usage.pending);
+    const rank = (confirmed ? 8 : hasUsage ? 4 : 0) + (complete ? 2 : 0);
+    const missingTarget =
       mergeMode === 'turn' &&
-      span !== undefined &&
-      spanSettling &&
       targets.some(
         (target) =>
           target.turnId !== undefined &&
           !accounted.some((entry) => entry.usage.turnId === target.turnId),
       );
-    if (complete && !hasUsage && !waiting) {
+    const waiting = missingTarget && span !== undefined && spanSettling;
+    // An owned turn with no upstream record is still unknown after polling stops.
+    if (complete && !hasUsage && !waiting && !(missingTarget && turnSites?.includes(siteId))) {
       if (rank > bestRank) {
         bestRank = rank;
         best = failure('NOT_BILLED', { siteId, mergeMode });
@@ -417,6 +418,9 @@ export async function readTurnBilling(
       match: hasUsage ? 'exact' : 'none',
       credits,
       transactions,
+      transactionsAvailable:
+        hasUsage && accounted.every((entry) => entry.usage.transactionsAvailable),
+      unconfirmed: pending || (complete && missingTarget),
       subtaskCount: subtasks.length,
       settling: complete && (waiting || (pending && spanSettling)),
       session: { credits: 0, rows: 0 },
@@ -433,7 +437,7 @@ export async function readTurnBilling(
           }
         : {}),
     };
-    if (hasUsage && complete) break;
+    if (confirmed && complete) break;
   }
   if (best !== undefined) return best;
   return attempted

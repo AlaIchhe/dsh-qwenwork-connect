@@ -189,6 +189,7 @@ function overviewFields(
     ...(quota.used !== null ? { used: quota.used } : {}),
     ...(quota.total !== null ? { total: quota.total } : {}),
     ...(quota.usedPercentage !== null ? { usedPercentage: quota.usedPercentage } : {}),
+    ...(overview.enterpriseQuota ? { enterpriseQuota: overview.enterpriseQuota } : {}),
     ...(plan.name ? { tierName: plan.name } : {}),
     ...(plan.pid ? { tier: plan.pid } : {}),
     isPersonal: plan.isPersonalVersion,

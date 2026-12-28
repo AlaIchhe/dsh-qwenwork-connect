@@ -28,6 +28,8 @@ flowchart LR
 
 在设置面板**切换站点**只会改变当前查看的站点。**切换账号**改变本站后续请求使用的账号，不改变已经准备好的模型调用及其重试；活动账号不与 DSH 会话永久绑定。**切换身份**则是在同一账号下切换个人或企业团队，插件会清空该账号的概览、隐私策略和模型会话缓存，并请求刷新模型目录。
 
+账号额度按身份区分：企业身份从 `GET /api/v2/quota/usage` 读取企业额度，不读取个人钱包；个人身份从账号上下文与可选钱包读取。重置日期属于可选的周期数据，缺失或读取失败时只隐藏日期，不影响主额度。
+
 [设置面板](../src/client/components/PluginCard.tsx) 通过[宿主路由](../src/host/routes.ts)发起浏览器授权或 PAT 登录。两种登录方式都由宿主管理凭据。独立 CLI 与面板的区别在于存储位置，而非登录方式：
 
 | 入口 | 凭据来源 | 如何判断是否已登录 |
@@ -74,6 +76,8 @@ flowchart LR
 2. **请求归集**：千问办公桌面端使用 `x-mm-client-request-id` 表示任务轮次。[适配器](../src/host/adapter.ts)默认根据 DSH `turn/start` 识别轮次；无法识别时逐请求分配标识。用户可显式选择固定时间窗口复用标识，或关闭合并。此处控制的是请求标识，并不决定服务端最终显示几行或实际扣费金额。
 3. **标题同步**：[会话标题同步器](../src/host/session-title-sync.ts)与[站点运行时](../src/runtime/site-runtime.ts)只在用户授权后上报标题，按身份隔离。首次注册使用 `POST /api/desktop-sessions/report`；遇到 409 时，`GET /api/chat-sessions/{id}` 核对身份和创建时间后重试；后续改名使用 `PATCH /api/chat-sessions/{id}`。写请求成功不要求返回 JSON。该功能不额外上报任务正文，但标题可能包含首条消息片段；失败不阻塞对话。
 
+按轮积分详情只展示已确认的本轮扣费，可能不含搜索等工具费用；交易次数缺失时显示 `--`，不推断为 1。等待结算、404、零值、正数或读取失败都不代表免费；结算窗口过期只停止轮询，不会把未知状态改写为 `0`。
+
 ## 如何解读状态和错误
 
 | 现象 | 对应的判断依据 |
@@ -85,5 +89,5 @@ flowchart LR
 
 ## 可选宿主能力
 
-- [联网搜索](../src/host/web-search-provider.ts)依赖 `web` 服务。`qwenwork-web-search` 优先选择当前模型对应的已登录站点；若无法匹配，则使用启用顺序中首个有凭据的站点，并以标准 DSH `HarnessError`（`WEB_PROVIDER_CREDENTIAL_MISSING` / `WEB_ABORTED` / `WEB_PROVIDER_ERROR`）回报异常。双站点用户应留意搜索请求可能使用另一个账号。
+- [联网搜索](../src/host/web-search-provider.ts)依赖 `web` 服务。`qwenwork-web-search` 优先选择当前模型对应的已登录站点；若无法匹配，则使用启用顺序中首个有凭据的站点，并以标准 DSH `HarnessError`（`WEB_PROVIDER_CREDENTIAL_MISSING` / `WEB_ABORTED` / `WEB_PROVIDER_ERROR`）回报异常。双站点用户应留意搜索请求可能使用另一个账号。DSH 当前搜索请求不携带可靠的会话与轮次上下文，插件按独立请求标识发送，不并入模型轮次；因此按轮积分可能不含搜索费用，也不应从模型名或最近活跃会话推断归属。
 - [自动续跑](../src/host/stall-guard.ts)依赖 `sessionProjections` 服务。在 DSH 的 `agent/turn-stopping` 阶段，插件检查本轮最后一条已记录的回复是否只描述下一步而未调用工具。满足条件时，它向代理发送继续提示，不直接执行工具。回合已中止、发生错误、存在待处理消息或达到续跑上限时不触发。自动提示引出的后续回合共用同一预算，收到新的用户输入才重置。

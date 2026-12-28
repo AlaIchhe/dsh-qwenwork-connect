@@ -4,7 +4,10 @@
  */
 
 import { isQwenError, QwenError, QwenErrorCode } from '../protocol/errors.js';
-import type { MaasSessionCredential } from '../protocol/maas/session-broker.js';
+import type {
+  MaasSessionCredential,
+  TurnTransportContext,
+} from '../protocol/maas/session-broker.js';
 import {
   runMaasWebSearch,
   type WebSearchResponse,
@@ -27,6 +30,8 @@ export interface WebSearchOptions {
   readonly deadline?: number;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
+  /** Only callers with an explicit session and turn may supply this. */
+  readonly turnContext?: TurnTransportContext;
   readonly sessionId?: string;
   readonly signal?: AbortSignal;
 }
