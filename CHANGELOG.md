@@ -2,6 +2,16 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v4.1.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.1.1...v4.1.2)
+
+### 修复与契约对齐
+
+- **国际版 `deepseek-flash` 图片输入兼容（#39）**：在 `chat-modes-v2` 目录解析中为国际版 `deepseek-flash` 增加 `supportsImages` 兼容覆盖，解决上游目录误报 `is_vl: false` 导致无法发图的问题。
+- **目录能力解析对齐双端客户端**：先合并 `server_model` 再统一读取模型字段；`supportsImages` 支持 `vision` 别名，`isReasoning` 支持回退读取 `thinking_config.enabled`。
+- **双端客户端指纹与请求头对齐**：国内版升级为 `2.9.4-26122601`，国际版独立为 `2.1.0-26120204`，双端默认 `X-QwenWork-App-Mode` 统一为 `standard`；MaaS 模型与搜索请求补齐 `X-QwenWork-App-Mode` 及同轮稳定的 `x-mm-client-trace-id`。
+- **联网搜索保留完整正文**：`runMaasWebSearch` 独立保留 `content` 与 `mainBody`，不再因存在 `content` 而丢弃 `mainBody`。
+- **Device Flow 轮询健壮性**：轮询请求补齐 `X-QwenWork-*` 与 `X-Request-Id` 请求头，识别 `x-device-flow-state` 终态错误，并对 502/503/504 最多重试 3 次（遵守 `Retry-After`）。
+
 ## [v4.1.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.1.0...v4.1.1)
 
 ### 优化与修复
