@@ -24,7 +24,11 @@ const { outputFiles } = await build({
       export { SettingsSection, useGlobalSettings } from './client/components/SettingsSection';
       export { ComposerCredits } from './client/components/ComposerCredits';
       export { TurnBillingBadge } from './client/components/TurnBilling';
-      export { readBillingPerTurn, setBillingPerTurn } from './client/billing-store';
+      export {
+        invalidateBilling,
+        readBillingPerTurn,
+        setBillingPerTurn,
+      } from './client/billing-store';
       export { fetchSiteStatus } from './client/store';
       export { ModelsSection } from './client/components/ModelsSection';
       export { QuotaBar } from './client/components/QuotaBar';
@@ -68,6 +72,7 @@ const {
   ComposerCredits,
   TurnBillingBadge,
   readBillingPerTurn,
+  invalidateBilling,
   setBillingPerTurn,
   fetchSiteStatus,
   ModelsSection,
@@ -1298,6 +1303,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
       sessionId: string;
       reply: Record<string, unknown>;
       expectText: RegExp;
+      forbidText?: RegExp;
       expectTitle?: RegExp;
     }> = [
       {
@@ -1367,7 +1373,8 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
           transactionsAvailable: false,
           sessionTotalAvailable: false,
         },
-        expectText: /Requests:\s*--.*Charge unconfirmed.*Session total:\s*--/,
+        expectText: /Requests:\s*--.*Charge unconfirmed/,
+        forbidText: /Session total/,
         expectTitle: /search and other tool charges may be excluded/,
       },
       {
@@ -1380,6 +1387,7 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
           sessionTotalAvailable: false,
         },
         expectText: /Requests:\s*--.*Credits:\s*1\.25/,
+        forbidText: /Session total/,
       },
       {
         sessionId: 's-native',
@@ -1392,7 +1400,8 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
           session: { credits: 0, rows: 0 },
           sessionTotalAvailable: false,
         },
-        expectText: /Requests:\s*31.*Credits:\s*5\.94.*Session total:\s*--/,
+        expectText: /Requests:\s*31.*Credits:\s*5\.94/,
+        forbidText: /Session total/,
       },
       {
         sessionId: 's-paid',
@@ -1459,6 +1468,9 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
       });
       assert.match(host.textContent ?? '', c.expectText);
       assert.match(host.textContent ?? '', /^QwenWork/);
+      if (c.forbidText !== undefined) {
+        assert.doesNotMatch(host.textContent ?? '', c.forbidText);
+      }
       if (c.expectTitle !== undefined) {
         assert.match(
           host.querySelector('.dp2-turn-usage')?.getAttribute('title') ?? '',
@@ -1493,6 +1505,35 @@ test('TurnBillingBadge renders free/unattributed/paid states and skips turn fetc
     });
     assert.equal(requested.filter((u) => u.startsWith(BILLING_TURN_PATH)).length, beforeThirdParty);
     assert.equal(host.textContent, '');
+
+    // invalidateBilling clears cached entries and forces mounted badges to refetch.
+    billingReply = {
+      ...baseBillingReply,
+      sessionId: 's-invalidate',
+      match: 'exact',
+      credits: 1.5,
+      transactions: 2,
+      sessionTotalAvailable: false,
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(TurnBillingBadge, {
+          sessionId: 's-invalidate',
+          turn: turnWithoutUsage,
+          t: translateEn,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    assert.match(host.textContent ?? '', /Credits:\s*1\.50/);
+    billingReply = { ...billingReply, credits: 2.75 };
+    await act(async () => {
+      invalidateBilling();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    assert.match(host.textContent ?? '', /Credits:\s*2\.75/);
 
     // Host NOT_BILLED hides the row cleanly even if routes were unavailable.
     billingReply = {

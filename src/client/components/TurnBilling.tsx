@@ -150,12 +150,14 @@ export function TurnBillingBadge(props: TurnBillingBadgeProps) {
         approximate: !unknown && estimated,
         ...(data.error !== undefined && !unavailable ? { tone: 'warn' as const } : {}),
       },
-      {
+    ];
+    if (sessionTotalAvailable) {
+      items.push({
         id: 'total',
         label: `${t('billingSessionTotal')}:`,
-        value: unavailable || !sessionTotalAvailable ? '--' : formatCredits(data.session.credits),
-      },
-    ];
+        value: unavailable ? '--' : formatCredits(data.session.credits),
+      });
+    }
     if ((incomplete && !unavailable) || (data.unconfirmed && data.credits > 0)) {
       items.push({ id: 'partial', value: t('billingTurnIncomplete'), tone: 'warn' });
     }

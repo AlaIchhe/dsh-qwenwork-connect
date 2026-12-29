@@ -189,6 +189,65 @@ test('v3 single-account records migrate seamlessly to v4 vault with deterministi
   }
 });
 
+test('external identity change in vault resets account runtime and bumps identityEpoch', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qw-identity-sync-'));
+  const store = new FileCredentialStore({ pathForSite: () => path.join(dir, 'vault.json') });
+  const makeCred = (userId: string) =>
+    makeCredential({
+      userId,
+      name: userId,
+      email: `${userId}@example.com`,
+      tokenTag: userId,
+    });
+  await store.writeVault('cn', {
+    schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+    siteId: 'cn',
+    activeAccountId: 'acc-1111aaaa',
+    accounts: [{ id: 'acc-1111aaaa', createdAt: 1, credential: makeCred('u-first') }],
+  });
+  let calls = 0;
+  const runtime = new SiteRuntime({
+    siteId: 'cn',
+    store,
+    rawConfig: {},
+    fetchImpl: async (url) => {
+      calls++;
+      const [, sessionId, turnId] = String(url).match(
+        /\/sessions\/([^/]+)\/turns\/([^/]+)\/details$/,
+      )!;
+      return Response.json({
+        code: 'ok',
+        data: { session_id: sessionId, turn_id: turnId, transaction_amount: '-0.5' },
+      });
+    },
+  });
+  try {
+    assert.equal(await runtime.hasCredential(), true);
+    const epochBefore = runtime.identityEpoch;
+    await runtime.readTurnCreditUsage('session-1', 'turn-1', 'acc-1111aaaa');
+    assert.equal(calls, 1);
+    // Cached hit before identity changes.
+    await runtime.readTurnCreditUsage('session-1', 'turn-1', 'acc-1111aaaa');
+    assert.equal(calls, 1);
+
+    // Another client switches identity inside the same account slot.
+    await store.writeVault('cn', {
+      schemaVersion: CREDENTIAL_VAULT_SCHEMA_VERSION,
+      siteId: 'cn',
+      activeAccountId: 'acc-1111aaaa',
+      accounts: [{ id: 'acc-1111aaaa', createdAt: 1, credential: makeCred('u-second') }],
+    });
+    assert.equal(await runtime.hasCredential(), true);
+    assert.ok(runtime.identityEpoch > epochBefore);
+    // Billing cache was cleared by resetIdentity(), so it fetches fresh data.
+    await runtime.readTurnCreditUsage('session-1', 'turn-1', 'acc-1111aaaa');
+    assert.equal(calls, 2);
+  } finally {
+    runtime.dispose();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('relogin requires a verifiable user on the original gateway', () => {
   const vault = normalizeSiteVault({ token: 'old', user: { id: 'u-a' } }, 'cn');
   const entry = vault.accounts[0]!;

@@ -2,7 +2,7 @@
  * Client cache and bounded settle polling for per-turn credit reads.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BILLING_CACHE_TTL_MS,
   BILLING_SETTLE_INTERVAL_MS,
@@ -15,6 +15,7 @@ import type { SiteId } from '../shared/sites.js';
 import { errorMessage, requestJson } from './request.js';
 
 const MAX_SETTLE_TRIES = 4;
+const MAX_CACHE_ENTRIES = 100;
 const FLAGS_TTL_MS = 30_000;
 
 let flags: { perTurn: boolean; at: number } | undefined;
@@ -94,6 +95,26 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<TurnBillingResponse>>();
 const frontierTurn = new Map<string, number>();
+const listeners = new Set<() => void>();
+let generation = 0;
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function cacheSet(key: string, entry: CacheEntry) {
+  cache.delete(key);
+  cache.set(key, entry);
+  if (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
+}
+export function invalidateBilling() {
+  generation++;
+  cache.clear();
+  inflight.clear();
+  frontierTurn.clear();
+  for (const notify of listeners) notify();
+}
 
 const keyOf = (params: TurnBillingKey): string =>
   `${params.siteId ?? 'auto'}|${params.sessionId}|${params.turn}`;
@@ -130,7 +151,8 @@ export function fetchTurnBilling(
 
   const task = requestJson<TurnBillingResponse>(urlOf(params, force))
     .then((data) => {
-      cache.set(key, { data, at: Date.now() });
+      if (inflight.get(key) !== task) return data;
+      cacheSet(key, { data, at: Date.now() });
       return data;
     })
     .catch((error: unknown) => {
@@ -157,7 +179,7 @@ export function fetchTurnBilling(
               fetchedAt: Date.now(),
               error: errorPayload,
             };
-      cache.set(key, { data: next, at: Date.now() });
+      if (inflight.get(key) === task) cacheSet(key, { data: next, at: Date.now() });
       return next;
     })
     .finally(() => {
@@ -169,11 +191,15 @@ export function fetchTurnBilling(
 
 export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
   const { siteId, sessionId, turn, startedAt, endedAt } = params;
-  const key = keyOf(params);
-  const [data, setData] = useState<TurnBillingResponse | undefined>(() =>
-    enabled ? cache.get(key)?.data : undefined,
-  );
-  const [loading, setLoading] = useState(enabled && cache.get(key) === undefined);
+  const epoch = useSyncExternalStore(subscribe, () => generation);
+  const key = `${epoch}:${keyOf(params)}`;
+  const [reply, setReply] = useState<{ key: string; data: TurnBillingResponse }>();
+  const data = enabled
+    ? reply?.key === key
+      ? reply.data
+      : cache.get(keyOf(params))?.data
+    : undefined;
+  const [loading, setLoading] = useState(enabled && !data);
   const activeKey = useRef(key);
   activeKey.current = key;
 
@@ -189,7 +215,7 @@ export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
     const load = async (force: boolean): Promise<void> => {
       const result = await fetchTurnBilling(target, force);
       if (cancelled || activeKey.current !== key) return;
-      setData(result);
+      setReply({ key, data: result });
       setLoading(false);
       const retryable = result.error?.retryable ?? result.settling;
       if (!frontier || !retryable || tries >= MAX_SETTLE_TRIES) return;
@@ -198,7 +224,7 @@ export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
       timer = setTimeout(() => void load(false), BILLING_SETTLE_INTERVAL_MS);
     };
 
-    setLoading(cache.get(key) === undefined);
+    setLoading(!cache.has(keyOf(target)));
     void load(false);
     return () => {
       cancelled = true;
@@ -211,7 +237,7 @@ export function useTurnBilling(params: TurnBillingKey, enabled: boolean) {
     setLoading(true);
     void fetchTurnBilling({ siteId, sessionId, turn, startedAt, endedAt }, force).then((result) => {
       if (activeKey.current !== key) return;
-      setData(result);
+      setReply({ key, data: result });
       setLoading(false);
     });
   };

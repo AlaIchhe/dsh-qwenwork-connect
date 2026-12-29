@@ -7,6 +7,7 @@ import {
   asCredentialVaultStore,
   type CredentialStore,
   type CredentialVaultStore,
+  deriveIdentityScopeKey,
   findAccountInVault,
   getOrCreateMachineId,
   isCredentialVaultStore,
@@ -270,6 +271,14 @@ export class SiteRuntime {
     return entry ? labelForEntry(entry) : undefined;
   }
 
+  private billingIdentity(credential: StoredCredential) {
+    const identity = deriveIdentityScopeKey(
+      credential,
+      resolveGatewayOrigin(credential, this.siteId),
+    );
+    return JSON.stringify([this.siteId, identity, credential.user.teamId]);
+  }
+
   listAccountIds(): readonly string[] {
     if (!this.isMultiAccountStore) {
       return [LEGACY_SINGLE_ACCOUNT_ID];
@@ -347,14 +356,25 @@ export class SiteRuntime {
 
   private applyVaultSnapshot(vault: SiteCredentialVault | undefined): void {
     if (this.disposed) return;
+    // A different client may switch identities without changing the account slot.
+    const remember = (entry: StoredAccountEntry) => {
+      const old = this.accountMeta.get(entry.id);
+      if (old && this.billingIdentity(old.credential) !== this.billingIdentity(entry.credential)) {
+        this.accountRuntimes.get(entry.id)?.resetIdentity();
+        this.siteEpoch++;
+      }
+      this.accountMeta.set(entry.id, entry);
+    };
     if (!this.isMultiAccountStore) {
-      this.accountMeta.clear();
       const active = activeAccountOf(vault);
       if (active) {
-        this.accountMeta.set(LEGACY_SINGLE_ACCOUNT_ID, {
+        remember({
           ...active,
           id: LEGACY_SINGLE_ACCOUNT_ID,
         });
+      } else if (this.accountMeta.delete(LEGACY_SINGLE_ACCOUNT_ID)) {
+        this.accountRuntimes.get(LEGACY_SINGLE_ACCOUNT_ID)?.resetIdentity();
+        this.siteEpoch++;
       }
       this.currentActiveAccountId = LEGACY_SINGLE_ACCOUNT_ID;
       this.ensureAccountRuntime(LEGACY_SINGLE_ACCOUNT_ID);
@@ -362,17 +382,17 @@ export class SiteRuntime {
     }
 
     const nextIds = new Set<string>();
-    this.accountMeta.clear();
     if (vault) {
       for (const entry of vault.accounts) {
         nextIds.add(entry.id);
-        this.accountMeta.set(entry.id, entry);
+        remember(entry);
         this.ensureAccountRuntime(entry.id);
       }
     }
 
     for (const [id, runtime] of this.accountRuntimes) {
       if (!nextIds.has(id)) {
+        this.accountMeta.delete(id);
         runtime.dispose();
         this.accountRuntimes.delete(id);
       }

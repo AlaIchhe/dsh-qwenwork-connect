@@ -18,6 +18,7 @@ import {
   type SiteStatusResponse,
 } from '../../shared/contracts.js';
 import { SITE_CN, SITE_IDS, type SiteId } from '../../shared/sites.js';
+import { invalidateBilling } from '../billing-store.js';
 import { useAbortableActions } from '../hooks.js';
 import { defaultTranslate, siteLabel, type TranslateFn } from '../i18n.js';
 import { errorMessage, requestJson } from '../request.js';
@@ -211,6 +212,11 @@ function SitePanel(props: {
     [activeSite, t],
   );
 
+  const identityChanged = useCallback(() => {
+    invalidateBilling();
+    return refreshStatus();
+  }, [refreshStatus]);
+
   const handleRefresh = useCallback(async () => {
     if (refreshBusy) return;
     setRefreshBusy(true);
@@ -243,7 +249,7 @@ function SitePanel(props: {
         refreshBusy={refreshBusy}
         externalBusy={identitiesBusy}
         onRefresh={() => void handleRefresh()}
-        onAccountChanged={refreshStatus}
+        onAccountChanged={identityChanged}
         onLogoutBusyChange={setLogoutBusy}
         t={t}
       />
@@ -254,7 +260,7 @@ function SitePanel(props: {
           accountId={accountId}
           accountLabel={activeAccountLabel}
           disabled={logoutBusy}
-          onSwitched={refreshStatus}
+          onSwitched={identityChanged}
           onBusyChange={setIdentitiesBusy}
           t={t}
         />
