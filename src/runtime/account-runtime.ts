@@ -103,6 +103,7 @@ export class AccountRuntime {
     this.webSearch = new WebSearchExecutor({
       scheduler: this.scheduler,
       getConfig,
+      appModeId: this.site.appMode,
       acquireSession: (params) => this.gateway.acquireSession(params),
       invalidateSession: (sessionId, credentialId) =>
         this.gateway.invalidateSession(sessionId, credentialId),

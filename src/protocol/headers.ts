@@ -43,6 +43,7 @@ export interface MaasRequestHeaderParams {
   readonly requestId?: string;
   readonly traceId?: string;
   readonly requestSetId?: string;
+  readonly appModeId?: string;
   readonly taskType?: string;
   readonly accept?: string;
   readonly userAgent?: string;
@@ -63,6 +64,7 @@ export function buildMaasRequestHeaders(params: MaasRequestHeaderParams): Record
     'x-mm-client-trace-id': traceId,
     'x-mm-client-request-source': DESKTOP_CLIENT_REQUEST_SOURCE,
     'x-mm-device-type': resolveDeviceType(),
+    ...(params.appModeId ? { 'X-QwenWork-App-Mode': params.appModeId } : {}),
     ...(params.requestSetId ? { 'x-mm-request-set': params.requestSetId } : {}),
     ...(params.taskType ? { 'x-mm-client-request-task-type': params.taskType } : {}),
     ...(params.userAgent ? { 'User-Agent': params.userAgent } : {}),

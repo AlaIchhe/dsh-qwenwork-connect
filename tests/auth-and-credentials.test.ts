@@ -5,11 +5,13 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   buildRefreshRequestBody,
+  createPkce,
   deriveIdentityScopeKey,
   exchangePersonalAccessToken,
   FileCredentialStore,
   normalizeCredential,
   parseIdentitiesPayload,
+  pollDeviceToken,
   QwenError,
   QwenErrorCode,
   SiteRuntime,
@@ -352,4 +354,60 @@ test('SiteRuntime falls back to still-valid token with cooldown on proactive ref
   } finally {
     runtime.dispose();
   }
+});
+
+test('pollDeviceToken sends QwenWork client headers, retries transient 503 up to 3 times, and stops on terminal flow state', async () => {
+  const pkce = createPkce();
+  let attempts = 0;
+  const seenVersions: Array<string | null> = [];
+  const seenRequestIds: Array<string | null> = [];
+
+  const payload = await pollDeviceToken({
+    siteId: 'intl',
+    nonce: 'nonce-1',
+    verifier: pkce.verifier,
+    intervalMs: 1,
+    timeoutMs: 5_000,
+    fetchImpl: async (_url, init) => {
+      attempts += 1;
+      const headers = new Headers(init?.headers);
+      seenVersions.push(headers.get('x-qwenwork-version'));
+      seenRequestIds.push(headers.get('x-request-id'));
+      if (attempts <= 3) return new Response('gateway busy', { status: 503 });
+      return Response.json({
+        token: 'ok-token',
+        nonce: 'nonce-1',
+        code_challenge: pkce.challenge,
+        code_challenge_method: 'S256',
+      });
+    },
+  });
+  assert.equal(payload.token, 'ok-token');
+  assert.equal(attempts, 4);
+  assert.ok(seenVersions.every((v) => v === '2.1.0'));
+  assert.ok(seenRequestIds.every((id) => typeof id === 'string' && id.length > 0));
+
+  await assert.rejects(
+    () =>
+      pollDeviceToken({
+        siteId: 'cn',
+        nonce: 'nonce-2',
+        verifier: pkce.verifier,
+        intervalMs: 1,
+        timeoutMs: 5_000,
+        fetchImpl: async () =>
+          new Response('denied', {
+            status: 403,
+            headers: {
+              'x-device-flow-state': 'failed',
+              'x-device-flow-failure-reason': 'user_denied',
+            },
+          }),
+      }),
+    (err: unknown) =>
+      err instanceof QwenError &&
+      err.retryable === false &&
+      err.message.includes('failed') &&
+      err.message.includes('user_denied'),
+  );
 });

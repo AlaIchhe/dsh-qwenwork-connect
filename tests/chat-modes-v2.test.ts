@@ -325,3 +325,57 @@ test('parseChatModesV2Payload parses responses_reasoning_text and enforces mutua
   assert.equal(kimiReasoningText?.responsesReasoningText, true);
   assert.equal(kimiReasoningText?.statelessReasoningSummary, undefined);
 });
+
+test('parseChatModesV2Payload enables supportsImages for intl deepseek-flash workaround (#39)', () => {
+  const payload = {
+    schema_version: 2,
+    catalog: [
+      { key: 'deepseek-flash', enable: true, format: 'openai/chat-completions', is_vl: false },
+      { key: 'other-text-only', enable: true, format: 'openai/chat-completions', is_vl: false },
+    ],
+  };
+  const intl = parseChatModesV2Payload(payload, { siteId: 'intl' });
+  assert.equal(intl.models.find((m) => m.id === 'deepseek-flash')?.supportsImages, true);
+  assert.equal(intl.models.find((m) => m.id === 'other-text-only')?.supportsImages, false);
+
+  const cn = parseChatModesV2Payload(payload, { siteId: 'cn' });
+  assert.equal(cn.models.find((m) => m.id === 'deepseek-flash')?.supportsImages, false);
+});
+
+test('parseChatModesV2Payload merges server_model, honors vision alias, and falls back isReasoning to thinking_config.enabled', () => {
+  const snapshot = parseChatModesV2Payload({
+    schema_version: 2,
+    catalog: [
+      {
+        key: 'nested-model',
+        enable: true,
+        format: 'openai/chat-completions',
+        server_model: {
+          vision: true,
+          thinking_config: { enabled: true, effort: 'high' },
+          max_input_tokens: 256_000,
+        },
+      },
+      {
+        key: 'top-overrides-nested',
+        enable: true,
+        format: 'openai/chat-completions',
+        is_vl: false,
+        is_reasoning: false,
+        server_model: {
+          is_vl: true,
+          thinking_config: { enabled: true },
+        },
+      },
+    ],
+  });
+
+  const nested = snapshot.models.find((m) => m.id === 'nested-model');
+  assert.equal(nested?.supportsImages, true);
+  assert.equal(nested?.isReasoning, true);
+  assert.equal(nested?.contextWindow, 256_000);
+
+  const overridden = snapshot.models.find((m) => m.id === 'top-overrides-nested');
+  assert.equal(overridden?.supportsImages, false);
+  assert.equal(overridden?.isReasoning, false);
+});

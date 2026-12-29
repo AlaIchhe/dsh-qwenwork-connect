@@ -91,9 +91,14 @@ export function createQwenWorkWebSearchProvider(
         });
         return {
           sources: response.results.map((item) => {
-            const snippet = item.snippet ?? item.content;
-            const summary =
-              item.content !== undefined && item.content !== snippet ? item.content : undefined;
+            const snippet = item.snippet ?? item.content ?? item.mainBody;
+            const body =
+              item.mainBody !== undefined &&
+              item.content !== undefined &&
+              item.mainBody !== item.content
+                ? `${item.content}\n\n${item.mainBody}`
+                : (item.mainBody ?? item.content);
+            const summary = body !== undefined && body !== snippet ? body : undefined;
             return {
               url: item.url,
               title: item.title,

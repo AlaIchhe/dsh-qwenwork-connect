@@ -4,7 +4,8 @@
 
 import crypto from 'node:crypto';
 import { type SiteId, siteOf } from '../../shared/sites.js';
-import { QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { parseRetryAfterHeader, QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
+import { buildGatewayClientHeaders } from '../headers.js';
 import { readResponseText, resolveTokenExpiries } from '../http.js';
 import type { FetchLike } from '../request.js';
 import { withRequestTimeout } from '../request-timeout.js';
@@ -97,10 +98,12 @@ export async function pollDeviceToken(options: {
     signal,
   } = options;
 
+  const site = siteOf(siteId);
   const challenge = pkceChallenge(verifier);
   const qs = new URLSearchParams({ nonce, verifier, challenge_method: 'S256' });
   const url = `${base}/api/v1/deviceToken/poll?${qs.toString()}`;
   const deadline = Date.now() + timeoutMs;
+  let transientErrors = 0;
 
   while (true) {
     if (signal?.aborted) throw abortError(signal);
@@ -115,7 +118,13 @@ export async function pollDeviceToken(options: {
         { label: 'deviceToken/poll', timeoutMs: attemptTimeoutMs, signal },
         async (reqSignal) => {
           const activeFetch = fetchImpl ?? globalThis.fetch;
-          const res = await activeFetch(url, { signal: reqSignal });
+          const res = await activeFetch(url, {
+            headers: {
+              ...buildGatewayClientHeaders(site),
+              'X-Request-Id': crypto.randomUUID(),
+            },
+            signal: reqSignal,
+          });
           if (res.status === 404) {
             void res.body?.cancel().catch(() => undefined);
             return { response: res, bodyText: '' };
@@ -133,6 +142,7 @@ export async function pollDeviceToken(options: {
     }
 
     if (response.status === 200) {
+      transientErrors = 0;
       let body: Partial<DevicePollPayload> = {};
       try {
         body = JSON.parse(bodyText) as Partial<DevicePollPayload>;
@@ -154,12 +164,33 @@ export async function pollDeviceToken(options: {
         return body as DevicePollPayload;
       }
     } else if (response.status !== 404) {
+      const flowState = response.headers.get('x-device-flow-state')?.trim().toLowerCase();
+      const failureReason = response.headers.get('x-device-flow-failure-reason')?.trim();
+      if (flowState === 'failed' || flowState === 'expired' || flowState === 'denied') {
+        throw new QwenError(
+          flowState === 'expired' ? QwenErrorCode.LOGIN_TIMEOUT : QwenErrorCode.API_ERROR,
+          `设备登录失败（${flowState}）${failureReason ? `: ${redactSecrets(failureReason, 200)}` : ''}`,
+          { status: response.status, retryable: false },
+        );
+      }
+      const transient =
+        response.status === 502 || response.status === 503 || response.status === 504;
+      if (transient && transientErrors < 3) {
+        transientErrors += 1;
+        const leftAfter5xx = deadline - Date.now();
+        if (leftAfter5xx <= 0) break;
+        const retryDelay = parseRetryAfterHeader(response.headers.get('retry-after')) ?? intervalMs;
+        await cancellableSleep(Math.min(retryDelay, leftAfter5xx), signal);
+        continue;
+      }
       const safe = redactSecrets(bodyText, 200);
       throw new QwenError(
         QwenErrorCode.API_ERROR,
         `deviceToken/poll HTTP ${response.status}${safe ? `: ${safe}` : ''}`,
         { status: response.status, retryable: response.status >= 500 || response.status === 429 },
       );
+    } else {
+      transientErrors = 0;
     }
 
     const leftAfterAttempt = deadline - Date.now();

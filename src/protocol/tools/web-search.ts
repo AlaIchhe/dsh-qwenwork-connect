@@ -25,6 +25,7 @@ export interface WebSearchResultItem {
   readonly url: string;
   readonly content?: string;
   readonly snippet?: string;
+  readonly mainBody?: string;
   readonly publishedAt?: string;
   readonly siteName?: string;
   readonly score?: number;
@@ -42,6 +43,7 @@ export async function runMaasWebSearch(options: {
   readonly accessToken: string;
   readonly sessionId: string;
   readonly turnContext?: TurnTransportContext;
+  readonly appModeId?: string;
   readonly query: string;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
@@ -72,7 +74,9 @@ export async function runMaasWebSearch(options: {
         token: options.accessToken,
         sessionId: options.sessionId,
         requestId: context?.requestId,
+        traceId: context?.traceId,
         requestSetId: context?.requestSetId,
+        appModeId: options.appModeId,
         accept: 'application/json',
         userAgent: 'QwenWork WebSearch',
       }),
@@ -97,7 +101,8 @@ export async function runMaasWebSearch(options: {
     if (!isRecord(item)) continue;
     const itemUrl = asNonEmptyString(item.url);
     if (itemUrl === null) continue;
-    const content = asNonEmptyString(item.content) ?? asNonEmptyString(item.mainBody);
+    const content = asNonEmptyString(item.content);
+    const mainBody = asNonEmptyString(item.mainBody);
     const snippet = asNonEmptyString(item.snippet) ?? asNonEmptyString(item.summary);
     const publishedAt = asNonEmptyString(item.published_at);
     const siteName = asNonEmptyString(item.media) ?? asNonEmptyString(item.site_name);
@@ -107,6 +112,7 @@ export async function runMaasWebSearch(options: {
       url: itemUrl,
       ...(content !== null ? { content } : {}),
       ...(snippet !== null ? { snippet } : {}),
+      ...(mainBody !== null ? { mainBody } : {}),
       ...(publishedAt !== null ? { publishedAt } : {}),
       ...(siteName !== null ? { siteName } : {}),
       ...(score !== null ? { score } : {}),

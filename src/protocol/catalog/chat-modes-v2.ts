@@ -206,56 +206,75 @@ function resolveModelProtocol(raw: JsonRecord): ApiProtocol {
   return isApiProtocol(raw.format) ? raw.format : 'openai/chat-completions';
 }
 
-function parseModelEntry(raw: unknown): ModelCatalogEntry | null {
-  if (!isRecord(raw) || raw.enable === false || raw.enabled === false) return null;
-  const id = asNonEmptyString(raw.key);
+function mergeServerModel(raw: JsonRecord): JsonRecord {
+  const serverModel = firstRecord(raw.serverModel, raw.server_model);
+  if (serverModel === null) return raw;
+  const merged: Record<string, unknown> = { ...serverModel };
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== null && value !== undefined) merged[key] = value;
+  }
+  return merged;
+}
+
+function parseModelEntry(raw: unknown, siteId?: SiteId): ModelCatalogEntry | null {
+  if (!isRecord(raw)) return null;
+  const merged = mergeServerModel(raw);
+  if (merged.enable === false || merged.enabled === false) return null;
+  const id = asNonEmptyString(merged.key);
   if (id === null) return null;
 
-  const i18n = firstRecord(raw.i18n);
-  const ctxCfg = parseContextConfig(raw);
-  const maxInputTokens = positiveInt(alias(raw, 'max_input_tokens', 'maxInputTokens'));
+  const i18n = firstRecord(merged.i18n);
+  const ctxCfg = parseContextConfig(merged);
+  const maxInputTokens = positiveInt(alias(merged, 'max_input_tokens', 'maxInputTokens'));
   const contextWindow = ctxCfg.defaultWin ?? maxInputTokens ?? DEFAULT_CONTEXT_WINDOW;
-  const thinkingConfig = alias(raw, 'thinking_config', 'thinkingConfig');
-  const modelParams = alias(raw, 'model_params', 'modelParams');
-  const billingRate = nonNegNumber(alias(raw, 'price_factor', 'priceFactor')) ?? null;
-  const promotion = parsePromotion(raw);
+  const thinkingConfig = alias(merged, 'thinking_config', 'thinkingConfig');
+  const modelParams = alias(merged, 'model_params', 'modelParams');
+  const billingRate = nonNegNumber(alias(merged, 'price_factor', 'priceFactor')) ?? null;
+  const promotion = parsePromotion(merged);
   const originalRate =
-    nonNegNumber(alias(raw, 'original_price_factor', 'originalPriceFactor')) ??
+    nonNegNumber(alias(merged, 'original_price_factor', 'originalPriceFactor')) ??
     promotion?.beforePriceFactor;
   const responsesReasoningText = parseResponsesReasoningText(raw);
   const statelessReasoningSummary =
     !responsesReasoningText &&
-    supportsStatelessResponsesSummary(raw, i18n && alias(i18n, 'display_name', 'displayName'));
+    supportsStatelessResponsesSummary(merged, i18n && alias(i18n, 'display_name', 'displayName'));
+  const declaredVision = [merged.isVl, merged.is_vl, merged.vision].find(isBoolean);
+  const declaredReasoning = [merged.isReasoning, merged.is_reasoning].find(isBoolean);
+  const thinkingEnabled = isRecord(thinkingConfig) && thinkingConfig.enabled === true;
 
   return compact({
     id,
     shortName:
       pickLocalizedText(i18n?.display_name) ??
-      asNonEmptyString(alias(raw, 'display_name', 'displayName')) ??
+      asNonEmptyString(alias(merged, 'display_name', 'displayName')) ??
       id,
     description:
-      pickLocalizedText(i18n?.description) ?? asNonEmptyString(raw.description) ?? undefined,
-    format: resolveModelProtocol(raw),
+      pickLocalizedText(i18n?.description) ?? asNonEmptyString(merged.description) ?? undefined,
+    format: resolveModelProtocol(merged),
     billingRate,
     originalBillingRate: originalRate === billingRate ? undefined : originalRate,
     promotion,
-    supportsImages: isOn(raw, 'is_vl', 'isVl'),
-    isReasoning: isOn(raw, 'is_reasoning', 'isReasoning'),
+    // Upstream intl catalog misreports `is_vl: false` for `deepseek-flash` even though
+    // the model accepts and recognizes images (issue #39); remove once upstream fixes it.
+    supportsImages: declaredVision === true || (siteId === 'intl' && id === 'deepseek-flash'),
+    isReasoning: declaredReasoning ?? thinkingEnabled,
     contextWindow,
     availableContextWindows: ctxCfg.available.length > 0 ? ctxCfg.available : [contextWindow],
-    maxTokens: positiveInt(alias(raw, 'max_output_tokens', 'maxOutputTokens')),
-    thinkingPolicy: parseThinkingPolicy(alias(raw, 'thinking_policy', 'thinkingPolicy')),
+    maxTokens: positiveInt(alias(merged, 'max_output_tokens', 'maxOutputTokens')),
+    thinkingPolicy: parseThinkingPolicy(alias(merged, 'thinking_policy', 'thinkingPolicy')),
     defaultReasoningEffort: isRecord(thinkingConfig)
       ? normalizeReasoningEffort(thinkingConfig.effort)
       : undefined,
     modelParams: isRecord(modelParams) ? { ...modelParams } : undefined,
-    isDefault: isOn(raw, 'is_default', 'isDefault') ? true : undefined,
-    isFrontier: raw.frontier === true ? true : undefined,
-    isNew: isOn(raw, 'is_new', 'isNew') ? true : undefined,
+    isDefault: isOn(merged, 'is_default', 'isDefault') ? true : undefined,
+    isFrontier: merged.frontier === true ? true : undefined,
+    isNew: isOn(merged, 'is_new', 'isNew') ? true : undefined,
     statelessReasoningSummary: statelessReasoningSummary ? true : undefined,
     responsesReasoningText: responsesReasoningText ? true : undefined,
-    showZeroPriceFactor: [raw.show_zero_price_factor, raw.showZeroPriceFactor].find(isBoolean),
-    tags: Array.isArray(raw.tags) ? raw.tags.filter(isNonEmptyString) : [],
+    showZeroPriceFactor: [merged.show_zero_price_factor, merged.showZeroPriceFactor].find(
+      isBoolean,
+    ),
+    tags: Array.isArray(merged.tags) ? merged.tags.filter(isNonEmptyString) : [],
   });
 }
 
@@ -280,7 +299,7 @@ function parseSubtaskRouting(raw: unknown): Readonly<Record<string, SubtaskRoute
 
 export function parseChatModesV2Payload(
   payload: unknown,
-  opts: { readonly fetchedAt?: number; readonly etag?: string } = {},
+  opts: { readonly siteId?: SiteId; readonly fetchedAt?: number; readonly etag?: string } = {},
 ): ModelCatalogSnapshot {
   const invalid = (message: string): never => {
     throw new QwenError(QwenErrorCode.CATALOG_SCHEMA_INVALID, message);
@@ -291,7 +310,7 @@ export function parseChatModesV2Payload(
   const seen = new Set<string>();
   const models: ModelCatalogEntry[] = [];
   for (const item of payload.catalog) {
-    const entry = parseModelEntry(item);
+    const entry = parseModelEntry(item, opts.siteId);
     if (entry === null || seen.has(entry.id)) continue;
     seen.add(entry.id);
     models.push(entry);
@@ -326,5 +345,5 @@ export async function fetchChatModesV2(options: {
   });
   const etag =
     response.headers.get('etag') ?? response.headers.get('x-catalog-version') ?? undefined;
-  return parseChatModesV2Payload(data, { etag });
+  return parseChatModesV2Payload(data, { siteId, etag });
 }

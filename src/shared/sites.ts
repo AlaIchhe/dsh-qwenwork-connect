@@ -30,13 +30,18 @@ export interface SitePreset {
   readonly envCredentialFile: string;
 }
 
-const appVersion = '2.9.2';
-const appBuild = '26122405';
-const appDefaults = {
-  appVersion,
-  appBuild,
-  appReleaseVersion: `${appVersion}-${appBuild}`,
-  appMode: 'general',
+const cnApp = {
+  appVersion: '2.9.4',
+  appBuild: '26122601',
+  appReleaseVersion: '2.9.4-26122601',
+  appMode: 'standard',
+} as const;
+
+const intlApp = {
+  appVersion: '2.1.0',
+  appBuild: '26120204',
+  appReleaseVersion: '2.1.0-26120204',
+  appMode: 'standard',
 } as const;
 
 export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
@@ -48,7 +53,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     billing: 'https://qwenwork.cn',
     clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
     redirectUri: 'qwenwork-cn://',
-    ...appDefaults,
+    ...cnApp,
     credentialFile: 'qwenwork-desktop.json',
     envCredentialFile: 'QWENWORK_CREDENTIAL_FILE',
   }),
@@ -60,7 +65,7 @@ export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({
     billing: 'https://qwenwork.ai',
     clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
     redirectUri: 'qwenwork://',
-    ...appDefaults,
+    ...intlApp,
     credentialFile: 'qwenwork-global.json',
     envCredentialFile: 'QWENWORK_INTL_CREDENTIAL_FILE',
   }),

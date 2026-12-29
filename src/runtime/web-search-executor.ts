@@ -39,6 +39,7 @@ export interface WebSearchOptions {
 export interface WebSearchExecutorOptions {
   readonly scheduler: RequestScheduler;
   readonly getConfig: () => ResolvedPluginConfig;
+  readonly appModeId?: string;
   readonly acquireSession: (params: {
     readonly sessionId?: string;
     readonly signal?: AbortSignal;
@@ -242,6 +243,7 @@ export class WebSearchExecutor {
         const response = await withBudgetSignal(baseSignal, sendRemaining, (stepSignal) =>
           runMaasWebSearch({
             ...params,
+            ...(this.options.appModeId ? { appModeId: this.options.appModeId } : {}),
             maasBaseUrl: maas.baseUrl,
             accessToken: maas.accessToken,
             sessionId: maas.sessionId,

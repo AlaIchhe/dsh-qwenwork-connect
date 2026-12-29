@@ -116,6 +116,11 @@ export function turnTransportContext(
     accountId,
     billingSessionId,
     requestId,
+    traceId: crypto
+      .createHash('sha256')
+      .update(`dsh-qwenwork:trace:${requestId}`)
+      .digest('hex')
+      .slice(0, 32),
     requestSetId: deterministicRequestId(`dsh-qwenwork:request-set:${requestId}`),
   });
 }

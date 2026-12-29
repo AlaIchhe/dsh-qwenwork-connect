@@ -92,6 +92,36 @@ test('body and request timeouts span pending reads and preserve endpoint error c
   );
 });
 
+test('runMaasWebSearch preserves both content and mainBody and sends app-mode & turn trace headers', async () => {
+  let seenHeaders: Headers | undefined;
+  const result = await runMaasWebSearch({
+    maasBaseUrl: 'https://offline.invalid',
+    accessToken: 'fixture',
+    sessionId: 'test',
+    appModeId: 'standard',
+    query: 'mainBody check',
+    fetchImpl: async (_url, init) => {
+      seenHeaders = new Headers(init?.headers);
+      return Response.json({
+        results: [
+          {
+            title: 'Doc',
+            url: 'https://example.invalid/doc',
+            snippet: 'short snippet',
+            content: 'summary content',
+            mainBody: 'full main body text',
+          },
+        ],
+      });
+    },
+  });
+
+  assert.equal(seenHeaders?.get('x-qwenwork-app-mode'), 'standard');
+  assert.ok(seenHeaders?.get('x-mm-client-trace-id'));
+  assert.equal(result.results[0]?.content, 'summary content');
+  assert.equal(result.results[0]?.mainBody, 'full main body text');
+});
+
 test('search preserves Unicode boundaries, request-size rounding and optional recency', async () => {
   const query = '🌱'.repeat(70);
   const cases: readonly [WebSearchTimeRange, string | undefined][] = [

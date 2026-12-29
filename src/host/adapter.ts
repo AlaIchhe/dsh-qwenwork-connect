@@ -489,7 +489,7 @@ export class QwenWorkLlmAdapter extends LlmAdapter {
         // keeps the real DSH session ID for the model prompt cache.
         sessionId: billingSessionId,
         ...(mergeRequestId !== undefined ? { requestId: mergeRequestId } : {}),
-        ...(context ? { requestSetId: context.requestSetId } : {}),
+        ...(context ? { traceId: context.traceId, requestSetId: context.requestSetId } : {}),
         taskType: options.purpose,
         signal: options.signal,
         headerTimeoutMs: cfg.timeouts.headerMs,
