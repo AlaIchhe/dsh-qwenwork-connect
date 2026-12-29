@@ -2,6 +2,13 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v4.1.1](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.1.0...v4.1.1)
+
+### 优化与修复
+
+- **隐藏不可用的会话累计列**：原生按轮积分接口不返回会话级汇总，每轮回答末尾不再显示无意义的 `会话累计: --`，仅展示 `请求`、`积分` 与刷新按钮。
+- **跨端身份切换隔离与客户端缓存失效**：检测到同账号槽位在外部发生身份切换时自动重置账号运行时与身份代际；在客户端切换账号或身份时主动清空按轮账单缓存并触发重新拉取，客户端缓存改为 100 条 LRU 上界。
+
 ## [v4.1.0](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.0.1...v4.1.0)
 
 ### 账号与额度
