@@ -2,6 +2,16 @@
 
 这里记录 `dsh-qwenwork-connect` 自 v2.0.0 起的稳定版本。使用方法见[项目首页](README.md)，当前实现见[技术架构](docs/architecture.md)。
 
+## [v4.1.3](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.1.2...v4.1.3)
+
+### 修复与契约对齐
+
+- **国内版客户端指纹升级至 `2.10.2-26123102` 并固化双端 Windows 平台标识（#40）**：`SitePreset` 新增 `appPlatform: 'win32'` 与 `appArch: 'x64'`，Gateway 的 `X-QwenWork-Platform` / `X-QwenWork-Arch` 及 MaaS 的 `x-mm-device-type` 统一与站点 Windows 发版指纹闭环，不再透传宿主 `process.platform` / `process.arch`。
+- **修正 `User-Agent` 前缀为官方 `qoderwork/`（#40）**：`buildGatewayClientHeaders` 及衍生请求头统一使用 `qoderwork/{appVersion}`，对齐 CN 2.10.2 与 INTL 2.1.0 官方客户端实现；WebSearch 保留官方 `QwenWork WebSearch`。
+- **原生按轮积分与标题同步请求头净化**：`fetchTurnCreditUsage` 直接复用 `buildGatewayClientHeaders`，不再覆写拼接宿主平台的 `User-Agent` 或附带官方不发的 `x-client-source` / `x-mule-language`；会话标题同步同样移除 `x-client-source`。
+- **补齐 OpenAPI `X-Request-Id` 与语言头**：新增 `buildOpenApiClientHeaders`，为账户上下文、钱包/额度、多身份与令牌刷新/换取等 OpenAPI 请求统一附带 `X-Request-Id`，并在 `account-context` 按站点补齐 `X-QwenWork-Language`。
+- **收口包简介与多语言描述**：移除 `package.json` 及 `locale/*.json` 中易滞后的小版本号，由 `src/shared/sites.ts` 单源维护；补充跨平台指纹、原生按轮详情及 OpenAPI 请求头防回归测试。
+
 ## [v4.1.2](https://github.com/AlaIchhe/dsh-qwenwork-connect/compare/v4.1.1...v4.1.2)
 
 ### 修复与契约对齐
