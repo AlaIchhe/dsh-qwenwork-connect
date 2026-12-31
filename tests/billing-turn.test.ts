@@ -189,6 +189,10 @@ test('fetchBillingLedger paginates, deduplicates, respects olderThanMs, and avoi
   assert.ok(urls[0]?.startsWith('https://qwenwork.ai/user/billings/sessions/session-uuid-1?'));
   assert.match(urls[1] ?? '', /cursor=c2/);
   assert.equal(headersSeen[0]?.['x-mule-language'], 'en-US');
+  assert.equal(headersSeen[0]?.['User-Agent'], 'qoderwork/2.1.0');
+  assert.equal(headersSeen[0]?.['X-QwenWork-Platform'], 'win32');
+  assert.equal(headersSeen[0]?.['X-QwenWork-Arch'], 'x64');
+  assert.equal('x-client-source' in (headersSeen[0] ?? {}), false);
   // Reached maxPages with has_more=false -> complete, NOT truncated.
   assert.equal(result.truncated, false);
   assert.deepEqual(

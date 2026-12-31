@@ -104,6 +104,7 @@ export class AccountRuntime {
       scheduler: this.scheduler,
       getConfig,
       appModeId: this.site.appMode,
+      platform: this.site.appPlatform,
       acquireSession: (params) => this.gateway.acquireSession(params),
       invalidateSession: (sessionId, credentialId) =>
         this.gateway.invalidateSession(sessionId, credentialId),
@@ -274,7 +275,6 @@ export class AccountRuntime {
             headers: {
               ...buildGatewayClientHeaders(this.site, { token: credential.token }),
               'Content-Type': 'application/json',
-              'x-client-source': 'desktop',
             },
             ...(body && { body: JSON.stringify(body) }),
           }),

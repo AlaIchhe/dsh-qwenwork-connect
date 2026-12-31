@@ -14,6 +14,7 @@ import {
   type WebSearchTimeRange,
 } from '../protocol/tools/web-search.js';
 import { waitFor } from '../protocol/wait-for.js';
+import type { AppPlatform } from '../shared/sites.js';
 import type { ResolvedPluginConfig } from './config.js';
 import { WEB_SEARCH_BUCKET } from './scheduling/policies.js';
 import { type RequestScheduler, ScheduleError } from './scheduling/request-scheduler.js';
@@ -40,6 +41,7 @@ export interface WebSearchExecutorOptions {
   readonly scheduler: RequestScheduler;
   readonly getConfig: () => ResolvedPluginConfig;
   readonly appModeId?: string;
+  readonly platform?: AppPlatform | NodeJS.Platform;
   readonly acquireSession: (params: {
     readonly sessionId?: string;
     readonly signal?: AbortSignal;
@@ -244,6 +246,7 @@ export class WebSearchExecutor {
           runMaasWebSearch({
             ...params,
             ...(this.options.appModeId ? { appModeId: this.options.appModeId } : {}),
+            ...(this.options.platform ? { platform: this.options.platform } : {}),
             maasBaseUrl: maas.baseUrl,
             accessToken: maas.accessToken,
             sessionId: maas.sessionId,

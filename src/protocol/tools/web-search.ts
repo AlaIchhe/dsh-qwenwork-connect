@@ -3,6 +3,7 @@
  * POST {maasBase}/v1/tools/web-search (using T2 MaaS Bearer token)
  */
 
+import type { AppPlatform } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
 import { buildMaasRequestHeaders } from '../headers.js';
 import { asFiniteNumber, asNonEmptyString, isRecord } from '../http.js';
@@ -44,6 +45,7 @@ export async function runMaasWebSearch(options: {
   readonly sessionId: string;
   readonly turnContext?: TurnTransportContext;
   readonly appModeId?: string;
+  readonly platform?: AppPlatform | NodeJS.Platform;
   readonly query: string;
   readonly maxResults?: number;
   readonly timeRange?: WebSearchTimeRange;
@@ -77,6 +79,7 @@ export async function runMaasWebSearch(options: {
         traceId: context?.traceId,
         requestSetId: context?.requestSetId,
         appModeId: options.appModeId,
+        platform: options.platform,
         accept: 'application/json',
         userAgent: 'QwenWork WebSearch',
       }),

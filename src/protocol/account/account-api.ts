@@ -14,7 +14,7 @@ import type {
 } from '../../shared/contracts.js';
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { buildGatewayClientHeaders } from '../headers.js';
+import { buildOpenApiClientHeaders } from '../headers.js';
 import { asFiniteNumber, asNonEmptyString, isRecord, unwrapAdapterData } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 
@@ -86,6 +86,8 @@ async function adapterRequest(
 ): Promise<unknown> {
   const { siteId, endpoint, pathname, method, token, body, fetchImpl, timeoutMs, signal } = options;
   const site = siteOf(siteId);
+  const language =
+    pathname === ACCOUNT_CONTEXT_PATH ? (site.id === 'intl' ? 'en-US' : 'zh-CN') : undefined;
   const { data } = await requestJson({
     label: `${method} ${pathname}`,
     operation: `请求 ${pathname}`,
@@ -93,7 +95,7 @@ async function adapterRequest(
     init: {
       method,
       headers: {
-        ...buildGatewayClientHeaders(site, { token }),
+        ...buildOpenApiClientHeaders(site, { token, language }),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

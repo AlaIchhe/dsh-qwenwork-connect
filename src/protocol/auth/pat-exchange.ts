@@ -5,7 +5,7 @@
 
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { buildGatewayClientHeaders } from '../headers.js';
+import { buildOpenApiClientHeaders } from '../headers.js';
 import { asNonEmptyString, isRecord, resolveTokenExpiries } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 import {
@@ -48,7 +48,7 @@ export async function exchangePersonalAccessToken(
     init: {
       method: 'POST',
       headers: {
-        ...buildGatewayClientHeaders(site),
+        ...buildOpenApiClientHeaders(site),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ personal_token: pat }),

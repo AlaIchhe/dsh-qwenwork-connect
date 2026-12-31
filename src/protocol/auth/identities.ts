@@ -7,7 +7,7 @@
 import type { IdentityItem } from '../../shared/contracts.js';
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { buildGatewayClientHeaders } from '../headers.js';
+import { buildOpenApiClientHeaders } from '../headers.js';
 import { asNonEmptyString, isRecord, resolveTokenExpiries, unwrapAdapterData } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 import {
@@ -110,7 +110,7 @@ export async function fetchAuthIdentities(options: {
     url: `${endpoint}${AUTH_IDENTITIES_PATH}`,
     init: {
       method: 'GET',
-      headers: buildGatewayClientHeaders(site, { token: credential.token }),
+      headers: buildOpenApiClientHeaders(site, { token: credential.token }),
     },
     fetchImpl,
     timeoutMs,
@@ -162,7 +162,7 @@ export async function switchAuthIdentity(options: {
     init: {
       method: 'POST',
       headers: {
-        ...buildGatewayClientHeaders(site, { token: credential.token }),
+        ...buildOpenApiClientHeaders(site, { token: credential.token }),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),

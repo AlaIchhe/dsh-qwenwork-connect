@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildGatewayClientHeaders,
+  buildMaasRequestHeaders,
+  buildOpenApiClientHeaders,
+  fetchAccountOverview,
   fetchChatModesV2,
+  fetchTurnCreditUsage,
   QwenError,
   QwenErrorCode,
   readResponseText,
+  resolveDeviceType,
   runMaasWebSearch,
+  siteOf,
   type WebSearchTimeRange,
 } from 'dsh-qwenwork-connect/core';
 
@@ -118,8 +125,86 @@ test('runMaasWebSearch preserves both content and mainBody and sends app-mode & 
 
   assert.equal(seenHeaders?.get('x-qwenwork-app-mode'), 'standard');
   assert.ok(seenHeaders?.get('x-mm-client-trace-id'));
+  assert.equal(seenHeaders?.get('x-mm-device-type'), 'windows');
+  assert.equal(seenHeaders?.get('user-agent'), 'QwenWork WebSearch');
   assert.equal(result.results[0]?.content, 'summary content');
   assert.equal(result.results[0]?.mainBody, 'full main body text');
+});
+
+test('client, OpenAPI, MaaS, and native turn-credit headers emit paired Windows qoderwork fingerprints without host leakage', async () => {
+  const cnHeaders = buildGatewayClientHeaders(siteOf('cn'), { token: 't1' });
+  assert.equal(cnHeaders['User-Agent'], 'qoderwork/2.10.2');
+  assert.equal(cnHeaders['X-QwenWork-Version'], '2.10.2');
+  assert.equal(cnHeaders['X-QwenWork-Release-Version'], '2.10.2-26123102');
+  assert.equal(cnHeaders['X-QwenWork-Build'], '26123102');
+  assert.equal(cnHeaders['X-QwenWork-Platform'], 'win32');
+  assert.equal(cnHeaders['X-QwenWork-Arch'], 'x64');
+  assert.equal(cnHeaders['X-QwenWork-Channel'], 'stable');
+  assert.equal(cnHeaders['X-QwenWork-App-Mode'], 'standard');
+  assert.equal(cnHeaders.Authorization, 'Bearer t1');
+
+  const intlHeaders = buildGatewayClientHeaders(siteOf('intl'));
+  assert.equal(intlHeaders['User-Agent'], 'qoderwork/2.1.0');
+  assert.equal(intlHeaders['X-QwenWork-Platform'], 'win32');
+  assert.equal(intlHeaders['X-QwenWork-Arch'], 'x64');
+
+  const openApiHeaders = buildOpenApiClientHeaders(siteOf('cn'), { language: 'zh-CN' });
+  assert.match(openApiHeaders['X-Request-Id'] ?? '', /^[0-9a-f-]{36}$/i);
+  assert.equal(openApiHeaders['X-QwenWork-Language'], 'zh-CN');
+
+  assert.equal(resolveDeviceType(), 'windows');
+  assert.equal(resolveDeviceType('darwin'), 'macos');
+  assert.equal(resolveDeviceType('linux'), 'linux');
+  const maasHeaders = buildMaasRequestHeaders({ token: 't2', sessionId: 'sess-1' });
+  assert.equal(maasHeaders['x-mm-device-type'], 'windows');
+
+  let turnHeaders: Headers | undefined;
+  const usage = await fetchTurnCreditUsage(
+    {
+      origin: siteOf('cn').billing,
+      site: siteOf('cn'),
+      token: 'tok',
+      fetchImpl: async (_url, init) => {
+        turnHeaders = new Headers(init?.headers);
+        return Response.json({
+          code: 'ok',
+          data: { session_id: 's1', turn_id: 't1', transaction_amount: '-0.25' },
+        });
+      },
+    },
+    's1',
+    't1',
+  );
+  assert.equal(usage?.credits, 0.25);
+  assert.equal(turnHeaders?.get('user-agent'), 'qoderwork/2.10.2');
+  assert.equal(turnHeaders?.get('x-qwenwork-platform'), 'win32');
+  assert.equal(turnHeaders?.get('x-qwenwork-arch'), 'x64');
+  assert.equal(turnHeaders?.has('x-client-source'), false);
+  assert.equal(turnHeaders?.has('x-mule-language'), false);
+
+  const seenAccountHeaders = new Map<string, Headers>();
+  await fetchAccountOverview({
+    siteId: 'intl',
+    endpoint: 'https://offline.invalid',
+    token: 'tok',
+    fetchImpl: async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      seenAccountHeaders.set(path, new Headers(init?.headers));
+      if (path.endsWith('/account-context')) {
+        return Response.json({
+          data: { user: { id: 'u1' }, plan: { is_personal_version: true }, quota: {} },
+        });
+      }
+      return Response.json({ data: {} });
+    },
+  });
+  const contextHeaders = seenAccountHeaders.get('/api/v1/adapter/user/account-context');
+  assert.equal(contextHeaders?.get('user-agent'), 'qoderwork/2.1.0');
+  assert.equal(contextHeaders?.get('x-qwenwork-language'), 'en-US');
+  assert.match(contextHeaders?.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/i);
+  const walletsHeaders = seenAccountHeaders.get('/api/v1/adapter/user/wallets');
+  assert.equal(walletsHeaders?.has('x-qwenwork-language'), false);
+  assert.match(walletsHeaders?.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/i);
 });
 
 test('search preserves Unicode boundaries, request-size rounding and optional recency', async () => {

@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { parseRetryAfterHeader, QwenError, QwenErrorCode, redactSecrets } from '../errors.js';
-import { buildGatewayClientHeaders } from '../headers.js';
+import { buildOpenApiClientHeaders } from '../headers.js';
 import { readResponseText, resolveTokenExpiries } from '../http.js';
 import type { FetchLike } from '../request.js';
 import { withRequestTimeout } from '../request-timeout.js';
@@ -119,10 +119,7 @@ export async function pollDeviceToken(options: {
         async (reqSignal) => {
           const activeFetch = fetchImpl ?? globalThis.fetch;
           const res = await activeFetch(url, {
-            headers: {
-              ...buildGatewayClientHeaders(site),
-              'X-Request-Id': crypto.randomUUID(),
-            },
+            headers: buildOpenApiClientHeaders(site),
             signal: reqSignal,
           });
           if (res.status === 404) {

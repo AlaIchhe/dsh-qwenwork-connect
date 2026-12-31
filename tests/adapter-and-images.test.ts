@@ -188,7 +188,7 @@ test('QwenWorkLlmAdapter lists chat-modes-v2 models, resolves thinking_policy, r
   }
 });
 
-test('QwenWorkLlmAdapter sends 2.9.2 fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
+test('QwenWorkLlmAdapter sends 2.10.2 Windows fingerprint headers, streams Gemini /v1/contents, and preserves thoughtSignature ReplayEnvelope across turns', async () => {
   const cred = normalizeCredential(
     {
       token: fakeJwt({ user_id: 'u2', exp: Math.floor(Date.now() / 1000) + 7200 }),
@@ -251,6 +251,8 @@ test('QwenWorkLlmAdapter sends 2.9.2 fingerprint headers, streams Gemini /v1/con
       const headers = new Headers(init?.headers);
       assert.equal(headers.get('authorization'), 'Bearer t2-gemini-key');
       assert.equal(headers.get('x-goog-api-key'), null);
+      assert.equal(headers.get('x-mm-device-type'), 'windows');
+      assert.equal(headers.get('x-qwenwork-app-mode'), 'standard');
       const sse =
         geminiBodies.length === 1
           ? [
@@ -280,9 +282,12 @@ test('QwenWorkLlmAdapter sends 2.9.2 fingerprint headers, streams Gemini /v1/con
     assert.equal(models.length, 1);
     assert.match(models[0]?.description ?? '', /Gemini/);
     const catalogHeaders = seenCatalogHeaders as Headers | null;
-    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.9.4');
-    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.9.4-26122601');
-    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26122601');
+    assert.equal(catalogHeaders?.get('user-agent'), 'qoderwork/2.10.2');
+    assert.equal(catalogHeaders?.get('x-qwenwork-version'), '2.10.2');
+    assert.equal(catalogHeaders?.get('x-qwenwork-release-version'), '2.10.2-26123102');
+    assert.equal(catalogHeaders?.get('x-qwenwork-build'), '26123102');
+    assert.equal(catalogHeaders?.get('x-qwenwork-platform'), 'win32');
+    assert.equal(catalogHeaders?.get('x-qwenwork-arch'), 'x64');
     assert.equal(catalogHeaders?.get('x-qwenwork-app-mode'), 'standard');
 
     const turn1: StreamChunk[] = [];

@@ -6,7 +6,7 @@
 
 import { type SiteId, siteOf } from '../../shared/sites.js';
 import { QwenError, QwenErrorCode } from '../errors.js';
-import { buildGatewayClientHeaders } from '../headers.js';
+import { buildOpenApiClientHeaders } from '../headers.js';
 import { asNonEmptyString, isRecord, resolveTokenExpiries } from '../http.js';
 import { type FetchLike, requestJson } from '../request.js';
 import { decodeJwtPayload, type StoredCredential } from './credentials.js';
@@ -90,7 +90,7 @@ export async function refreshDeviceToken(options: {
     init: {
       method: 'POST',
       headers: {
-        ...buildGatewayClientHeaders(site),
+        ...buildOpenApiClientHeaders(site),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildRefreshRequestBody(credential, siteId)),

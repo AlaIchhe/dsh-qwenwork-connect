@@ -69,17 +69,10 @@ export interface FetchLedgerOptions {
   readonly olderThanMs?: number;
 }
 
-function platformTitle(): string {
-  if (process.platform === 'win32') return 'Windows';
-  if (process.platform === 'darwin') return 'macOS';
-  return process.platform.charAt(0).toUpperCase() + process.platform.slice(1);
-}
-
-function billingHeaders(site: SitePreset, token: string): Record<string, string> {
+function legacyLedgerHeaders(site: SitePreset, token: string): Record<string, string> {
   return {
     ...buildGatewayClientHeaders(site, { token }),
-    'User-Agent': `QwenWork/${site.appVersion} (${platformTitle()}; ${process.arch})`,
-    'x-client-source': 'desktop',
+    // Legacy web-parity session ledger endpoint retains locale hint (omitted by native per-turn API).
     'x-mule-language': site.id === 'intl' ? 'en-US' : 'zh-CN',
   };
 }
@@ -156,7 +149,7 @@ export async function fetchBillingLedger(
       label: `GET ${base}`,
       operation: `读取账单 ${base}`,
       url: `${options.origin}${base}?${query}`,
-      init: { method: 'GET', headers: billingHeaders(options.site, options.token) },
+      init: { method: 'GET', headers: legacyLedgerHeaders(options.site, options.token) },
       fetchImpl: options.fetchImpl,
       timeoutMs: options.timeoutMs,
       signal: options.signal,
@@ -206,7 +199,7 @@ export async function fetchTurnCreditUsage(
       url: `${options.origin}${path}`,
       init: {
         method: 'GET',
-        headers: billingHeaders(options.site, options.token),
+        headers: buildGatewayClientHeaders(options.site, { token: options.token }),
         redirect: 'error',
       },
       fetchImpl: options.fetchImpl,

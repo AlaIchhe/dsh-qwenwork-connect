@@ -115,6 +115,7 @@ export class ModelGateway {
         traceId: options.traceId,
         requestSetId: options.requestSetId,
         appModeId: this.credentials.site.appMode,
+        platform: this.credentials.site.appPlatform,
         taskType: options.taskType,
         accept: 'text/event-stream',
         extraHeaders: { ...encoded.headers, ...options.extraHeaders },

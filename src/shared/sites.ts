@@ -1,5 +1,5 @@
 /**
- * Single source of truth for QwenWork 2.9.2 site presets.
+ * Single source of truth for QwenWork site presets.
  * Shared across host, protocol, runtime, CLI, and browser client bundles.
  */
 
@@ -8,6 +8,7 @@ export const SITE_INTL = 'intl' as const;
 export const SITE_IDS = [SITE_CN, SITE_INTL] as const;
 
 export type SiteId = (typeof SITE_IDS)[number];
+export type AppPlatform = 'win32' | 'darwin' | 'linux';
 
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 131_072;
@@ -26,15 +27,20 @@ export interface SitePreset {
   readonly appReleaseVersion: string;
   readonly appBuild: string;
   readonly appMode: string;
+  readonly appPlatform: AppPlatform;
+  readonly appArch: string;
   readonly credentialFile: string;
   readonly envCredentialFile: string;
 }
 
 const cnApp = {
-  appVersion: '2.9.4',
-  appBuild: '26122601',
-  appReleaseVersion: '2.9.4-26122601',
+  appVersion: '2.10.2',
+  appBuild: '26123102',
+  appReleaseVersion: '2.10.2-26123102',
   appMode: 'standard',
+  // Paired with the official Windows release metadata above; never leak host process.platform/arch.
+  appPlatform: 'win32',
+  appArch: 'x64',
 } as const;
 
 const intlApp = {
@@ -42,6 +48,8 @@ const intlApp = {
   appBuild: '26120204',
   appReleaseVersion: '2.1.0-26120204',
   appMode: 'standard',
+  appPlatform: 'win32',
+  appArch: 'x64',
 } as const;
 
 export const SITES: Readonly<Record<SiteId, SitePreset>> = Object.freeze({

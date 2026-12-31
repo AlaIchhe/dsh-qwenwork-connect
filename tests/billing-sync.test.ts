@@ -39,9 +39,11 @@ const CATALOG_RESPONSE = {
 
 test('syncSessionTitle posts normalized names and recovers from a timestamp conflict', async () => {
   const reports: Array<Record<string, unknown>> = [];
+  const reportHeaders: Headers[] = [];
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url);
     if (target.endsWith('/api/desktop-sessions/report')) {
+      reportHeaders.push(new Headers(init?.headers));
       reports.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
       return new Response('{"result":"ok"}', {
         status: reports.length === 1 ? 409 : 200,
@@ -66,6 +68,10 @@ test('syncSessionTitle posts normalized names and recovers from a timestamp conf
     const first = await runtime.syncSessionTitle('dsh-session-abc', '  我的\n会话\t名称  ');
     assert.equal(first, true);
     assert.equal(reports.length, 2);
+    assert.equal(reportHeaders[0]?.get('user-agent'), 'qoderwork/2.10.2');
+    assert.equal(reportHeaders[0]?.get('x-qwenwork-platform'), 'win32');
+    assert.equal(reportHeaders[0]?.get('x-qwenwork-arch'), 'x64');
+    assert.equal(reportHeaders[0]?.has('x-client-source'), false);
     assert.equal(reports[0]?.session_id, normalizeDesktopSessionUuid('dsh-session-abc'));
     assert.equal(reports[0]?.session_name, '我的 会话 名称');
     assert.equal(reports[1]?.created_at, '2026-12-15T08:40:00.000000+00:00');

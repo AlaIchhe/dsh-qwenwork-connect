@@ -263,10 +263,14 @@ test('site aliases are own keys only and reasoning tiers retain canonical order'
   assert.equal(parseSiteId(' QWENWORK-GLOBAL '), 'intl');
   assert.equal(parseSiteId('constructor'), undefined);
   assert.equal(siteIdOfProvider(siteOf('intl').provider), 'intl');
-  assert.equal(siteOf('cn').appReleaseVersion, '2.9.4-26122601');
+  assert.equal(siteOf('cn').appReleaseVersion, '2.10.2-26123102');
   assert.equal(siteOf('intl').appReleaseVersion, '2.1.0-26120204');
   assert.equal(siteOf('cn').appMode, 'standard');
   assert.equal(siteOf('intl').appMode, 'standard');
+  assert.equal(siteOf('cn').appPlatform, 'win32');
+  assert.equal(siteOf('cn').appArch, 'x64');
+  assert.equal(siteOf('intl').appPlatform, 'win32');
+  assert.equal(siteOf('intl').appArch, 'x64');
   assert.deepEqual(
     resolveModelReasoningOptions({ isReasoning: true, defaultReasoningEffort: 'none' }),
     {
